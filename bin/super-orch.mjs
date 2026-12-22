@@ -10,13 +10,18 @@ import {
   releaseRunLock,
   saveState,
 } from '../src/state.mjs';
-import { PLAN_TEMPLATE, PROMPTS } from '../src/prompts.mjs';
+import { LIVE_CASES_TEMPLATE, PLAN_TEMPLATE, PROMPTS } from '../src/prompts.mjs';
 import { createOrcaClient, stripStatusPrefix } from '../src/runners/orca.mjs';
 import { runAgyInteractive, runAgyPrint } from '../src/runners/agy.mjs';
 import { runOpencode } from '../src/runners/opencode.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
-import { releaseAllActiveResourceLocks } from '../src/live-verify.mjs';
+import {
+  evaluateLiveCoverage,
+  inspectLiveVerificationPlan,
+  releaseAllActiveResourceLocks,
+  resolveLiveCasesFile,
+} from '../src/live-verify.mjs';
 import { killActiveChildren } from '../src/retry.mjs';
 import {
   collectArchiveStats,
@@ -58,6 +63,8 @@ function parseArgs(argv) {
     liveVerifyGate: undefined,
     postLiveAudit: undefined,
     liveVerifyTimeoutMs: undefined,
+    liveCasesFile: undefined,
+    liveHumanWaitTimeoutMs: undefined,
     noStandalone: false,
     report: undefined,
     archive: undefined,
@@ -109,6 +116,10 @@ function parseArgs(argv) {
     else if (arg === '--max-live-fix-rounds' && argv[i + 1]) opts.maxLiveFixRounds = Number(argv[++i]);
     else if (arg === '--live-verify-gate' && argv[i + 1]) opts.liveVerifyGate = argv[++i];
     else if (arg === '--live-verify-timeout' && argv[i + 1]) opts.liveVerifyTimeoutMs = Number(argv[++i]) * 1000;
+    else if (arg === '--live-cases-file' && argv[i + 1]) opts.liveCasesFile = argv[++i];
+    else if (arg === '--live-human-wait-timeout' && argv[i + 1]) {
+      opts.liveHumanWaitTimeoutMs = Number(argv[++i]) * 1000;
+    }
     else if (arg === '--step-timeout' && argv[i + 1]) opts.stepTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--idle-timeout' && argv[i + 1]) opts.idleTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--report-dir' && argv[i + 1]) opts.reportDir = argv[++i];
@@ -136,7 +147,7 @@ USAGE
   super-orch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
   super-orch --resume               Resume from last .ai/state.json checkpoint (restores saved run config)
   super-orch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
-  super-orch --init-plan            Scaffold a standard .ai/plan.md state-machine template
+  super-orch --init-plan            Scaffold a standard .ai/plan.md + .ai/live-verify-cases.md template
   super-orch --status               Show current .ai/state.json progress and live step/token stats
   super-orch --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
 
@@ -167,6 +178,8 @@ OPTIONS
   --post-live-audit               Run one incremental Neo audit after live_fix changed code (default: enabled)
   --no-post-live-audit            Disable automatic post-live incremental audit
   --live-verify-timeout <seconds> Max duration per Stage 7 live_verify turn in seconds (default: 900)
+  --live-cases-file <path>        Repo-relative independent live cases file (default: .ai/live-verify-cases.md)
+  --live-human-wait-timeout <s>   Stage 7 TTY inline wait timeout in seconds (default: 600; 0 = no auto timeout)
   --force                         Allow --resume to re-run idempotent finalize on an already completed run
   --ignore-saved-config           On --resume, ignore saved state.config and re-resolve from flow.json/defaults/CLI
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
@@ -211,12 +224,41 @@ async function main() {
 
   if (opts.initPlan) {
     ensureAiDir(cwd);
+    const initConfig = resolveConfig(cwd, { liveCasesFile: opts.liveCasesFile });
     const planPath = path.join(cwd, '.ai', 'plan.md');
+    let planCasesFile = null;
+    if (fs.existsSync(planPath)) {
+      const existingPlan = fs.readFileSync(planPath, 'utf8');
+      const existingInfo = inspectLiveVerificationPlan(existingPlan, { cwd, config: initConfig });
+      if (existingInfo.hasTestCasesFileField) planCasesFile = existingInfo.testCasesFileRaw;
+    }
+    const casesFile = resolveLiveCasesFile(cwd, {
+      config: initConfig,
+      planCasesFile,
+      planUsesNewFormat: Boolean(planCasesFile),
+      allowDefault: true,
+    });
+    if (casesFile.conflict) {
+      throw new Error(
+        `Live cases file conflict: configured liveCasesFile=${initConfig.liveCasesFile} vs plan Test Cases File=${planCasesFile}`,
+      );
+    }
+    if (casesFile.invalid || !casesFile.relPath) {
+      throw new Error(`Invalid live cases file path: ${casesFile.invalidReason || 'path is invalid'}`);
+    }
     if (fs.existsSync(planPath)) {
       console.log(`.ai/plan.md already exists at ${planPath}`);
     } else {
-      fs.writeFileSync(planPath, PLAN_TEMPLATE, 'utf8');
+      const planTemplate = PLAN_TEMPLATE.replaceAll('.ai/live-verify-cases.md', casesFile.relPath);
+      fs.writeFileSync(planPath, planTemplate, 'utf8');
       console.log(`Created ${planPath}`);
+    }
+    if (fs.existsSync(casesFile.absPath)) {
+      console.log(`${casesFile.relPath} already exists at ${casesFile.absPath}`);
+    } else {
+      fs.mkdirSync(path.dirname(casesFile.absPath), { recursive: true });
+      fs.writeFileSync(casesFile.absPath, LIVE_CASES_TEMPLATE, 'utf8');
+      console.log(`Created ${casesFile.absPath}`);
     }
     return;
   }
@@ -237,6 +279,45 @@ async function main() {
       console.log('No .ai/state.json found in current workspace.');
       return;
     }
+    let statusConfig;
+    try {
+      statusConfig = state.config
+        ? mergeResumeConfig(cwd, state.config, {})
+        : resolveConfig(cwd);
+    } catch {
+      statusConfig = resolveConfig(cwd);
+    }
+    const statusPlanPath = path.join(cwd, '.ai', 'plan.md');
+    const statusPlanText = fs.existsSync(statusPlanPath)
+      ? fs.readFileSync(statusPlanPath, 'utf8')
+      : '';
+    const statusLiveInfo = inspectLiveVerificationPlan(statusPlanText, {
+      cwd,
+      config: statusConfig,
+    });
+    let statusCoverage = state.liveVerifyCoverage || null;
+    if (statusLiveInfo.enabled) {
+      const cov = evaluateLiveCoverage(statusLiveInfo, null, { cwd, planText: statusPlanText });
+      statusCoverage = {
+        ok:
+          cov.ok &&
+          !statusLiveInfo.scopeAndroidUncovered &&
+          !statusLiveInfo.casesFileConflict &&
+          !statusLiveInfo.casesFileInvalid &&
+          !statusLiveInfo.casesFileMissing &&
+          !statusLiveInfo.casesFileUnreadable &&
+          (statusLiveInfo.duplicateCaseIds || []).length === 0 &&
+          (statusLiveInfo.requiredInputsErrors || []).length === 0,
+        affectedSurfaces: statusLiveInfo.affectedSurfaces,
+        missingSurfaces: cov.missingSurfaces,
+        uncoveredCases: cov.uncoveredCases,
+        invalidCaseSurfaces: cov.invalidCaseSurfaces,
+        duplicateCaseIds: statusLiveInfo.duplicateCaseIds,
+        exemptions: (statusLiveInfo.surfaceExemptions || []).map((e) => `${e.surface}: ${e.reason}`),
+        scopeAndroidUncovered: Boolean(statusLiveInfo.scopeAndroidUncovered),
+        casesFile: statusLiveInfo.casesFileRelPath || statusLiveInfo.testCasesFileRaw || null,
+      };
+    }
     console.log(
       JSON.stringify(
         {
@@ -249,7 +330,18 @@ async function main() {
           replanCount: state.replanCount || 0,
           checkpoints: state.checkpoints || null,
           refineNeedsHuman: state.refineNeedsHuman || null,
+          inputGateNeedsHuman: state.inputGateNeedsHuman || null,
+          inputsFile: '.ai/live-inputs.local.env',
           auditNeedsHuman: state.auditNeedsHuman || null,
+          liveCasesFile:
+            state.liveVerifyCasesFile ||
+            statusLiveInfo.casesFileRelPath ||
+            statusConfig.liveCasesFile ||
+            '.ai/live-verify-cases.md',
+          liveCasesFileExplicit: Boolean(statusConfig.liveCasesFileExplicit),
+          liveHumanWaitTimeoutMs: statusConfig.liveHumanWaitTimeoutMs,
+          liveVerifyCoverage: statusCoverage,
+          liveVerifyWait: state.liveVerifyWait || null,
           liveVerifyStatus: state.liveVerifyStatus || null,
           liveVerifyNeedsHuman: state.liveVerifyNeedsHuman || null,
           liveVerifyProgress: state.liveVerifyProgress || null,
@@ -295,6 +387,8 @@ async function main() {
     liveVerifyGate: opts.liveVerifyGate,
     postLiveAudit: opts.postLiveAudit,
     liveVerifyTimeoutMs: opts.liveVerifyTimeoutMs,
+    liveCasesFile: opts.liveCasesFile,
+    liveHumanWaitTimeoutMs: opts.liveHumanWaitTimeoutMs,
     standalone: opts.noStandalone ? false : undefined,
     report: opts.report,
     archive: opts.archive,

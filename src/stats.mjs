@@ -537,6 +537,14 @@ export function computeLiveVerifyMetrics(state = {}) {
     Number(rawProgress.totalFixRoundsRun ?? fixRoundsRun) || 0,
   );
   const triageCount = Math.max(0, Number(rawProgress.triageCount || 0) || 0);
+  const liveVerifyWaitCount = Math.max(0, Number(rawProgress.waitCount || 0) || 0);
+  const inputGatePauseCount = Math.max(
+    0,
+    Number(
+      safeState.inputGatePauseCount ??
+        (safeState.steps?.input_gate?.status === 'needs_human' ? 1 : 0),
+    ) || 0,
+  );
   const liveFixMadeChanges = Boolean(rawProgress.liveFixMadeChanges);
   const fallbackToDeskdive = Boolean(rawProgress.fallbackToDeskdive);
   const driversUsed = Array.isArray(rawProgress.driversUsed)
@@ -596,6 +604,8 @@ export function computeLiveVerifyMetrics(state = {}) {
     fixRoundsRun,
     totalFixRoundsRun,
     triageCount,
+    inputGatePauseCount,
+    liveVerifyWaitCount,
     liveFixMadeChanges,
     fallbackToDeskdive,
     driversUsed,
@@ -958,6 +968,8 @@ export function collectArchiveStats(cwd) {
     totalAttempts: 0,
     totalFixRounds: 0,
     totalTriageCount: 0,
+    totalInputGatePauses: 0,
+    totalLiveVerifyWaits: 0,
     postLiveAuditRuns: 0,
     postLiveAuditApproved: 0,
     fixPostLiveRuns: 0,
@@ -1034,6 +1046,8 @@ export function collectArchiveStats(cwd) {
         lvm.totalFixRoundsRun ?? lvm.fixRoundsRun ?? 0,
       ) || 0;
       liveVerifySummary.totalTriageCount += Number(lvm.triageCount || 0) || 0;
+      liveVerifySummary.totalInputGatePauses += Number(lvm.inputGatePauseCount || 0) || 0;
+      liveVerifySummary.totalLiveVerifyWaits += Number(lvm.liveVerifyWaitCount || 0) || 0;
       if (lvm.postLiveAuditRan) {
         liveVerifySummary.postLiveAuditRuns += 1;
         if (String(lvm.postLiveAuditVerdict || '').toUpperCase() === 'APPROVE') {
@@ -1202,6 +1216,7 @@ export function renderHistoricalStats(hist) {
         ['阶段 7 运行 (执行 / 跳过)', `${lvs.measuredRuns} (${lvs.executedRuns} / ${lvs.skippedRuns})`],
         ['Live Verify 通过率', `${lvs.passedRuns}/${lvs.executedRuns} (${pct(passRate)})`],
         ['平均尝试 / 修复轮次 / Triage', `${avgAttempts} / ${lvs.totalFixRounds} / ${lvs.totalTriageCount}`],
+        ['输入门控暂停 / 原地等待次数', `${lvs.totalInputGatePauses || 0} / ${lvs.totalLiveVerifyWaits || 0}`],
         ['用例通过 / 失败 / 待处理', `${lvs.totalPassedCases} / ${lvs.totalFailedCases} / ${lvs.totalPendingCases}`],
         ['修复后增量审计 (APPROVE)', `${lvs.postLiveAuditRuns} (${lvs.postLiveAuditApproved})`],
         ['fix_post_live / DeskDive 降级', `${lvs.fixPostLiveRuns} / ${lvs.fallbackRuns}`],

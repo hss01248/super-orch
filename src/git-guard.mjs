@@ -28,13 +28,38 @@ export function getHeadCommit(cwd) {
   return out ? out.trim() : null;
 }
 
-export function getStatusShort(cwd) {
-  const out = git(cwd, ['status', '--short', '--', '.', ':!.ai'], { allowFail: true });
+function normalizeExtraExcludePaths(extraExcludes = []) {
+  const out = [];
+  for (const item of Array.isArray(extraExcludes) ? extraExcludes : []) {
+    let raw = String(item || '').trim();
+    if (!raw) continue;
+    if (raw.startsWith(':!')) raw = raw.slice(2);
+    raw = raw.replace(/\\/g, '/').replace(/^\.\/+/, '');
+    while (raw.startsWith('./')) raw = raw.slice(2);
+    if (!raw || raw.includes('\0')) continue;
+    if (path.posix.isAbsolute(raw) || /^[A-Za-z]:/.test(raw) || raw.startsWith('/')) continue;
+    const normalized = path.posix.normalize(raw);
+    if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) continue;
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+function extraExcludeSpecs(extraExcludes = []) {
+  return normalizeExtraExcludePaths(extraExcludes).map((rel) => `:!${rel}`);
+}
+
+function statusPathspec(extraExcludes = []) {
+  return ['.', ':!.ai', ...extraExcludeSpecs(extraExcludes)];
+}
+
+export function getStatusShort(cwd, { extraExcludes = [] } = {}) {
+  const out = git(cwd, ['status', '--short', '--', ...statusPathspec(extraExcludes)], { allowFail: true });
   return (out || '').trim();
 }
 
-export function hasWorkingChanges(cwd) {
-  return getStatusShort(cwd).length > 0;
+export function hasWorkingChanges(cwd, { extraExcludes = [] } = {}) {
+  return getStatusShort(cwd, { extraExcludes }).length > 0;
 }
 
 /**
@@ -42,18 +67,19 @@ export function hasWorkingChanges(cwd) {
  * Covers HEAD commit, staged/unstaged diffs, status entries, and untracked file contents so
  * read-only / plan-refine turns cannot slip edits through `git add` or `git commit`.
  */
-export function getWorkingTreeFingerprint(cwd) {
+export function getWorkingTreeFingerprint(cwd, { extraExcludes = [] } = {}) {
   if (!isGitRepo(cwd)) return null;
   const head = getHeadCommit(cwd) || '<no-head>';
-  const status = git(cwd, ['status', '--porcelain', '--', '.', ':!.ai'], { allowFail: true }) || '';
+  const pathspec = statusPathspec(extraExcludes);
+  const status = git(cwd, ['status', '--porcelain', '--', ...pathspec], { allowFail: true }) || '';
   const diff =
     head !== '<no-head>'
-      ? git(cwd, ['diff', 'HEAD', '--', '.', ':!.ai'], { allowFail: true }) || ''
+      ? git(cwd, ['diff', 'HEAD', '--', ...pathspec], { allowFail: true }) || ''
       : [
-          git(cwd, ['diff', '--', '.', ':!.ai'], { allowFail: true }) || '',
-          git(cwd, ['diff', '--cached', '--', '.', ':!.ai'], { allowFail: true }) || '',
+          git(cwd, ['diff', '--', ...pathspec], { allowFail: true }) || '',
+          git(cwd, ['diff', '--cached', '--', ...pathspec], { allowFail: true }) || '',
         ].join('\n--- staged ---\n');
-  const untracked = (git(cwd, ['ls-files', '--others', '--exclude-standard', '--', '.', ':!.ai'], { allowFail: true }) || '')
+  const untracked = (git(cwd, ['ls-files', '--others', '--exclude-standard', '--', ...pathspec], { allowFail: true }) || '')
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean)
@@ -75,16 +101,18 @@ export function getWorkingTreeFingerprint(cwd) {
 }
 
 /**
- * Commit current workspace changes (excluding .ai/) as a temporary WIP checkpoint
+ * Commit current workspace changes (excluding .ai/ and extraExcludes) as a temporary WIP checkpoint
  * so later Neo audits only inspect clean incremental diffs.
  */
-export function createCheckpoint(cwd, label) {
+export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
   if (!isGitRepo(cwd)) return null;
-  if (!hasWorkingChanges(cwd)) {
+  const excludes = normalizeExtraExcludePaths(extraExcludes);
+  if (!hasWorkingChanges(cwd, { extraExcludes: excludes })) {
     return getHeadCommit(cwd);
   }
   git(cwd, ['add', '-A']);
-  git(cwd, ['reset', '-q', 'HEAD', '--', '.ai'], { allowFail: true });
+  const resetPaths = ['.ai', ...excludes.filter((rel) => rel !== '.ai' && !rel.startsWith('.ai/'))];
+  git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths], { allowFail: true });
   const staged = git(cwd, ['diff', '--cached', '--name-only'], { allowFail: true });
   if (!staged || !staged.trim()) {
     return getHeadCommit(cwd);
@@ -498,11 +526,42 @@ export function softResetToBase(cwd, baseCommit) {
  * Cleanly roll back tracked and untracked business files to `targetRef` while preserving `.ai/`.
  * Only call when `targetRef` is a safe checkpoint (or clean baseCommit).
  */
-export function rollbackWorkingTreeTo(cwd, targetRef) {
+export function rollbackWorkingTreeTo(cwd, targetRef, { extraExcludes = [] } = {}) {
   if (!isGitRepo(cwd) || !targetRef) return false;
+  const excludes = normalizeExtraExcludePaths(extraExcludes);
+  const preserved = [];
+  for (const rel of excludes) {
+    const full = path.resolve(cwd, rel);
+    const relInside = path.relative(cwd, full);
+    if (!relInside || relInside.startsWith('..') || path.isAbsolute(relInside)) continue;
+    try {
+      if (!fs.existsSync(full)) {
+        preserved.push({ full, existed: false, content: null });
+        continue;
+      }
+      const stat = fs.statSync(full);
+      if (!stat.isFile()) continue;
+      preserved.push({ full, existed: true, content: fs.readFileSync(full) });
+    } catch {
+      // Ignore unreadable excluded paths; rollback must still proceed.
+    }
+  }
   git(cwd, ['reset', '--hard', targetRef]);
   // Do NOT pass `-x`: keep ignored `.ai/` artifacts intact; also explicitly exclude `.ai` as defense-in-depth.
   git(cwd, ['clean', '-fd', '-e', '.ai'], { allowFail: true });
+  // Restore excluded files (e.g. custom non-.ai live cases file) that reset/clean may have touched.
+  for (const item of preserved) {
+    try {
+      if (item.existed) {
+        fs.mkdirSync(path.dirname(item.full), { recursive: true });
+        fs.writeFileSync(item.full, item.content);
+      } else if (fs.existsSync(item.full) && fs.statSync(item.full).isFile()) {
+        fs.unlinkSync(item.full);
+      }
+    } catch {
+      // best-effort preservation
+    }
+  }
   return true;
 }
 

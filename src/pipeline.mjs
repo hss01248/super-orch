@@ -19,14 +19,29 @@ import {
 } from './prompts.mjs';
 import {
   acquireResourceLocks,
+  detectSurfacesFromScope,
+  enforceLiveCasesOnlyEdit,
   enforceLiveVerifyPlanOnlyEdit,
+  evaluateLiveCoverage,
+  evaluateLiveInputReadiness,
+  evaluateLiveVerifyCoverage,
   formatLiveVerifyPreflightNotes,
+  generateLiveInputsTemplate,
+  getLiveInputsFilePath,
+  inspectLiveCasesFile,
   inspectLiveVerificationPlan,
   isLiveVerifyPlanReady,
+  loadLiveInputsEnv,
+  mergeLiveEnv,
   parseLiveVerifyResult,
+  parseRequiredHumanInputs,
   probeLiveVerifyEnvironment,
+  redactSecretValues,
   releaseResourceLocks,
+  resolveLiveCasesFile,
   resolveResourceLockKeys,
+  surfaceListFromExemptions,
+  waitForHumanAction,
 } from './live-verify.mjs';
 import {
   extractMarkdownSection,
@@ -297,55 +312,236 @@ export function parseRefineAskResult(replyText = '', planText = '') {
 
 const PROTECTED_CODER_AI_FILES = ['plan.md', 'review-1.md', 'review-2.md', 'review-3.md'];
 
+function resolveProtectedSnapshotEntry(cwd, entry) {
+  if (entry && typeof entry === 'object') {
+    const full = entry.full
+      ? path.isAbsolute(String(entry.full))
+        ? path.resolve(String(entry.full))
+        : path.resolve(cwd, String(entry.full))
+      : entry.name
+        ? path.resolve(cwd, '.ai', String(entry.name))
+        : null;
+    if (!full) return null;
+    let name = entry.name ? String(entry.name) : null;
+    if (!name) {
+      const rel = path.relative(cwd, full);
+      name = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : full;
+    }
+    return { name, full };
+  }
+  const clean = String(entry || '').trim();
+  if (!clean) return null;
+  if (path.isAbsolute(clean) || /^[A-Za-z]:[\\/]/.test(clean)) {
+    const full = path.resolve(clean);
+    const rel = path.relative(cwd, full);
+    const name = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : full;
+    return { name, full };
+  }
+  const normalized = clean.replace(/\\/g, '/').replace(/^\.\/+/, '');
+  if (normalized.includes('/')) {
+    const full = path.resolve(cwd, normalized);
+    const rel = path.relative(cwd, full);
+    const name = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : normalized;
+    return { name, full };
+  }
+  return { name: clean, full: path.join(cwd, '.ai', clean) };
+}
+
 /**
  * Snapshot `.ai` files that coder turns must never rewrite (plan + audit evidence + stage-specific inputs).
+ * Also supports repo-relative/absolute paths and `{ name, full }` entries (e.g. custom live cases files).
  */
 export function snapshotProtectedAiFiles(cwd, extraFiles = []) {
   const aiDir = path.join(cwd, '.ai');
-  const names = [...PROTECTED_CODER_AI_FILES];
-  for (const extra of Array.isArray(extraFiles) ? extraFiles : []) {
-    const clean = String(extra || '').trim();
-    if (clean && !names.includes(clean)) names.push(clean);
-  }
-  return names.map((name) => {
-    const full = path.join(aiDir, name);
+  const entries = [];
+  const seen = new Set();
+  const add = (name, full) => {
+    const key = full.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
     const exists = fs.existsSync(full);
-    return {
+    entries.push({
       name,
       full,
       exists,
       content: exists ? fs.readFileSync(full, 'utf8') : null,
-    };
-  });
+    });
+  };
+  for (const name of PROTECTED_CODER_AI_FILES) {
+    add(name, path.join(aiDir, name));
+  }
+  for (const extra of Array.isArray(extraFiles) ? extraFiles : []) {
+    const resolved = resolveProtectedSnapshotEntry(cwd, extra);
+    if (resolved) add(resolved.name, resolved.full);
+  }
+  return entries;
 }
 
 /**
- * Restore any protected `.ai` files modified by a coder turn and return the restored file names.
+ * Restore any protected files modified by a coder turn and return the restored file names.
  */
 export function restoreProtectedAiFiles(cwd, snapshot, { logger = null, stageLabel = 'coder' } = {}) {
   const restored = [];
   for (const item of Array.isArray(snapshot) ? snapshot : []) {
-    const existsNow = fs.existsSync(item.full);
-    const current = existsNow ? fs.readFileSync(item.full, 'utf8') : null;
+    if (!item) continue;
+    const full = item.full
+      ? path.isAbsolute(String(item.full))
+        ? item.full
+        : path.resolve(cwd, String(item.full))
+      : null;
+    if (!full) continue;
+    let displayName = item.name || '';
+    if (!displayName) {
+      const rel = path.relative(cwd, full);
+      displayName = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : full;
+    }
+    const existsNow = fs.existsSync(full);
+    const current = existsNow ? fs.readFileSync(full, 'utf8') : null;
     const changed = item.exists ? current !== item.content : existsNow;
     if (!changed) continue;
     if (item.exists) {
-      fs.writeFileSync(item.full, item.content, 'utf8');
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, item.content, 'utf8');
     } else {
       try {
-        fs.unlinkSync(item.full);
+        fs.unlinkSync(full);
       } catch {
         // ignore cleanup failure
       }
     }
-    restored.push(item.name);
+    restored.push(displayName);
   }
   if (restored.length > 0 && logger) {
     logger.warn(
-      `[${stageLabel}] Coder modified protected .ai file(s); restored from pre-call snapshot: ${restored.join(', ')}`,
+      `[${stageLabel}] Coder modified protected harness file(s); restored from pre-call snapshot: ${restored.join(', ')}`,
     );
   }
   return restored;
+}
+
+/**
+ * Decide whether the corresponding review explicitly requests a live cases file update.
+ * Supports `path:line` findings pointing at the cases file or explicit "Update <casesRelPath>" /
+ * "Test Cases File" update findings. Negative instructions ("do not edit ...") are ignored.
+ */
+export function reviewRequestsCasesUpdate(reviewText, casesRelPath) {
+  const text = String(reviewText || '');
+  const rel = String(casesRelPath || '').replace(/\\/g, '/').replace(/^\.\/+/, '').trim();
+  if (!text.trim() || !rel) return false;
+  const stripped = stripFencedCodeBlocks(text).replace(/\\/g, '/');
+  if (!stripped.trim()) return false;
+  const OPEN_FINDING_SECTION_RE = /^(?:blocking\s+issues|recommended\s+improvements|remaining\s+issues)\b/i;
+  const STANDARD_REVIEW_SECTION_RE =
+    /^(?:blocking\s+issues|recommended\s+improvements|remaining\s+issues|verification\b|verdict)\b/i;
+  const parsed = splitMarkdownH2(stripped);
+  const hasStandardReviewSections = parsed.sections.some((section) =>
+    STANDARD_REVIEW_SECTION_RE.test(section.heading.replace(/^##\s+/, '').trim()),
+  );
+  const scopedText = hasStandardReviewSections
+    ? parsed.sections
+        .filter((section) => OPEN_FINDING_SECTION_RE.test(section.heading.replace(/^##\s+/, '').trim()))
+        .map((section) => [section.heading, ...section.lines].join('\n'))
+        .join('\n')
+    : stripped;
+  if (!scopedText.trim()) return false;
+  const lowerRel = rel.toLowerCase();
+  const escaped = rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const actionRe =
+    /\b(?:update|revise|add|fix|missing|outdated|stale|drift|align|cover|coverage|remove|replace)\b|更新|补充|修改|补齐|新增|缺失|过期|不一致|漂移|覆盖/i;
+  const negativeRe =
+    /\b(?:do not|don't|must not|never|cannot|should not|shouldn't)\s+(?:edit|modify|update|change|touch|alter|rewrite)\b|\b(?:no changes?|no updates?|no edits?|no action|no drift|no missing|no (?:coverage )?gaps?|not required|not needed|nothing to (?:update|change|fix)|no update|already (?:aligned|consistent|covered|accurate|up to date)|(?:is|are|looks?|appears?)\s+(?:good|complete|accurate|aligned|consistent|up to date))\b|(?:不得|禁止|不要|无需|不需要|不用|不必|无须)\s*(?:修改|更新|编辑|改动|更改|变更|动)|无(?:变化|漂移|缺失|覆盖缺口)|没有(?:变化|漂移|缺失|覆盖缺口)/i;
+  const pathLineRe = new RegExp(`${escaped}\\s*:\\s*\\d+`, 'i');
+  if (pathLineRe.test(scopedText)) {
+    const lines = scopedText.split(/\r?\n/).filter((l) => pathLineRe.test(l));
+    if (lines.some((line) => !negativeRe.test(line))) return true;
+  }
+  for (const rawLine of scopedText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const lower = line.toLowerCase();
+    if (negativeRe.test(line)) continue;
+    const mentionsPath =
+      lower.includes(lowerRel) ||
+      new RegExp(escaped, 'i').test(line);
+    const mentionsTestCasesField = /test\s+cases\s+file/i.test(line);
+    if ((mentionsPath || mentionsTestCasesField) && actionRe.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateUpdatedCasesFile(cwd, config, planText) {
+  const check = inspectLiveVerificationPlan(planText || '', { cwd, config });
+  const casesFileStillExists = Boolean(check.casesFileExists && check.casesFileAbsPath);
+  const invalid =
+    !casesFileStillExists ||
+    check.casesFileInvalid ||
+    check.casesFileConflict ||
+    check.casesFileMissing ||
+    check.casesFileUnreadable ||
+    (check.duplicateCaseIds || []).length > 0 ||
+    (check.requiredInputsErrors || []).length > 0 ||
+    (check.secretWarnings || []).length > 0 ||
+    (check.casesFileMissingSurface || []).length > 0 ||
+    check.coverage?.ok === false ||
+    check.scopeAndroidUncovered;
+  return { ok: !invalid, invalid };
+}
+
+function restoreCasesFileSnapshot(cwd, casesRelPath, beforeText) {
+  const abs = path.resolve(cwd, casesRelPath);
+  try {
+    if (beforeText === null) {
+      if (fs.existsSync(abs)) fs.unlinkSync(abs);
+    } else {
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, beforeText, 'utf8');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function statusMentionsPath(statusShort, relPath) {
+  if (!statusShort || !relPath) return false;
+  const rel = String(relPath).replace(/\\/g, '/').replace(/^\.\/+/, '');
+  return String(statusShort)
+    .split(/\r?\n/)
+    .some((line) => {
+      const rest = line.length > 3 ? line.slice(3).trim() : line.trim();
+      const normalized = rest.replace(/\\/g, '/');
+      return (
+        normalized === rel ||
+        normalized === `"${rel}"` ||
+        normalized.endsWith(` -> ${rel}`) ||
+        normalized.endsWith(`/${rel}`)
+      );
+    });
+}
+
+function captureChangedPathsSnapshot(git, cwd, statusShort) {
+  if (git && typeof git.getChangedFiles === 'function') {
+    try {
+      const files = git.getChangedFiles(cwd, { fromRef: null, toRef: null });
+      if (Array.isArray(files)) {
+        return new Set(
+          files.map((file) => String(file || '').replace(/\\/g, '/').replace(/^\.\/+/, '')).filter(Boolean),
+        );
+      }
+    } catch {
+      // fall back to status text
+    }
+  }
+  return statusShort || null;
+}
+
+function pathChangedBeforeCall(snapshot, relPath) {
+  const rel = String(relPath || '').replace(/\\/g, '/').replace(/^\.\/+/, '');
+  if (!rel) return false;
+  if (snapshot instanceof Set) return snapshot.has(rel);
+  return statusMentionsPath(snapshot, rel);
 }
 
 function stripFencedCodeBlocks(text) {
@@ -540,6 +736,7 @@ export function buildPreAuditContext({
   missingResponseIds = [],
   humanEditNote = null,
   selfReviewExists = false,
+  config = null,
 } = {}) {
   const lines = [];
   if (verifyInfo) {
@@ -566,9 +763,9 @@ export function buildPreAuditContext({
     );
   }
   const planPath = path.join(cwd, '.ai', 'plan.md');
-  if (Array.isArray(changedFiles) && changedFiles.length > 0 && fs.existsSync(planPath)) {
-    const planText = fs.readFileSync(planPath, 'utf8');
-    const scopePatterns = extractScopePatternsFromPlan(planText);
+  const planTextForContext = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+  if (Array.isArray(changedFiles) && changedFiles.length > 0 && planTextForContext) {
+    const scopePatterns = extractScopePatternsFromPlan(planTextForContext);
     if (scopePatterns.length > 0) {
       const outOfScope = changedFiles.filter((f) => !isFileMatchedByScope(f, scopePatterns));
       if (outOfScope.length > 0) {
@@ -577,6 +774,54 @@ export function buildPreAuditContext({
         );
       } else {
         lines.push('Scope check: all modified files match `## Scope & Files`');
+      }
+    }
+  }
+  if (planTextForContext) {
+    const liveInfo = inspectLiveVerificationPlan(planTextForContext, { cwd, config });
+    if (liveInfo.enabled) {
+      const casesFile = liveInfo.casesFileRelPath || liveInfo.testCasesFileRaw || '.ai/live-verify-cases.md';
+      lines.push(`Live verification cases file: \`${casesFile}\``);
+      const allCases = liveInfo.allCases || liveInfo.cases || [];
+      const affected = Array.isArray(liveInfo.affectedSurfaces) ? liveInfo.affectedSurfaces : [];
+      const passedSet = new Set(
+        (Array.isArray(state?.liveVerifyProgress?.passedCases) ? state.liveVerifyProgress.passedCases : [])
+          .map((id) => String(id || '').toUpperCase()),
+      );
+      const exemptions = Array.isArray(liveInfo.surfaceExemptions) ? liveInfo.surfaceExemptions : [];
+      const surfaceParts = affected.map((surface) => {
+        const planIds = allCases
+          .filter((c) => String(c.surface || '').toLowerCase() === surface)
+          .map((c) => c.id);
+        const passedCount = planIds.filter((id) => passedSet.has(String(id).toUpperCase())).length;
+        const exempt = exemptions.find(
+          (e) => e && e.surface === surface && e.valid !== false && String(e.reason || '').trim(),
+        );
+        return `${surface}: passed=${passedCount}/${planIds.length}${planIds.length > 0 ? ` planned=${planIds.join(', ')}` : ''}${exempt ? ` (exempt: ${exempt.reason})` : ''}`;
+      });
+      if (surfaceParts.length > 0) {
+        lines.push(`Live verification coverage summary (surface -> passed/planned): ${surfaceParts.join('; ')}`);
+      }
+      if (Array.isArray(changedFiles) && changedFiles.length > 0) {
+        const diffSurfaces = detectSurfacesFromScope(cwd, changedFiles.join('\n'), planTextForContext);
+        const missingCoverage = diffSurfaces.filter((surface) => {
+          const exempt = exemptions.some(
+            (e) => e && e.surface === surface && e.valid !== false && String(e.reason || '').trim(),
+          );
+          if (exempt) return false;
+          const coveredCase = allCases.some(
+            (c) => c.valid && String(c.surface || '').toLowerCase() === surface,
+          );
+          const listed = affected.includes(surface);
+          return !listed || !coveredCase;
+        });
+        if (missingCoverage.length > 0) {
+          lines.push(
+            `Surface drift: actual diff changes ${missingCoverage.join(', ')} surface(s) with no planned E2E coverage or exemption (inspect cases file for missing/outdated cases)`,
+          );
+        } else if (diffSurfaces.length > 0) {
+          lines.push(`Surface coverage check: actual diff surfaces (${diffSurfaces.join(', ')}) match Live Verification Plan coverage`);
+        }
       }
     }
   }
@@ -944,12 +1189,12 @@ function findMissingScopePaths(cwd, planText) {
 /**
  * Zero-cost local pre-flight check run right before Stage 2 refine.
  */
-export function preflightPlan(cwd, planText, config = null) {
+export function preflightPlan(cwd, planText, config = null, { probeLiveEnv = null } = {}) {
   const skeleton = ensurePlanSkeleton(planText);
   const missingFiles = findMissingScopePaths(cwd, skeleton.plan);
   const verifyReady = isVerifyReady(skeleton.plan, config);
   const lockedPlanReady = hasRealLockedPlan(skeleton.plan);
-  const liveVerifyInfo = inspectLiveVerificationPlan(skeleton.plan, { cwd });
+  const liveVerifyInfo = inspectLiveVerificationPlan(skeleton.plan, { cwd, config });
   const liveVerifyReady = isLiveVerifyPlanReady(skeleton.plan, { cwd, config });
   const notes = [];
   if (missingFiles.length > 0) {
@@ -963,6 +1208,44 @@ export function preflightPlan(cwd, planText, config = null) {
   }
   if (!liveVerifyReady) {
     notes.push(...formatLiveVerifyPreflightNotes(liveVerifyInfo));
+  } else if (liveVerifyInfo.enabled) {
+    // Include non-blocking heuristic warnings (web/desktop) even when readiness passes.
+    for (const note of liveVerifyInfo.scopeNotes || []) {
+      if (/^Scope heuristic suggests/.test(note)) notes.push(note);
+    }
+  }
+  let androidProbe = null;
+  const preflightAndroidExempt = surfaceListFromExemptions(liveVerifyInfo.surfaceExemptions).has('android');
+  const needsAndroidProbe =
+    liveVerifyInfo.enabled &&
+    (liveVerifyInfo.drivers.includes('adb') ||
+      (!preflightAndroidExempt &&
+        (liveVerifyInfo.affectedSurfaces.includes('android') ||
+          (liveVerifyInfo.detectedSurfaces || []).includes('android'))));
+  if (needsAndroidProbe && config?.liveVerify !== false) {
+    const probeFn = typeof probeLiveEnv === 'function' ? probeLiveEnv : probeLiveVerifyEnvironment;
+    try {
+      androidProbe = probeFn({
+        cwd,
+        planInfo: {
+          ...liveVerifyInfo,
+          drivers: ['adb'],
+        },
+        execSyncFn: undefined,
+      });
+      if (androidProbe && androidProbe.ok !== true) {
+        notes.push(
+          `Android environment probe not ready: ${androidProbe.blockedReason || 'unknown'}${androidProbe.humanAction ? ` — ${androidProbe.humanAction}` : ''}`,
+        );
+      }
+    } catch (probeErr) {
+      androidProbe = {
+        ok: false,
+        blockedReason: `probe_error:${probeErr?.message || probeErr}`,
+        humanAction: '修复 Android/adb 环境后运行 super-orch --resume',
+      };
+      notes.push(`Android environment probe failed: ${androidProbe.blockedReason}`);
+    }
   }
   return {
     plan: skeleton.plan,
@@ -973,6 +1256,7 @@ export function preflightPlan(cwd, planText, config = null) {
     lockedPlanReady,
     liveVerifyReady,
     liveVerifyInfo,
+    androidProbe,
     notes,
   };
 }
@@ -1187,7 +1471,7 @@ function formatSec(sec) {
   return `${m}m${s}s`;
 }
 
-function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
+function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }) {
   const stats = computeRunStats(state);
   let neoTokens = 0;
   let coderTokens = 0;
@@ -1235,6 +1519,36 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
     `- **Live Verify Status**: ${state.liveVerifyStatus || 'n/a'}${state.liveVerifyMetrics ? ` (attempts=${state.liveVerifyMetrics.attemptCount ?? 0}, passedCases=${state.liveVerifyMetrics.passedCaseCount ?? 0}, failedCases=${state.liveVerifyMetrics.failedCaseCount ?? 0}, pendingCases=${state.liveVerifyMetrics.pendingCaseCount ?? 0}, fixRounds=${state.liveVerifyMetrics.totalFixRoundsRun ?? 0}, triage=${state.liveVerifyMetrics.triageCount ?? 0}, liveFixMadeChanges=${Boolean(state.liveVerifyMetrics.liveFixMadeChanges)}, postLiveAudit=${state.liveVerifyMetrics.postLiveAuditVerdict || (state.liveVerifyMetrics.postLiveAuditRan ? 'ran' : 'n/a')}, fixPostLive=${Boolean(state.liveVerifyMetrics.fixPostLiveRan)}, fallbackToDeskdive=${Boolean(state.liveVerifyMetrics.fallbackToDeskdive)})` : ''}`,
     `- **Live Verify Drivers**: ${Array.isArray(state.liveVerifyMetrics?.driversUsed) && state.liveVerifyMetrics.driversUsed.length > 0 ? state.liveVerifyMetrics.driversUsed.join(', ') : (state.liveVerifyProgress?.driversUsed?.length ? state.liveVerifyProgress.driversUsed.join(', ') : 'n/a')}`,
+    `- **Live Verify Cases File**: ${state.liveVerifyCasesFile || state.config?.liveCasesFile || '.ai/live-verify-cases.md'}`,
+    `- **Live Verify Coverage**: ${
+      state.liveVerifyCoverage && typeof state.liveVerifyCoverage === 'object'
+        ? `${state.liveVerifyCoverage.ok === false ? 'blocked' : 'ok'}${Array.isArray(state.liveVerifyCoverage.affectedSurfaces) && state.liveVerifyCoverage.affectedSurfaces.length > 0 ? ` (surfaces=${state.liveVerifyCoverage.affectedSurfaces.join(', ')})` : ''}${Array.isArray(state.liveVerifyCoverage.missingSurfaces) && state.liveVerifyCoverage.missingSurfaces.length > 0 ? ` missing=${state.liveVerifyCoverage.missingSurfaces.join(', ')}` : ''}${Array.isArray(state.liveVerifyCoverage.exemptions) && state.liveVerifyCoverage.exemptions.length > 0 ? ` exempt=${state.liveVerifyCoverage.exemptions.join(', ')}` : ''}`
+        : 'n/a'
+    }`,
+    `- **Input Gate Needs Human**: ${
+      state.inputGateNeedsHuman && typeof state.inputGateNeedsHuman === 'object'
+        ? [
+            Array.isArray(state.inputGateNeedsHuman.missingEnvKeys) && state.inputGateNeedsHuman.missingEnvKeys.length > 0
+              ? `missingEnvKeys=${state.inputGateNeedsHuman.missingEnvKeys.join(', ')}`
+              : null,
+            Array.isArray(state.inputGateNeedsHuman.missingManualTasks) && state.inputGateNeedsHuman.missingManualTasks.length > 0
+              ? `missingManualTasks=${state.inputGateNeedsHuman.missingManualTasks.join(', ')}`
+              : null,
+            state.inputGateNeedsHuman.missingEnvProbe
+              ? `missingEnvProbe=${state.inputGateNeedsHuman.missingEnvProbe.blockedReason || state.inputGateNeedsHuman.missingEnvProbe.reason || 'blocked'}`
+              : null,
+            state.inputGateNeedsHuman.inputsFile ? `inputsFile=${state.inputGateNeedsHuman.inputsFile}` : null,
+            state.inputGateNeedsHuman.casesFile ? `casesFile=${state.inputGateNeedsHuman.casesFile}` : null,
+          ]
+            .filter(Boolean)
+            .join('; ') || 'pending'
+        : 'none'
+    }`,
+    `- **Live Verify Wait**: ${
+      state.liveVerifyWait && typeof state.liveVerifyWait === 'object'
+        ? `active=${Boolean(state.liveVerifyWait.active)}${state.liveVerifyWait.action ? `, action=${state.liveVerifyWait.action}` : ''}${state.liveVerifyWait.timeoutMs != null ? `, timeoutMs=${state.liveVerifyWait.timeoutMs}` : ''}${state.liveVerifyWait.inputsFile ? `, inputsFile=${state.liveVerifyWait.inputsFile}` : ''}`
+        : 'none'
+    }`,
     '',
     '## Completed Steps',
     ...state.completedSteps.map((name) => {
@@ -1296,6 +1610,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     '',
     '## Key Artifacts',
     '- Plan: `.ai/plan.md`',
+    `- Live Verify Cases: \`${state.liveVerifyCasesFile || state.config?.liveCasesFile || '.ai/live-verify-cases.md'}\``,
     ...(fs.existsSync(path.join(cwd, '.ai', 'report.md')) ? ['- Distilled Report: `.ai/report.md`'] : []),
     ...(state.formalReportPath ? [`- Formal Report: \`${state.formalReportPath}\``] : []),
     ...(state.archiveDir ? [`- Run Archive: \`${state.archiveDir}\``] : []),
@@ -1328,7 +1643,8 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
   ];
 
   const outPath = path.join(cwd, '.ai', 'summary.md');
-  fs.writeFileSync(outPath, `${lines.join('\n')}\n`, 'utf8');
+  const content = redactSecretValues(`${lines.join('\n')}\n`, redactValues);
+  fs.writeFileSync(outPath, content, 'utf8');
   return outPath;
 }
 
@@ -1350,12 +1666,78 @@ export async function runPipeline({
 
   const planPath = path.join(cwd, '.ai', 'plan.md');
   const taskPath = path.join(cwd, '.ai', 'task.md');
-
+  let currentRedactionValues = [];
+  const getPlanText = () => (fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '');
+  const collectRedactionValues = (fileEnv, requiredInputs, mergedEnv) => {
+    const rawValues = [];
+    for (const [key, value] of Object.entries(fileEnv || {})) {
+      if (/^ACK_/i.test(key)) continue;
+      if (typeof value === 'string') rawValues.push(value);
+    }
+    for (const item of Array.isArray(requiredInputs?.env) ? requiredInputs.env : []) {
+      const key = item?.key;
+      if (key && mergedEnv && mergedEnv[key] !== undefined) rawValues.push(mergedEnv[key]);
+    }
+    return [
+      ...new Set(
+        rawValues
+          .map((v) => String(v ?? ''))
+          .filter(
+            (v) =>
+              v.trim().length >= 4 &&
+              !/^(?:1|true|false|yes|no|on|off)$/i.test(v.trim()),
+          ),
+      ),
+    ];
+  };
+  const ensureRedactionValuesInitialized = () => {
+    if (currentRedactionValues.length > 0) return;
+    const inputsPath = getLiveInputsFilePath(cwd);
+    if (!fs.existsSync(inputsPath)) return;
+    try {
+      const fileEnv = loadLiveInputsEnv(inputsPath);
+      const requiredInputs = inspectPlan(getPlanText()).requiredHumanInputs || { env: [] };
+      const mergedEnv = mergeLiveEnv(process.env, fileEnv);
+      currentRedactionValues = collectRedactionValues(fileEnv, requiredInputs, mergedEnv);
+    } catch {
+      // best-effort redaction initialization
+    }
+  };
+  const inspectPlan = (planText, extra = {}) => inspectLiveVerificationPlan(planText ?? '', { cwd, config, ...extra });
+  const getLiveCasesResolution = (planText = getPlanText()) => {
+    const info = inspectPlan(planText);
+    const casesFile =
+      info.casesFile ||
+      resolveLiveCasesFile(cwd, {
+        config,
+        planCasesFile: info.hasTestCasesFileField ? info.testCasesFileRaw : null,
+        planUsesNewFormat: info.usesNewFormat,
+      });
+    return { info, casesFile };
+  };
+  const getCasesExtraExcludes = (planText = getPlanText()) => {
+    const info = inspectPlan(planText);
+    const rel = info.casesFileRelPath || info.casesFile?.relPath;
+    if (rel && !rel.startsWith('.ai/')) return [rel];
+    return [];
+  };
+  const getDiffExcludes = (planText = getPlanText()) => {
+    const base = Array.isArray(config.diffExcludes) ? config.diffExcludes : [];
+    const extra = getCasesExtraExcludes(planText).map((rel) => `:!${rel}`);
+    return [...new Set([...base, ...extra])];
+  };
+  const getLiveCasesProtectionEntries = (planText = getPlanText()) => {
+    const { info, casesFile } = getLiveCasesResolution(planText);
+    if (info.casesFileInvalid || info.casesFileConflict) return [];
+    const rel = info.casesFileRelPath || casesFile?.relPath;
+    if (!rel) return [];
+    return [{ name: rel, full: path.resolve(cwd, rel) }];
+  };
   const liveVerifyPlanEnabled = () => {
     if (config.liveVerify === false) return false;
     if (!fs.existsSync(planPath)) return false;
     try {
-      return inspectLiveVerificationPlan(fs.readFileSync(planPath, 'utf8'), { cwd }).enabled;
+      return inspectPlan(fs.readFileSync(planPath, 'utf8')).enabled;
     } catch {
       return false;
     }
@@ -1422,6 +1804,20 @@ export async function runPipeline({
       ...state.reviewMetrics,
     };
     state.refineNeedsHuman = null;
+    state.inputGateNeedsHuman =
+      state.inputGateNeedsHuman && typeof state.inputGateNeedsHuman === 'object'
+        ? state.inputGateNeedsHuman
+        : null;
+    state.inputGatePauseCount = Math.max(0, Number(state.inputGatePauseCount || 0) || 0);
+    state.liveVerifyCasesFile =
+      state.liveVerifyCasesFile || state.config?.liveCasesFile || '.ai/live-verify-cases.md';
+    state.liveVerifyCoverage =
+      state.liveVerifyCoverage && typeof state.liveVerifyCoverage === 'object'
+        ? state.liveVerifyCoverage
+        : null;
+    state.liveVerifyWait =
+      state.liveVerifyWait && typeof state.liveVerifyWait === 'object' ? state.liveVerifyWait : null;
+    if (state.liveVerifyWait) state.liveVerifyWait = null;
 
     state.liveVerifyStatus = state.liveVerifyStatus ?? null;
     const prevLiveProgress =
@@ -1459,11 +1855,22 @@ export async function runPipeline({
       driversUsed: Array.isArray(prevLiveProgress.driversUsed)
         ? prevLiveProgress.driversUsed.map(String)
         : [],
+      waitCount: toNonNegInt(prevLiveProgress.waitCount),
     };
     state.liveVerifyNeedsHuman =
       state.liveVerifyNeedsHuman && typeof state.liveVerifyNeedsHuman === 'object'
         ? state.liveVerifyNeedsHuman
         : null;
+    if (state.inputGateNeedsHuman || state.currentStep === 'input_gate') {
+      const inputGateCompleted = state.completedSteps.includes('input_gate');
+      if (!inputGateCompleted && state.steps && Object.prototype.hasOwnProperty.call(state.steps, 'input_gate')) {
+        delete state.steps.input_gate;
+      }
+      if (state.inputGateNeedsHuman) {
+        logger.info('[resume] Re-checking pre-implement human input gate after human input...');
+      }
+      state.inputGateNeedsHuman = null;
+    }
     state.liveVerifyGateApproved = Boolean(state.liveVerifyGateApproved);
     state.liveVerifyMetrics =
       state.liveVerifyMetrics && typeof state.liveVerifyMetrics === 'object'
@@ -1477,13 +1884,16 @@ export async function runPipeline({
         state.liveVerifyNeedsHuman = null;
       } else if (
         lvPause.kind === 'live_verify_env_blocked' ||
-        lvPause.kind === 'live_verify_lock_busy'
+        lvPause.kind === 'live_verify_lock_busy' ||
+        lvPause.kind === 'live_verify_coverage_gap'
       ) {
         state.liveVerifyNeedsHuman = null;
       } else if (lvPause.kind === 'live_verify_failed' || lvPause.kind === 'live_triage_abort') {
         state.liveVerifyNeedsHuman = null;
         state.liveVerifyProgress.fixRoundsRun = 0;
         state.liveVerifyProgress.passedCases = [];
+        state.liveVerifyProgress.driversUsed = [];
+        state.liveVerifyProgress.lastStatus = null;
         clearStaleLiveVerifyBlocker();
       } else if (lvPause.kind === 'post_live_strict_audit_gate') {
         for (const stepName of ['audit_post_live', 'fix_post_live']) {
@@ -1567,8 +1977,83 @@ export async function runPipeline({
     }
   }
 
+  const refreshLiveVerifyState = (info) => {
+    if (!info) return;
+    if (info.casesFileRelPath) state.liveVerifyCasesFile = info.casesFileRelPath;
+    const coverageOk = Boolean(
+      info.coverage?.ok !== false &&
+        !info.scopeAndroidUncovered &&
+        !info.casesFileConflict &&
+        !info.casesFileInvalid &&
+        !info.casesFileMissing &&
+        !info.casesFileUnreadable &&
+        (info.duplicateCaseIds || []).length === 0 &&
+        (info.requiredInputsErrors || []).length === 0 &&
+        (info.casesFileMissingSurface || []).length === 0 &&
+        (info.invalidSurfaces || []).length === 0,
+    );
+    state.liveVerifyCoverage = {
+      ok: coverageOk,
+      affectedSurfaces: [...(info.affectedSurfaces || [])],
+      missingSurfaces: [...(info.coverage?.missingSurfaces || [])],
+      exemptions: (info.surfaceExemptions || []).map((e) => `${e.surface}: ${e.reason}`),
+      missingSurfaceCases: [...(info.coverage?.missingSurfaceCases || [])],
+      duplicateCaseIds: [...(info.duplicateCaseIds || [])],
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  const getLiveReadinessBreakdown = (planText) => {
+    const info = inspectPlan(planText);
+    if (!info.enabled) {
+      return { info, liveCasesReady: true, liveCoverageReady: true };
+    }
+    const liveCasesReady = !(
+      info.casesFileInvalid ||
+      info.casesFileConflict ||
+      info.casesFileMissing ||
+      info.casesFileUnreadable ||
+      (info.duplicateCaseIds || []).length > 0 ||
+      (info.requiredInputsErrors || []).length > 0
+    );
+    const liveCoverageReady = Boolean(
+      info.coverage?.ok !== false &&
+        !info.scopeAndroidUncovered &&
+        (info.casesFileMissingSurface || []).length === 0 &&
+        (info.invalidSurfaces || []).length === 0,
+    );
+    return { info, liveCasesReady, liveCoverageReady };
+  };
+
+  const redactWithCurrentSecrets = (value) => redactSecretValues(value, currentRedactionValues);
+
+  const getStage7LiveEnvContext = () => {
+    const info = inspectPlan(getPlanText());
+    refreshLiveVerifyState(info);
+    const requiredInputs =
+      info.requiredHumanInputs && typeof info.requiredHumanInputs === 'object'
+        ? info.requiredHumanInputs
+        : { env: [], manual: [], errors: [] };
+    const inputsPath = getLiveInputsFilePath(cwd);
+    const fileEnv = loadLiveInputsEnv(inputsPath);
+    const mergedEnv = mergeLiveEnv(process.env, fileEnv);
+    const redactValues = collectRedactionValues(fileEnv, requiredInputs, mergedEnv);
+    currentRedactionValues = redactValues;
+    return {
+      planInfo: info,
+      requiredInputs,
+      inputsPath,
+      fileEnv,
+      mergedEnv,
+      extraEnv: mergedEnv,
+      redactValues,
+    };
+  };
+
+  const orcaAgentHooksEnabled = orca?.agentHooksEnabled === true;
   let activeOrcaHookTarget = null;
   const reportOrcaAgentStatus = async (payload) => {
+    if (!orcaAgentHooksEnabled) return null;
     if (!orca || typeof orca.reportAgentStatus !== 'function') return null;
     const request = { ...payload };
     if (!request.target && activeOrcaHookTarget) request.target = activeOrcaHookTarget;
@@ -1580,6 +2065,7 @@ export async function runPipeline({
   };
 
   const queueOrcaWorking = () => {
+    if (!orcaAgentHooksEnabled) return;
     if (!orca || typeof orca.reportAgentStatus !== 'function') return;
     try {
       const request = { state: 'working' };
@@ -1611,6 +2097,7 @@ export async function runPipeline({
     expectedErrorAt = null,
     expectedFinishedAt = null,
   } = {}) => {
+    if (!orcaAgentHooksEnabled) return null;
     if (!orca || typeof orca.repostAgentStatusLater !== 'function') return null;
     try {
       return orca.repostAgentStatusLater({
@@ -1688,7 +2175,14 @@ export async function runPipeline({
 
   const normalizeStage7HumanRecord = (record = {}) => {
     const kind = record.kind || 'live_verify_failed';
-    const humanAction = String(record.humanAction || '请处理人工阻断后运行 super-orch --resume').trim();
+    const humanAction = redactWithCurrentSecrets(
+      String(record.humanAction || '请处理人工阻断后运行 super-orch --resume').trim(),
+    );
+    const safeRecord = {
+      ...record,
+      summary: record.summary != null ? redactWithCurrentSecrets(String(record.summary)) : record.summary,
+      blockedReason: record.blockedReason != null ? redactWithCurrentSecrets(String(record.blockedReason)) : record.blockedReason,
+    };
     const tag =
       record.tag ||
       (/(?:登录|扫码|验证码|2fa|二次认证|认证|login|qr)/i.test(humanAction)
@@ -1697,13 +2191,21 @@ export async function runPipeline({
           ? '切DeskDive'
           : kind === 'live_verify_failed'
             ? 'E2E失败'
-            : '人工确认');
-    const comment =
+            : kind === 'live_verify_coverage_gap'
+              ? '覆盖缺口'
+              : '人工确认');
+    const rawComment =
       record.comment ||
       (tag === '切DeskDive' || tag === 'E2E失败'
         ? `🙋 [${tag}] ${humanAction}`
         : `🙋 [${tag}] ${humanAction}${/--resume/.test(humanAction) ? '' : ' · 完成后运行 super-orch --resume'}`);
-    return { ...record, kind, tag, humanAction, comment };
+    const comment = redactWithCurrentSecrets(String(rawComment));
+    return { ...safeRecord, kind, tag, humanAction, comment };
+  };
+
+  const ensureResumeHint = (text) => {
+    const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+    return /--resume/.test(cleaned) ? cleaned : `${cleaned} · 处理后运行 super-orch --resume 续跑`;
   };
 
   const notifyLiveVerifyHuman = (record = {}) => {
@@ -1724,6 +2226,22 @@ export async function runPipeline({
       }
     }
     return info;
+  };
+
+  const notifyStage7HumanOnce = async (record = {}) => {
+    const info = notifyLiveVerifyHuman(record);
+    const question = ensureResumeHint(info.comment);
+    const reportResult = await reportOrcaAgentStatus({
+      state: 'needs_input',
+      header: 'Super-Orch',
+      question,
+    });
+    ringOrcaBellFallback(reportResult);
+    logger.err(`${info.comment}`);
+    logger.info(
+      `Stage 7 paused (${info.kind}) — resolve "${info.humanAction}" (see .ai/e2e-report.md) and run \`super-orch --resume\` to continue.`,
+    );
+    return { info, question };
   };
 
   const pauseLiveVerifyHuman = ({
@@ -1873,8 +2391,13 @@ export async function runPipeline({
     title,
     initialSessionId = null,
     timeoutMs = config.stepTimeoutMs,
+    extraEnv = null,
+    redactValues = null,
   }) => {
     let capturedSessionId = initialSessionId || null;
+    const liveEnvExtras = extraEnv && typeof extraEnv === 'object' ? extraEnv : null;
+    const secretValues = Array.isArray(redactValues) ? redactValues : [];
+    const redactCallText = (value) => redactSecretValues(value, secretValues);
 
     const res = await withSmartRetry({
       maxRetries: config.maxTransientRetries,
@@ -1895,7 +2418,7 @@ export async function runPipeline({
             ? `resuming session ${capturedSessionId.slice(0, 12)}...`
             : 'restarting';
         logger.warn(
-          `[RETRY ${nextAttempt}/${maxRetries}] opencode (${stageLabel}) hit ${info.category}: ${info.reason} — ${modeNote} in ${Math.round(delayMs / 1000)}s`,
+          `[RETRY ${nextAttempt}/${maxRetries}] opencode (${stageLabel}) hit ${info.category}: ${redactCallText(info.reason)} — ${modeNote} in ${Math.round(delayMs / 1000)}s`,
         );
         syncOrcaBadge({
           icon: '⏳',
@@ -1950,6 +2473,7 @@ export async function runPipeline({
             timeoutMs,
             idleTimeoutMs: config.idleTimeoutMs,
             verbose: config.verbose,
+            ...(liveEnvExtras ? { extraEnv: liveEnvExtras, redactValues: secretValues } : {}),
             onSessionId: (sid) => {
               if (!sid) return;
               capturedSessionId = sid;
@@ -1987,7 +2511,7 @@ export async function runPipeline({
             durationSec: (Date.now() - attemptStartedAt) / 1000,
             usage: null,
             ok: false,
-            error: err?.message,
+            error: redactCallText(err?.message),
           });
           if (attemptSessionId && isInvalidSessionError(err)) {
             // Saved/resumed session no longer exists (e.g. stale state from another run): drop it and
@@ -1998,9 +2522,21 @@ export async function runPipeline({
               saveState(cwd, state);
             }
             throw createTypedError(
-              `opencode session ${String(attemptSessionId).slice(0, 12)} is invalid or expired (${err?.message || 'session error'}); retrying in a fresh session`,
+              redactCallText(
+                `opencode session ${String(attemptSessionId).slice(0, 12)} is invalid or expired (${err?.message || 'session error'}); retrying in a fresh session`,
+              ),
               { kind: 'invalid_session', retryable: true, sessionId: null },
             );
+          }
+          if (secretValues.length > 0 && err && typeof err.message === 'string') {
+            const redacted = redactCallText(err.message);
+            if (redacted !== err.message) {
+              try {
+                err.message = redacted;
+              } catch {
+                throw createTypedError(redacted, { kind: err.errorKind || 'non_retryable', retryable: false, sessionId: err.sessionId });
+              }
+            }
           }
           throw err;
         }
@@ -2047,16 +2583,18 @@ export async function runPipeline({
     });
 
     const contextDiffPath = path.join(cwd, '.ai', 'replan-context.diff');
+    const beforeReplanPlanForDiff = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
     git.writeDiffFile(cwd, {
       fromRef: rollbackRef || state.baseCommit,
       toRef: null,
       outPath: contextDiffPath,
       maxChars: config.maxDiffChars,
-      diffExcludes: config.diffExcludes,
+      diffExcludes: getDiffExcludes(beforeReplanPlanForDiff),
     });
 
     const canRollback = Boolean(canSafeRollback && rollbackRef && git.isGitRepo(cwd));
     const beforeReplanPlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : null;
+    const replanCasesExtraExcludes = getCasesExtraExcludes(beforeReplanPlan || '');
     const beforeReplanFingerprint =
       typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
     const neoRes = await callAgy({
@@ -2144,8 +2682,8 @@ export async function runPipeline({
 
     if (decision === 'ROLLBACK_AND_REPLAN') {
       if (canRollback) {
-        git.rollbackWorkingTreeTo(cwd, rollbackRef);
-        logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .ai/)`);
+        git.rollbackWorkingTreeTo(cwd, rollbackRef, { extraExcludes: replanCasesExtraExcludes });
+        logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .ai/ and custom live cases file)`);
         // Remove partial stage response artifacts so stale claims cannot mislead later audits.
         const stageResponseMap = {
           self_review: 'self-review.md',
@@ -2193,9 +2731,9 @@ export async function runPipeline({
     });
 
     const stageProtectedExtras = (() => {
-      if (stageLabel === 'self_review') return ['self.diff'];
+      if (stageLabel === 'self_review') return ['self.diff', ...getLiveCasesProtectionEntries()];
       const m = String(stageLabel || '').match(/^fix_(\d+)$/);
-      return m ? [`review-${m[1]}.diff`] : [];
+      return m ? [`review-${m[1]}.diff`, ...getLiveCasesProtectionEntries()] : [...getLiveCasesProtectionEntries()];
     })();
     const freshGuardSnapshot = snapshotProtectedAiFiles(cwd, stageProtectedExtras);
     const freshRes = await callOpencode({
@@ -2226,6 +2764,7 @@ export async function runPipeline({
     canSafeRollback = false,
     protectedAiExtras = [],
     skipVerifyIfUnchanged = false,
+    allowCasesUpdate = false,
   }) => {
     const restoredProtectedFiles = [];
     const rememberRestored = (names) => {
@@ -2233,8 +2772,12 @@ export async function runPipeline({
         if (!restoredProtectedFiles.includes(name)) restoredProtectedFiles.push(name);
       }
     };
+    const liveCasesProtection = allowCasesUpdate ? [] : getLiveCasesProtectionEntries();
     const callCoder = async (opts) => {
-      const snapshot = snapshotProtectedAiFiles(cwd, protectedAiExtras);
+      const snapshot = snapshotProtectedAiFiles(cwd, [
+        ...protectedAiExtras,
+        ...liveCasesProtection,
+      ]);
       const res = await callOpencode(opts);
       const restored = restoreProtectedAiFiles(cwd, snapshot, { logger, stageLabel: opts.stageLabel });
       if (restored.length > 0) {
@@ -2405,9 +2948,11 @@ export async function runPipeline({
 
   // Clear any previous needs-input state (including a saved pane when resuming from chat/another terminal).
   const currentHookTarget =
-    orca && typeof orca.getAgentHookTarget === 'function' ? orca.getAgentHookTarget() : null;
+    orcaAgentHooksEnabled && orca && typeof orca.getAgentHookTarget === 'function'
+      ? orca.getAgentHookTarget()
+      : null;
   const savedHookTarget =
-    resume && state.orcaAttentionTarget && typeof state.orcaAttentionTarget === 'object'
+    orcaAgentHooksEnabled && resume && state.orcaAttentionTarget && typeof state.orcaAttentionTarget === 'object'
       ? state.orcaAttentionTarget
       : null;
   if (
@@ -2437,14 +2982,44 @@ export async function runPipeline({
           throw new Error('Missing .ai/task.md and .ai/plan.md. Provide --task or create .ai/plan.md first.');
         }
         setProgress('plan', `${stageTag(1)} Neo 制定初始计划 (.ai/plan.md)`);
+        const prePlanCasesExcludes = (() => {
+          try {
+            const r = resolveLiveCasesFile(cwd, { config });
+            return r.invalid || r.conflict || !r.relPath || r.relPath.startsWith('.ai/') ? [] : [r.relPath];
+          } catch {
+            return [];
+          }
+        })();
+        const beforePlanStatus =
+          typeof git.getStatusShort === 'function' ? git.getStatusShort(cwd) : '';
+        const beforePlanChangedSnapshot = captureChangedPathsSnapshot(git, cwd, beforePlanStatus);
         const beforePlanFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: prePlanCasesExcludes })
+            : null;
         const res = await callAgy({
           stageLabel: 'plan',
           prompt: PROMPTS.neoInitialPlan(),
         });
+        const planTextAfterStage1 = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+        const postPlanCasesExcludes = (() => {
+          const set = new Set(prePlanCasesExcludes);
+          if (!planTextAfterStage1) return [...set];
+          try {
+            const info = inspectPlan(planTextAfterStage1);
+            const rel = info.casesFileRelPath || info.casesFile?.relPath;
+            if (rel && !rel.startsWith('.ai/') && !pathChangedBeforeCall(beforePlanChangedSnapshot, rel)) {
+              set.add(rel);
+            }
+          } catch {
+            // ignore resolution failure; fall back to pre-plan excludes
+          }
+          return [...set];
+        })();
         const afterPlanFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: postPlanCasesExcludes })
+            : null;
         if (beforePlanFingerprint && afterPlanFingerprint && beforePlanFingerprint !== afterPlanFingerprint) {
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
@@ -2473,7 +3048,9 @@ export async function runPipeline({
     const refinePrevPlanPath = path.join(cwd, '.ai', 'refine-prev-plan.md');
     const refinePlanDiffPath = path.join(cwd, '.ai', 'refine-plan.diff');
     if (config.maxRefineRounds > 0 && !state.refineLocked && fs.existsSync(planPath)) {
-      const preflight = preflightPlan(cwd, fs.readFileSync(planPath, 'utf8'), config);
+      const preflight = preflightPlan(cwd, fs.readFileSync(planPath, 'utf8'), config, {
+        ...(typeof deps.probeLiveEnv === 'function' ? { probeLiveEnv: deps.probeLiveEnv } : {}),
+      });
       if (preflight.changed) {
         fs.writeFileSync(planPath, preflight.plan, 'utf8');
         logger.info(`[preflight] Added missing plan section(s): ${preflight.addedSections.join(', ')}`);
@@ -2481,6 +3058,17 @@ export async function runPipeline({
       preflightNotes = preflight.notes;
       for (const note of preflightNotes) {
         logger.warn(`[preflight] ${note}`);
+      }
+      if (preflight.liveVerifyInfo?.enabled) {
+        refreshLiveVerifyState(preflight.liveVerifyInfo);
+        if (preflight.androidProbe) {
+          state.liveVerifyPrepProbe = {
+            at: new Date().toISOString(),
+            ok: preflight.androidProbe.ok === true,
+            blockedReason: preflight.androidProbe.blockedReason || null,
+          };
+        }
+        saveState(cwd, state);
       }
     }
 
@@ -2503,6 +3091,10 @@ export async function runPipeline({
           }
         }
         const reuseRefineSession = state.sessions.coderRefine || null;
+        const beforeCasesInfo = getLiveCasesResolution(beforePlan);
+        const refineCasesSnapshot = snapshotProtectedAiFiles(cwd, getLiveCasesProtectionEntries(beforePlan)).filter(
+          (item) => !PROTECTED_CODER_AI_FILES.includes(item.name),
+        );
         const beforeFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callOpencode({
@@ -2513,15 +3105,26 @@ export async function runPipeline({
             preflightNotes,
             hasPlanDiff,
             resumedSession: Boolean(reuseRefineSession),
+            casesFile: beforeCasesInfo.casesFile?.relPath || null,
           }),
           initialSessionId: reuseRefineSession,
           title: `Super-Orch refine-ask #${round}`,
         });
         const afterFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        const refineCasesRestored = restoreProtectedAiFiles(cwd, refineCasesSnapshot, {
+          logger,
+          stageLabel: askStep,
+        });
+        if (refineCasesRestored.length > 0) {
+          ensureReviewMetrics().protectedAiRestoredCount += refineCasesRestored.length;
+        }
         if (beforeFingerprint && afterFingerprint && beforeFingerprint !== afterFingerprint) {
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
+          if (refineCasesRestored.length > 0) {
+            // snapshots already restored above
+          }
           if (beforePlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforePlan) {
             fs.writeFileSync(planPath, beforePlan, 'utf8');
             logger.warn(`[${askStep}] Restored .ai/plan.md to pre-refine snapshot before halting.`);
@@ -2556,6 +3159,7 @@ export async function runPipeline({
         const lockedPlanReady = hasRealLockedPlan(planText);
         const verifySectionReady = isVerifyReady(planText, config);
         const liveVerifyReady = isLiveVerifyPlanReady(planText, { cwd, config });
+        const askLiveReadiness = getLiveReadinessBreakdown(planText);
         const canAutoDefaultEarlyLock =
           ask.source === 'json' &&
           !noQuestions &&
@@ -2564,7 +3168,9 @@ export async function runPipeline({
           preAppendOpenCount === 0 &&
           lockedPlanReady &&
           verifySectionReady &&
-          liveVerifyReady;
+          liveVerifyReady &&
+          askLiveReadiness.liveCasesReady &&
+          askLiveReadiness.liveCoverageReady;
 
         let autoDefaultedCount = 0;
         if (ask.source === 'json') {
@@ -2623,7 +3229,7 @@ export async function runPipeline({
         }
         if (noQuestions) {
           logger.warn(
-            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifyReady=${verifySectionReady}, liveVerifyReady=${liveVerifyReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
+            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifyReady=${verifySectionReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${askLiveReadiness.liveCasesReady}, liveCoverageReady=${askLiveReadiness.liveCoverageReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
           );
         }
         saveState(cwd, state);
@@ -2635,22 +3241,66 @@ export async function runPipeline({
         if (beforeAnswerPlan) {
           fs.writeFileSync(refinePrevPlanPath, beforeAnswerPlan, 'utf8');
         }
+        const beforeAnswerCasesInfo = getLiveCasesResolution(beforeAnswerPlan);
+        const beforeAnswerCasesRel =
+          beforeAnswerCasesInfo.info.casesFileRelPath || beforeAnswerCasesInfo.casesFile?.relPath || null;
+        const beforeAnswerCasesSnapshot = beforeAnswerCasesRel
+          ? snapshotProtectedAiFiles(cwd, [
+              { name: beforeAnswerCasesRel, full: path.resolve(cwd, beforeAnswerCasesRel) },
+            ]).filter((item) => item.name !== 'plan.md' && !/^review-\d+\.md$/.test(item.name))
+          : [];
+        const answerExtraExcludes = getCasesExtraExcludes(beforeAnswerPlan);
+        const beforeAnswerStatus =
+          typeof git.getStatusShort === 'function' ? git.getStatusShort(cwd) : '';
+        const beforeAnswerChangedSnapshot = captureChangedPathsSnapshot(git, cwd, beforeAnswerStatus);
         const beforeAnswerFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: answerExtraExcludes })
+            : null;
         const res = await callAgy({
           stageLabel: ansStep,
-          prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds),
+          prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds, {
+            casesFile: beforeAnswerCasesRel,
+          }),
           schemaName: `refine-answer-r${round}`,
           schemaObj: REFINE_ANSWER_SCHEMA,
         });
+        const answerExtraExcludesAfter = (() => {
+          const set = new Set(answerExtraExcludes);
+          try {
+            const planAfter = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+            if (!planAfter) return [...set];
+            const info = inspectPlan(planAfter);
+            const rel = info.casesFileRelPath || info.casesFile?.relPath;
+            if (
+              rel &&
+              !rel.startsWith('.ai/') &&
+              !set.has(rel) &&
+              !pathChangedBeforeCall(beforeAnswerChangedSnapshot, rel)
+            ) {
+              set.add(rel);
+            }
+          } catch {
+            // fall back to pre-answer excludes
+          }
+          return [...set];
+        })();
         const afterAnswerFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: answerExtraExcludesAfter })
+            : null;
         if (beforeAnswerFingerprint && afterAnswerFingerprint && beforeAnswerFingerprint !== afterAnswerFingerprint) {
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
           if (beforeAnswerPlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeAnswerPlan) {
             fs.writeFileSync(planPath, beforeAnswerPlan, 'utf8');
             logger.warn(`[${ansStep}] Restored .ai/plan.md to pre-answer snapshot before halting.`);
+          }
+          if (beforeAnswerCasesSnapshot.length > 0) {
+            restoreProtectedAiFiles(cwd, beforeAnswerCasesSnapshot, {
+              logger,
+              stageLabel: ansStep,
+            });
           }
           throw createTypedError(
             'Neo modified repository files outside .ai/ during refine-answer; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
@@ -2669,6 +3319,12 @@ export async function runPipeline({
         const lockedPlanReady = hasRealLockedPlan(planAfterAnswer);
         const verifyReady = isVerifyReady(planAfterAnswer, config);
         const liveVerifyReady = isLiveVerifyPlanReady(planAfterAnswer, { cwd, config });
+        const answerLiveReadiness = getLiveReadinessBreakdown(planAfterAnswer);
+        const liveCasesReady = answerLiveReadiness.liveCasesReady;
+        const liveCoverageReady = answerLiveReadiness.liveCoverageReady;
+        if (answerLiveReadiness.info.enabled) {
+          refreshLiveVerifyState(answerLiveReadiness.info);
+        }
         const needsHuman = Boolean(answerOut.needs_human);
         const isFinalRound = round >= config.maxRefineRounds;
         const wantsLocked = Boolean(answerOut.locked);
@@ -2678,6 +3334,8 @@ export async function runPipeline({
           lockedPlanReady &&
           verifyReady &&
           liveVerifyReady &&
+          liveCasesReady &&
+          liveCoverageReady &&
           (wantsLocked || isFinalRound);
 
         if (needsHuman) {
@@ -2709,12 +3367,12 @@ export async function runPipeline({
 
         if (!locked && wantsLocked) {
           logger.warn(
-            `[${ansStep}] Neo reported locked=true but plan is not ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, liveVerifyReady=${liveVerifyReady}) — keeping refine unlocked.`,
+            `[${ansStep}] Neo reported locked=true but plan is not ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}) — keeping refine unlocked.`,
           );
         }
         if (!locked && isFinalRound) {
           logger.warn(
-            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, liveVerifyReady=${liveVerifyReady}); proceeding to implement with warning.`,
+            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}); proceeding to implement with warning.`,
           );
         }
         state.refineLocked = locked;
@@ -2730,6 +3388,8 @@ export async function runPipeline({
             lockedPlanReady,
             verifyReady,
             liveVerifyReady,
+            liveCasesReady,
+            liveCoverageReady,
             at: new Date().toISOString(),
           };
         }
@@ -2742,6 +3402,8 @@ export async function runPipeline({
           lockedPlanReady,
           verifyReady,
           liveVerifyReady,
+          liveCasesReady,
+          liveCoverageReady,
           openCount: reportedOpenCount ?? actualOpenCount,
           actualOpenCount,
           remainingOpenCount,
@@ -2787,8 +3449,12 @@ export async function runPipeline({
 
       // If resuming from a needs_human pause during this audit, capture any manual edits the user made
       // so Neo audits the updated code and the source-guard rollback never wipes user edits.
-      if (state.auditNeedsHuman?.stage === stepName && git.isGitRepo(cwd) && git.hasWorkingChanges(cwd)) {
-        const humanCp = git.createCheckpoint(cwd, `checkpoint-human before ${stepName} resume`);
+      if (state.auditNeedsHuman?.stage === stepName && git.isGitRepo(cwd) && git.hasWorkingChanges(cwd, {
+        extraExcludes: getCasesExtraExcludes(),
+      })) {
+        const humanCp = git.createCheckpoint(cwd, `checkpoint-human before ${stepName} resume`, {
+          extraExcludes: getCasesExtraExcludes(),
+        });
         if (humanCp) {
           effectiveToRef = humanCp;
           if (checkpointKey) {
@@ -2804,12 +3470,14 @@ export async function runPipeline({
       }
 
       const verifyInfo = getVerifyInfo();
+      const auditPlanTextForDiff = getPlanText();
+      const auditDiffExcludes = getDiffExcludes(auditPlanTextForDiff);
       const changedFiles =
         typeof git.getChangedFiles === 'function'
           ? git.getChangedFiles(cwd, {
               fromRef,
               toRef: effectiveToRef,
-              diffExcludes: config.diffExcludes,
+              diffExcludes: auditDiffExcludes,
             })
           : [];
       const selfReviewExists =
@@ -2820,11 +3488,12 @@ export async function runPipeline({
         fromRef,
         toRef: effectiveToRef,
         verifyInfo,
-        diffExcludes: config.diffExcludes,
+        diffExcludes: auditDiffExcludes,
         changedFiles,
         missingResponseIds,
         humanEditNote,
         selfReviewExists,
+        config,
       });
 
       const diffResult = git.writeDiffFile(cwd, {
@@ -2833,7 +3502,7 @@ export async function runPipeline({
         outPath: diffPath,
         maxChars: config.maxDiffChars,
         note: diffNote,
-        diffExcludes: config.diffExcludes,
+        diffExcludes: auditDiffExcludes,
         extraContextLines: preAuditLines,
       });
       if (diffResult?.truncated) {
@@ -2853,14 +3522,22 @@ export async function runPipeline({
       }
       const beforeFingerprint =
         typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+      const auditPlanTextBefore = auditPlanTextForDiff;
+      const auditCasesInfo = getLiveCasesResolution(auditPlanTextBefore);
+      const auditCasesRel = auditCasesInfo.info.casesFileRelPath || auditCasesInfo.casesFile?.relPath || null;
+      const auditCasesExtraExcludes = getCasesExtraExcludes(auditPlanTextBefore);
+      const auditCasesSnapshot = snapshotProtectedAiFiles(cwd, getLiveCasesProtectionEntries()).filter(
+        (item) => !PROTECTED_CODER_AI_FILES.includes(item.name),
+      );
       const prompt =
         round === 1
-          ? PROMPTS.neoAudit1()
+          ? PROMPTS.neoAudit1({ casesFile: auditCasesRel })
           : PROMPTS.neoAudit2({
               round,
               prevReviewFile: prevReviewFile || `.ai/review-${round - 1}.md`,
               prevResponseFile: prevResponseFile || `.ai/fix-${round - 1}-response.md`,
               isFinalRound,
+              casesFile: auditCasesRel,
             });
       const res = await callAgy({
         stageLabel: stepName,
@@ -2870,13 +3547,22 @@ export async function runPipeline({
       });
       const afterFingerprint =
         typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+      const restoredAuditCases = restoreProtectedAiFiles(cwd, auditCasesSnapshot, {
+        logger,
+        stageLabel: stepName,
+      });
+      if (restoredAuditCases.length > 0) {
+        ensureReviewMetrics().protectedAiRestoredCount += restoredAuditCases.length;
+      }
       if (beforeFingerprint && afterFingerprint && beforeFingerprint !== afterFingerprint) {
         ensureReviewMetrics().sourceGuardTriggered += 1;
         saveState(cwd, state);
         let restored = false;
         if (effectiveToRef && typeof git.rollbackWorkingTreeTo === 'function') {
           try {
-            restored = git.rollbackWorkingTreeTo(cwd, effectiveToRef);
+            restored = git.rollbackWorkingTreeTo(cwd, effectiveToRef, {
+              extraExcludes: auditCasesExtraExcludes,
+            });
           } catch {
             restored = false;
           }
@@ -2987,15 +3673,58 @@ export async function runPipeline({
         fixStep,
         round === 1 ? `${stageTag(5)} DeepSeek 按 Audit 1 意见修复` : `${stageTag(6)} DeepSeek 终审收尾修复 (Round ${round})`,
       );
+      const reviewPath = path.join(cwd, '.ai', `review-${round}.md`);
+      const casesResolution = getLiveCasesResolution(getPlanText());
+      const casesRelPath = casesResolution.info.casesFileRelPath || casesResolution.casesFile?.relPath || null;
+      const reviewText = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, 'utf8') : '';
+      const allowCasesUpdate = Boolean(
+        casesRelPath && reviewRequestsCasesUpdate(reviewText, casesRelPath),
+      );
+      const casesBeforeFix = casesRelPath && fs.existsSync(path.resolve(cwd, casesRelPath))
+        ? fs.readFileSync(path.resolve(cwd, casesRelPath), 'utf8')
+        : null;
       const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
         stageLabel: fixStep,
         sessionKey: `coderFix${round}`,
-        initialPrompt: round === 1 ? PROMPTS.coderFixAudit1() : PROMPTS.coderFixAudit2({ round }),
+        initialPrompt:
+          round === 1
+            ? PROMPTS.coderFixAudit1({ casesFile: casesRelPath })
+            : PROMPTS.coderFixAudit2({ round, casesFile: casesRelPath }),
         initialTitle: round === 1 ? 'Super-Orch fix-1' : round === 2 ? 'Super-Orch fix-2 (final)' : `Super-Orch fix-${round} (final)`,
         rollbackRef,
         canSafeRollback: Boolean(rollbackRef),
         protectedAiExtras: [`review-${round}.diff`],
+        allowCasesUpdate,
       });
+      if (allowCasesUpdate && casesRelPath) {
+        const casesAbs = path.resolve(cwd, casesRelPath);
+        const casesAfterFix = fs.existsSync(casesAbs) ? fs.readFileSync(casesAbs, 'utf8') : null;
+        if (casesAfterFix !== casesBeforeFix) {
+          const casesValidation = validateUpdatedCasesFile(cwd, config, getPlanText());
+          if (!casesValidation.ok) {
+            restoreCasesFileSnapshot(cwd, casesRelPath, casesBeforeFix);
+            ensureReviewMetrics().protectedAiRestoredCount += 1;
+            logger.warn(
+              `[${fixStep}] Whitelisted cases-file update left ${casesRelPath} missing/invalid or reduced affected-surface coverage; restored pre-fix snapshot.`,
+            );
+          } else {
+            const responseFile = path.join(cwd, '.ai', `fix-${round}-response.md`);
+            try {
+              const existing = fs.existsSync(responseFile) ? fs.readFileSync(responseFile, 'utf8') : '';
+              if (!/cases-updated/i.test(existing)) {
+                fs.mkdirSync(path.dirname(responseFile), { recursive: true });
+                fs.writeFileSync(
+                  responseFile,
+                  `${existing.trimEnd()}${existing.trim() ? '\n' : ''}- [cases-updated] ${casesRelPath} — updated per review finding\n`,
+                  'utf8',
+                );
+              }
+            } catch {
+              // response recording is best-effort
+            }
+          }
+        }
+      }
 
       const auditInfo = state.steps[`audit_${round}`] || {};
       const requiredBlockingIds = Array.isArray(auditInfo.blockingIds) ? auditInfo.blockingIds : [];
@@ -3010,7 +3739,9 @@ export async function runPipeline({
         );
       }
 
-      const nextCp = git.createCheckpoint(cwd, nextCheckpointLabel);
+      const nextCp = git.createCheckpoint(cwd, nextCheckpointLabel, {
+        extraExcludes: getCasesExtraExcludes(),
+      });
       if (nextCheckpointKey) state.checkpoints[nextCheckpointKey] = nextCp;
       recordStepResult(state, fixStep, {
         runner: 'opencode',
@@ -3028,6 +3759,173 @@ export async function runPipeline({
     };
 
     // =========================================================================
+    // Pre-Implement Gate (DeepSeek refine locked -> before Stage 3 implement)
+    // Validates Required Human Inputs (.ai/live-inputs.local.env template/readiness)
+    // and Android/adb environment prerequisites without rerunning refine on --resume.
+    // =========================================================================
+    if (!isDone('input_gate') && !isDone('implement')) {
+      const gatePlanText = getPlanText();
+      const gateInfo = inspectPlan(gatePlanText);
+      if (config.liveVerify !== false && gateInfo.enabled) {
+        refreshLiveVerifyState(gateInfo);
+        const gateCasesFile = gateInfo.casesFile || resolveLiveCasesFile(cwd, {
+          config,
+          planCasesFile: gateInfo.hasTestCasesFileField ? gateInfo.testCasesFileRaw : null,
+          planUsesNewFormat: gateInfo.usesNewFormat,
+        });
+        const gateCasesRel = gateInfo.casesFileRelPath || gateCasesFile?.relPath || null;
+        const gateCasesExists = Boolean(gateInfo.casesFileExists && gateInfo.casesFileAbsPath);
+        let gateRequiredInputs = gateInfo.requiredHumanInputs || { env: [], manual: [], errors: [] };
+        if (gateCasesExists) {
+          try {
+            gateRequiredInputs = parseRequiredHumanInputs(fs.readFileSync(gateInfo.casesFileAbsPath, 'utf8'));
+          } catch {
+            // keep parsed metadata from inspection
+          }
+        }
+        const gateInputsPath = getLiveInputsFilePath(cwd);
+        const gateInputsRel = '.ai/live-inputs.local.env';
+        if (gateCasesExists) {
+          generateLiveInputsTemplate(cwd, gateRequiredInputs, { filePath: gateInputsPath });
+        }
+        const gateFileEnv = loadLiveInputsEnv(gateInputsPath);
+        const gateMergedEnv = mergeLiveEnv(process.env, gateFileEnv);
+        const gateReadiness = evaluateLiveInputReadiness(gateRequiredInputs, gateMergedEnv);
+        const gateLiveReadiness = getLiveReadinessBreakdown(gatePlanText);
+        const gatePlanReady = isLiveVerifyPlanReady(gatePlanText, { cwd, config });
+        const gateCoverageBlocked =
+          !gateLiveReadiness.liveCasesReady || !gateLiveReadiness.liveCoverageReady || !gatePlanReady;
+        const gateMissingCoverageNotes = gateCoverageBlocked
+          ? formatLiveVerifyPreflightNotes(gateLiveReadiness.info || gateInfo)
+          : [];
+        const gateAndroidExempt = surfaceListFromExemptions(gateInfo.surfaceExemptions).has('android');
+        const gateNeedsAndroid =
+          (gateInfo.drivers || []).includes('adb') ||
+          (!gateAndroidExempt &&
+            ((gateInfo.affectedSurfaces || []).includes('android') ||
+              (gateInfo.detectedSurfaces || []).includes('android')));
+        let gateProbeRes = null;
+        if (gateNeedsAndroid) {
+          const gateProbeFn =
+            typeof deps.probeLiveEnv === 'function' ? deps.probeLiveEnv : probeLiveVerifyEnvironment;
+          try {
+            gateProbeRes = await gateProbeFn({
+              cwd,
+              planInfo: {
+                ...gateInfo,
+                drivers: (gateInfo.drivers || []).includes('adb')
+                  ? gateInfo.drivers
+                  : [...(gateInfo.drivers || []), 'adb'],
+              },
+              orca,
+              execSyncFn: deps.execSyncFn,
+            });
+          } catch (probeErr) {
+            gateProbeRes = {
+              ok: false,
+              blockedReason: `probe_error:${probeErr?.message || probeErr}`,
+              humanAction: '修复 Android/adb 环境后运行 super-orch --resume',
+              details: null,
+            };
+          }
+        }
+        state.liveVerifyPrepProbe = gateNeedsAndroid
+          ? {
+              at: new Date().toISOString(),
+              ok: gateProbeRes?.ok === true,
+              blockedReason: gateProbeRes?.blockedReason || null,
+            }
+          : state.liveVerifyPrepProbe || null;
+        const gateProbeOk = !gateNeedsAndroid || gateProbeRes?.ok === true;
+        if (!gateReadiness.ready || !gateProbeOk || gateCoverageBlocked) {
+          const missingEnvProbe = gateProbeOk
+            ? null
+            : {
+                ok: false,
+                blockedReason: gateProbeRes?.blockedReason || 'env_probe_failed',
+                humanAction: gateProbeRes?.humanAction || '修复 Android/adb 环境后运行 super-orch --resume',
+                details: gateProbeRes?.details || null,
+              };
+          const missingParts = [];
+          if (gateReadiness.missingEnvKeys.length > 0) {
+            missingParts.push(`env keys: ${gateReadiness.missingEnvKeys.join(', ')}`);
+          }
+          if (gateReadiness.missingManualTasks.length > 0) {
+            missingParts.push(
+              `manual ACK tasks: ${gateReadiness.missingManualTasks
+                .map((id, idx) => `${id} (${gateReadiness.missingManualAckKeys[idx] || `ACK_${id}`}=1)`)
+                .join(', ')}`,
+            );
+          }
+          if (Array.isArray(gateReadiness.errors) && gateReadiness.errors.length > 0) {
+            missingParts.push(`required inputs errors: ${gateReadiness.errors.join('; ')}`);
+          }
+          if (!gateProbeOk) {
+            missingParts.push(`environment probe: ${missingEnvProbe.blockedReason}`);
+          }
+          if (gateCoverageBlocked) {
+            missingParts.push(
+              `plan readiness: ${gateMissingCoverageNotes.join('; ') || 'Live Verification Plan is not ready'}`,
+            );
+          }
+          const hint = `请填写 ${gateInputsRel} 中缺失项并完成人工任务后运行 super-orch --resume（缺失: ${missingParts.join('; ') || 'n/a'}）`;
+          state.inputGateNeedsHuman = {
+            at: new Date().toISOString(),
+            missingEnvKeys: [...gateReadiness.missingEnvKeys],
+            missingManualTasks: [...gateReadiness.missingManualTasks],
+            missingManualAckKeys: [...gateReadiness.missingManualAckKeys],
+            missingEnvProbe,
+            missingCoverageNotes: [...gateMissingCoverageNotes],
+            casesFile: gateCasesRel,
+            inputsFile: gateInputsRel,
+            hint,
+          };
+          state.currentStep = 'input_gate';
+          state.steps.input_gate = {
+            updatedAt: new Date().toISOString(),
+            status: 'needs_human',
+            missingEnvKeys: [...gateReadiness.missingEnvKeys],
+            missingManualTasks: [...gateReadiness.missingManualTasks],
+            missingEnvProbe,
+            missingCoverageNotes: [...gateMissingCoverageNotes],
+            casesFile: gateCasesRel,
+            inputsFile: gateInputsRel,
+          };
+          state.inputGatePauseCount = Math.max(0, Number(state.inputGatePauseCount || 0) || 0) + 1;
+          saveState(cwd, state);
+          logger.warn(
+            `[input_gate] Pre-implement gate paused (needs_human). Inputs file: ${gateInputsRel}; Cases file: ${gateCasesRel || 'n/a'}; ${missingParts.join('; ') || 'missing required human input'}. Only key names/status are shown; secret values are never logged.`,
+          );
+          const err = new Error(
+            `Pre-implement human input gate not ready (${missingParts.join('; ') || 'required input missing'}). Fill ${gateInputsRel} / resolve environment, then run \`super-orch --resume\`.`,
+          );
+          err.needsHuman = true;
+          err.retryable = false;
+          err.inputGateHuman = true;
+          throw err;
+        }
+        recordStepResult(state, 'input_gate', {
+          status: 'passed',
+          casesFile: gateCasesRel || null,
+          inputsFile: gateInputsRel,
+          requiredEnvCount: Array.isArray(gateRequiredInputs.env) ? gateRequiredInputs.env.length : 0,
+          requiredManualCount: Array.isArray(gateRequiredInputs.manual) ? gateRequiredInputs.manual.length : 0,
+          ...(gateNeedsAndroid ? { androidProbe: { ok: true } } : {}),
+        });
+        state.inputGateNeedsHuman = null;
+        state.status = 'running';
+        saveState(cwd, state);
+        logger.ok('[input_gate] Required human inputs and environment prerequisites are ready.');
+      } else {
+        recordStepResult(state, 'input_gate', {
+          skipped: true,
+          reason: config.liveVerify === false ? 'config_disabled' : 'live_verify_disabled',
+        });
+        saveState(cwd, state);
+      }
+    }
+
+    // =========================================================================
     // Stage 3: Implement (DeepSeek) + Verify Circuit Breaker + Bounded Replan + CP0
     // =========================================================================
     if (!isDone('implement')) {
@@ -3040,7 +3938,9 @@ export async function runPipeline({
         rollbackRef: state.baseCommit,
         canSafeRollback: Boolean(state.baseCommit && !state.startedDirty),
       });
-      const cp0 = git.createCheckpoint(cwd, 'checkpoint-0 after implement');
+      const cp0 = git.createCheckpoint(cwd, 'checkpoint-0 after implement', {
+        extraExcludes: getCasesExtraExcludes(),
+      });
       state.checkpoints.cp0 = cp0;
       recordStepResult(state, 'implement', {
         runner: 'opencode',
@@ -3066,7 +3966,7 @@ export async function runPipeline({
         toRef: null,
         outPath: selfDiffPath,
         maxChars: config.maxDiffChars,
-        diffExcludes: config.diffExcludes,
+        diffExcludes: getDiffExcludes(getPlanText()),
       });
 
       const selfRollbackRef = state.checkpoints.cp0 || state.baseCommit;
@@ -3075,11 +3975,14 @@ export async function runPipeline({
       // Intentionally pass forceFreshInitial: true so self-review runs in a clean fresh session.
       // Uses its own session key so verify-fix / replan resume the fresh self-review session,
       // not the earlier implementation session.
+      const selfCasesInfo = getLiveCasesResolution(getPlanText());
+      const selfCasesRel =
+        selfCasesInfo.info.casesFileRelPath || selfCasesInfo.casesFile?.relPath || null;
       const { coderRes, retries, replans, changedFiles, verifySkipped, protectedAiRestored } =
         await runCoderStageWithVerifyAndReplan({
           stageLabel: 'self_review',
           sessionKey: 'coderSelfReview',
-          initialPrompt: PROMPTS.coderSelfReviewFresh(),
+          initialPrompt: PROMPTS.coderSelfReviewFresh({ casesFile: selfCasesRel }),
           initialTitle: 'Super-Orch self-review (fresh)',
           forceFreshInitial: true,
           rollbackRef: selfRollbackRef,
@@ -3095,7 +3998,9 @@ export async function runPipeline({
       const cp1 =
         verifySkipped && changedFiles === false && state.checkpoints.cp0
           ? state.checkpoints.cp0
-          : git.createCheckpoint(cwd, 'checkpoint-1 after self-review');
+          : git.createCheckpoint(cwd, 'checkpoint-1 after self-review', {
+              extraExcludes: getCasesExtraExcludes(),
+            });
       state.checkpoints.cp1 = cp1;
       recordStepResult(state, 'self_review', {
         runner: 'opencode',
@@ -3306,10 +4211,8 @@ export async function runPipeline({
     // Stage 7: Real-environment Live Verify (4-layer drivers) + live_fix +
     // lightweight live_triage + conditional post-live incremental audit
     // =========================================================================
-    const stage7PlanInfo = inspectLiveVerificationPlan(
-      fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '',
-      { cwd },
-    );
+    const stage7PlanInfo = inspectPlan(getPlanText());
+    if (stage7PlanInfo.enabled) refreshLiveVerifyState(stage7PlanInfo);
 
     const runLiveCoderStageWithVerify = async ({
       stageLabel,
@@ -3319,16 +4222,26 @@ export async function runPipeline({
       initialTitle,
       forceFreshInitial = true,
       protectedExtras = [],
+      allowCasesUpdate = false,
+      injectLiveInputs = false,
     }) => {
       const restoredNames = [];
+      const casesProtection = allowCasesUpdate ? [] : getLiveCasesProtectionEntries();
       const callCoder = async (opts) => {
         const snapshot = snapshotProtectedAiFiles(cwd, [
           'e2e-report.md',
           'review-post-live.md',
           'review-post-live.diff',
+          ...casesProtection,
           ...protectedExtras,
         ]);
-        const res = await callOpencode(opts);
+        const callOpts = { ...opts };
+        if (injectLiveInputs) {
+          const liveEnvCtx = getStage7LiveEnvContext();
+          callOpts.extraEnv = liveEnvCtx.extraEnv;
+          callOpts.redactValues = liveEnvCtx.redactValues;
+        }
+        const res = await callOpencode(callOpts);
         const restored = restoreProtectedAiFiles(cwd, snapshot, {
           logger,
           stageLabel: opts.stageLabel,
@@ -3539,7 +4452,20 @@ export async function runPipeline({
           if (!changed) return;
           progress.liveFixMadeChanges = true;
           progress.passedCases = [];
+          progress.driversUsed = [];
           if (progress.phase === 'final_verify') progress.phase = 'verify';
+        };
+        const mergeCaseLists = (...lists) => {
+          const merged = new Map();
+          for (const list of lists) {
+            for (const raw of Array.isArray(list) ? list : []) {
+              const id = String(raw ?? '').trim();
+              if (!id) continue;
+              const upper = id.toUpperCase();
+              if (!merged.has(upper)) merged.set(upper, id);
+            }
+          }
+          return [...merged.values()];
         };
         const effectiveDriversFor = (info, fallback) => {
           const drivers = Array.isArray(info.drivers) ? [...info.drivers] : [];
@@ -3552,8 +4478,9 @@ export async function runPipeline({
         setProgress('live_verify', `${stageTag(7)} DeepSeek 真实环境 E2E 验收 (live_verify)`);
 
         while (true) {
-          const planTextNow = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
-          const planInfo = inspectLiveVerificationPlan(planTextNow, { cwd });
+          const planTextNow = getPlanText();
+          const planInfo = inspectPlan(planTextNow);
+          refreshLiveVerifyState(planInfo);
           if (!planInfo.enabled) {
             state.liveVerifyStatus = 'skipped';
             progress.phase = 'done';
@@ -3600,7 +4527,8 @@ export async function runPipeline({
               progress.latestLiveCp || state.checkpoints.cp6 || state.checkpoints.cp5 || null;
             const hasRefDiff = Boolean(preLiveCp && latestLiveCp && preLiveCp !== latestLiveCp);
             const hasWorktreeChanges = Boolean(
-              typeof git.hasWorkingChanges === 'function' && git.hasWorkingChanges(cwd),
+              typeof git.hasWorkingChanges === 'function' &&
+                git.hasWorkingChanges(cwd, { extraExcludes: getCasesExtraExcludes() }),
             );
             if (
               !progress.liveFixMadeChanges ||
@@ -3629,6 +4557,7 @@ export async function runPipeline({
                       resumedFromGate
                         ? 'checkpoint-human before audit_post_live resume'
                         : 'checkpoint-human before audit_post_live',
+                      { extraExcludes: getCasesExtraExcludes() },
                     )
                   : null;
               if (humanCp) {
@@ -3657,12 +4586,13 @@ export async function runPipeline({
             if (!fromRef) fromRef = state.baseCommit || null;
             const diffPath = path.join(cwd, '.ai', 'review-post-live.diff');
             const reviewPath = path.join(cwd, '.ai', 'review-post-live.md');
+            const postLiveDiffExcludes = getDiffExcludes(planTextNow);
             const changedFiles =
               typeof git.getChangedFiles === 'function'
                 ? git.getChangedFiles(cwd, {
                     fromRef,
                     toRef,
-                    diffExcludes: config.diffExcludes,
+                    diffExcludes: postLiveDiffExcludes,
                   })
                 : [];
             const preAuditLines = buildPreAuditContext({
@@ -3671,10 +4601,11 @@ export async function runPipeline({
               fromRef,
               toRef,
               verifyInfo: getVerifyInfo(),
-              diffExcludes: config.diffExcludes,
+              diffExcludes: postLiveDiffExcludes,
               changedFiles,
               humanEditNote,
               selfReviewExists: false,
+              config,
             });
             preAuditLines.push(
               `Live verify status: PASS (attempts=${progress.attempts}, passedCases=${progress.passedCases.join(', ') || 'n/a'}, fixRounds=${progress.totalFixRoundsRun})`,
@@ -3688,7 +4619,7 @@ export async function runPipeline({
               outPath: diffPath,
               maxChars: config.maxDiffChars,
               note: `Incremental diff after live_fix (${String(preLiveCp || state.baseCommit || 'base').slice(0, 12)}..${String(toRef || 'working-tree').slice(0, 12)}).`,
-              diffExcludes: config.diffExcludes,
+              diffExcludes: postLiveDiffExcludes,
               extraContextLines: preAuditLines,
             });
             if (diffResult?.truncated) {
@@ -3702,10 +4633,15 @@ export async function runPipeline({
                 // ignore cleanup failure
               }
             }
+            const postLiveCasesRes = getLiveCasesResolution(planTextNow);
+            const postLiveCasesRel =
+              postLiveCasesRes.info.casesFileRelPath || postLiveCasesRes.casesFile?.relPath || null;
+            const postLiveCasesExtraExcludes = getCasesExtraExcludes(planTextNow);
             const auditProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
               'e2e-report.md',
               'live-fix-response.md',
               'review-post-live.diff',
+              ...getLiveCasesProtectionEntries(),
             ]);
             const beforeAuditFp = fingerprint();
             const auditRes = await callAgy({
@@ -3715,10 +4651,12 @@ export async function runPipeline({
                 preLiveCp,
                 cp5: toRef || null,
                 diffPath: '.ai/review-post-live.diff',
+                casesFile: postLiveCasesRel,
               }),
               schemaName: 'audit-post-live-verdict',
               schemaObj: AUDIT_VERDICT_SCHEMA,
             });
+            const afterAuditFp = fingerprint();
             const restoredAudit = restoreProtectedAiFiles(cwd, auditProtectedSnapshot, {
               logger,
               stageLabel: 'audit_post_live',
@@ -3726,7 +4664,6 @@ export async function runPipeline({
             if (restoredAudit.length > 0) {
               ensureReviewMetrics().protectedAiRestoredCount += restoredAudit.length;
             }
-            const afterAuditFp = fingerprint();
             if (fingerprintChanged(beforeAuditFp, afterAuditFp)) {
               ensureReviewMetrics().sourceGuardTriggered += 1;
               saveState(cwd, state);
@@ -3734,7 +4671,9 @@ export async function runPipeline({
               const rollbackTarget = progress.latestLiveCp || preLiveCp || state.baseCommit;
               if (rollbackTarget && typeof git.rollbackWorkingTreeTo === 'function') {
                 try {
-                  restored = git.rollbackWorkingTreeTo(cwd, rollbackTarget);
+                  restored = git.rollbackWorkingTreeTo(cwd, rollbackTarget, {
+                    extraExcludes: postLiveCasesExtraExcludes,
+                  });
                 } catch {
                   restored = false;
                 }
@@ -3812,15 +4751,61 @@ export async function runPipeline({
 
           if (progress.phase === 'fix_post_live') {
             logger.step(`${stageTag(7)} DeepSeek 修复增量终审项 (fix_post_live)`);
+            const postFixCasesRes = getLiveCasesResolution(planTextNow);
+            const postFixCasesRel =
+              postFixCasesRes.info.casesFileRelPath || postFixCasesRes.casesFile?.relPath || null;
+            const postFixReviewPath = path.join(cwd, '.ai', 'review-post-live.md');
+            const postFixReviewText = fs.existsSync(postFixReviewPath)
+              ? fs.readFileSync(postFixReviewPath, 'utf8')
+              : '';
+            const allowPostFixCasesUpdate = Boolean(
+              postFixCasesRel && reviewRequestsCasesUpdate(postFixReviewText, postFixCasesRel),
+            );
+            const postFixCasesAbs = postFixCasesRel ? path.resolve(cwd, postFixCasesRel) : null;
+            const postFixCasesBefore =
+              postFixCasesAbs && fs.existsSync(postFixCasesAbs)
+                ? fs.readFileSync(postFixCasesAbs, 'utf8')
+                : null;
             const fixRes = await runLiveCoderStageWithVerify({
               stageLabel: 'fix_post_live',
               logicalStep: 'fix_post_live',
               sessionKey: 'coderFixPostLive',
-              initialPrompt: PROMPTS.coderFixPostLive(),
+              initialPrompt: PROMPTS.coderFixPostLive({ casesFile: postFixCasesRel }),
               initialTitle: 'Super-Orch fix-post-live',
               forceFreshInitial: true,
               protectedExtras: ['live-fix-response.md'],
+              allowCasesUpdate: allowPostFixCasesUpdate,
             });
+            if (allowPostFixCasesUpdate && postFixCasesAbs) {
+              const postFixCasesAfter = fs.existsSync(postFixCasesAbs)
+                ? fs.readFileSync(postFixCasesAbs, 'utf8')
+                : null;
+              if (postFixCasesAfter !== postFixCasesBefore) {
+                const casesValidation = validateUpdatedCasesFile(cwd, config, getPlanText());
+                if (!casesValidation.ok) {
+                  restoreCasesFileSnapshot(cwd, postFixCasesRel, postFixCasesBefore);
+                  ensureReviewMetrics().protectedAiRestoredCount += 1;
+                  logger.warn(
+                    `[fix_post_live] Whitelisted cases-file update left ${postFixCasesRel} missing/invalid or reduced affected-surface coverage; restored pre-fix snapshot.`,
+                  );
+                } else {
+                  const respFile = path.join(cwd, '.ai', 'fix-post-live-response.md');
+                  try {
+                    const existing = fs.existsSync(respFile) ? fs.readFileSync(respFile, 'utf8') : '';
+                    if (!/cases-updated/i.test(existing)) {
+                      fs.mkdirSync(path.dirname(respFile), { recursive: true });
+                      fs.writeFileSync(
+                        respFile,
+                        `${existing.trimEnd()}${existing.trim() ? '\n' : ''}- [cases-updated] ${postFixCasesRel} — updated per post-live review finding\n`,
+                        'utf8',
+                      );
+                    }
+                  } catch {
+                    // best-effort response recording
+                  }
+                }
+              }
+            }
             if (fixRes.blocker?.triggered) {
               pauseLiveVerifyHuman({
                 kind: 'live_verify_failed',
@@ -3845,7 +4830,9 @@ export async function runPipeline({
             }
             const cp6 =
               typeof git.createCheckpoint === 'function'
-                ? git.createCheckpoint(cwd, 'checkpoint-6 after fix_post_live')
+                ? git.createCheckpoint(cwd, 'checkpoint-6 after fix_post_live', {
+                    extraExcludes: getCasesExtraExcludes(),
+                  })
                 : null;
             if (cp6) state.checkpoints.cp6 = cp6;
             if (cp6) progress.latestLiveCp = cp6;
@@ -3865,6 +4852,7 @@ export async function runPipeline({
             progress.passedCases = [];
             progress.pendingCases = [];
             progress.failedCases = [];
+            progress.driversUsed = [];
             progress.lastStatus = null;
             saveState(cwd, state);
             logger.ok('[fix_post_live] checkpoint cp6 recorded; scheduling final live_verify confirmation.');
@@ -3962,8 +4950,16 @@ export async function runPipeline({
             const skipPassedCases =
               progress.lastStatus === 'ENV_BLOCKED' ? [...progress.passedCases] : [];
             const previouslyFailedCases =
-              progress.lastStatus === 'FAIL' ? [...progress.failedCases] : [];
+              progress.lastStatus === 'FAIL' ||
+              (!progress.lastStatus &&
+                Array.isArray(progress.failedCases) &&
+                progress.failedCases.length > 0)
+                ? [...progress.failedCases]
+                : [];
             const deskMode = effectiveDrivers.includes('deskdive') || Boolean(progress.fallbackToDeskdive);
+            const liveEnvCtx = getStage7LiveEnvContext();
+            const liveCasesRelForPrompt =
+              liveEnvCtx.planInfo.casesFileRelPath || planInfo.casesFileRelPath || planInfo.testCasesFileRaw || null;
             const prompt = PROMPTS.coderLiveVerify({
               attempt: attemptNum,
               phase: attemptPhase,
@@ -3972,11 +4968,16 @@ export async function runPipeline({
               previouslyFailedCases,
               skipPassedCases,
               fallbackToDeskdive: deskMode,
+              driversUsed: [...progress.driversUsed],
+              casesFile: liveCasesRelForPrompt,
+              adbSerial: planInfo.adbSerial || null,
+              androidPackage: planInfo.androidPackage || null,
             });
             const beforeFp = fingerprint();
             const liveProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
               'review-post-live.md',
               'review-post-live.diff',
+              ...getLiveCasesProtectionEntries(),
             ]);
             try {
               if (fs.existsSync(stage7ReportPath)) fs.unlinkSync(stage7ReportPath);
@@ -3992,7 +4993,10 @@ export async function runPipeline({
               initialSessionId: null,
               title: `Super-Orch live_verify #${attemptNum}`,
               timeoutMs: config.liveVerifyTimeoutMs ?? 15 * 60 * 1000,
+              extraEnv: liveEnvCtx.extraEnv,
+              redactValues: liveEnvCtx.redactValues,
             });
+            const afterFp = fingerprint();
             const restored = restoreProtectedAiFiles(cwd, liveProtectedSnapshot, {
               logger,
               stageLabel: `live_verify_r${attemptNum}`,
@@ -4000,7 +5004,6 @@ export async function runPipeline({
             if (restored.length > 0) {
               ensureReviewMetrics().protectedAiRestoredCount += restored.length;
             }
-            const afterFp = fingerprint();
             if (fingerprintChanged(beforeFp, afterFp)) {
               ensureReviewMetrics().sourceGuardTriggered += 1;
               saveState(cwd, state);
@@ -4010,6 +5013,23 @@ export async function runPipeline({
               );
             }
             parsedRes = parseLiveVerifyResult(res.text, { reportPath: stage7ReportPath });
+            if (currentRedactionValues.length > 0) {
+              for (const key of ['summary', 'humanAction', 'blockedReason']) {
+                if (typeof parsedRes[key] === 'string') {
+                  parsedRes[key] = redactWithCurrentSecrets(parsedRes[key]);
+                }
+              }
+              parsedRes.warnings = (parsedRes.warnings || []).map((w) => redactWithCurrentSecrets(String(w)));
+              try {
+                if (fs.existsSync(stage7ReportPath)) {
+                  const rawReport = fs.readFileSync(stage7ReportPath, 'utf8');
+                  const redactedReport = redactWithCurrentSecrets(rawReport);
+                  if (redactedReport !== rawReport) fs.writeFileSync(stage7ReportPath, redactedReport, 'utf8');
+                }
+              } catch {
+                // sanitized report best-effort
+              }
+            }
             for (const warning of parsedRes.warnings || []) {
               logger.warn(`[live_verify_r${attemptNum}] ${warning}`);
             }
@@ -4023,21 +5043,21 @@ export async function runPipeline({
             saveState(cwd, state);
           }
 
+          const priorLastStatus = typeof progress.lastStatus === 'string' ? progress.lastStatus : null;
+          const priorPassedCases = Array.isArray(progress.passedCases) ? [...progress.passedCases] : [];
+          const priorDriversUsed = Array.isArray(progress.driversUsed) ? [...progress.driversUsed] : [];
+          const mergePriorProgress = priorLastStatus === 'ENV_BLOCKED';
           progress.lastStatus = parsedRes.status;
-          progress.passedCases = [...parsedRes.passedCases];
+          progress.passedCases = mergePriorProgress
+            ? mergeCaseLists(priorPassedCases, parsedRes.passedCases)
+            : [...parsedRes.passedCases];
           progress.pendingCases = [...parsedRes.pendingCases];
           progress.failedCases = [...parsedRes.failedCases];
-          if (Array.isArray(parsedRes.driversUsed) && parsedRes.driversUsed.length > 0) {
-            progress.driversUsed = [
-              ...new Set([...progress.driversUsed, ...parsedRes.driversUsed]),
-            ];
-          }
+          progress.driversUsed = mergePriorProgress
+            ? [...new Set([...priorDriversUsed, ...(Array.isArray(parsedRes.driversUsed) ? parsedRes.driversUsed : [])])]
+            : [...new Set(Array.isArray(parsedRes.driversUsed) ? parsedRes.driversUsed : [])];
           state.liveVerifyStatus =
-            parsedRes.status === 'PASS'
-              ? 'passed'
-              : parsedRes.status === 'ENV_BLOCKED'
-                ? 'env_blocked'
-                : 'failed';
+            parsedRes.status === 'ENV_BLOCKED' ? 'env_blocked' : 'failed';
           state.steps.live_verify = {
             ...(state.steps.live_verify && typeof state.steps.live_verify === 'object'
               ? state.steps.live_verify
@@ -4051,7 +5071,7 @@ export async function runPipeline({
             passedCount: parsedRes.passedCount,
             failedCount: parsedRes.failedCount,
             blockedCount: parsedRes.blockedCount,
-            passedCases: [...parsedRes.passedCases],
+            passedCases: [...progress.passedCases],
             failedCases: [...parsedRes.failedCases],
             pendingCases: [...parsedRes.pendingCases],
             blockedReason: parsedRes.blockedReason,
@@ -4092,7 +5112,28 @@ export async function runPipeline({
                 : /鼠标|deskdive|自绘/.test(lower)
                   ? '切DeskDive'
                   : '环境阻断';
-            pauseLiveVerifyHuman({
+            if (parsedRes.fallbackRequested) {
+              // Fallback requests that could not be applied (plan disallows it / already in DeskDive)
+              // keep the legacy immediate needs_human pause; inline TTY waiting is only for
+              // human-actionable ENV_BLOCKED (non fallback_requested) pauses.
+              pauseLiveVerifyHuman({
+                kind: 'live_verify_env_blocked',
+                tag,
+                humanAction: action,
+                blockedReason: parsedRes.blockedReason || `env_blocked:${attemptNum}`,
+                reason: 'env_blocked',
+                summary: parsedRes.summary || null,
+                extra: {
+                  status: 'ENV_BLOCKED',
+                  attempt: attemptNum,
+                  blockedCount: parsedRes.blockedCount,
+                  passedCases: [...progress.passedCases],
+                  pendingCases: [...progress.pendingCases],
+                  fallbackRequested: true,
+                },
+              });
+            }
+            const waitRecord = normalizeStage7HumanRecord({
               kind: 'live_verify_env_blocked',
               tag,
               humanAction: action,
@@ -4105,12 +5146,175 @@ export async function runPipeline({
                 blockedCount: parsedRes.blockedCount,
                 passedCases: [...progress.passedCases],
                 pendingCases: [...progress.pendingCases],
-                fallbackRequested: Boolean(parsedRes.fallbackRequested),
+                fallbackRequested: false,
               },
             });
+            state.liveVerifyNeedsHuman = waitRecord;
+            state.liveVerifyStatus = 'env_blocked';
+            state.status = 'needs_human';
+            const waitEnvCtx = getStage7LiveEnvContext();
+            const waitReadiness = evaluateLiveInputReadiness(
+              waitEnvCtx.requiredInputs,
+              waitEnvCtx.mergedEnv,
+            );
+            const configuredWaitTimeout = Number(config.liveHumanWaitTimeoutMs);
+            const waitTimeoutMs =
+              Number.isFinite(configuredWaitTimeout) && configuredWaitTimeout >= 0
+                ? Math.trunc(configuredWaitTimeout)
+                : 600000;
+            state.liveVerifyWait = {
+              active: true,
+              startedAt: new Date().toISOString(),
+              timeoutMs: waitTimeoutMs,
+              inputsFile: '.ai/live-inputs.local.env',
+              humanAction: waitRecord.humanAction,
+              missingEnvKeys: [...waitReadiness.missingEnvKeys],
+              missingManualTasks: [...waitReadiness.missingManualTasks],
+            };
+            const waitStdin = deps.stdin !== undefined ? deps.stdin : process.stdin;
+            const waitStdout = deps.stdout !== undefined ? deps.stdout : process.stdout;
+            const waitUsesTty =
+              deps.isTTY === false
+                ? false
+                : (deps.isTTY === true ||
+                    Boolean(waitStdin && waitStdout && waitStdin.isTTY && waitStdout.isTTY)) &&
+                  Boolean(waitStdin && typeof waitStdin.on === 'function');
+            let waitCountIncremented = false;
+            if (waitUsesTty) {
+              progress.waitCount = Math.max(0, Number(progress.waitCount || 0) || 0) + 1;
+              waitCountIncremented = true;
+              state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
+            }
+            saveState(cwd, state);
+            await notifyStage7HumanOnce(waitRecord);
+            if (waitUsesTty) {
+              logger.info(
+                `[Stage 7] 正在终端等待人工操作：${waitRecord.humanAction}。本地输入文件：.ai/live-inputs.local.env；缺失项：${
+                  [
+                    ...waitReadiness.missingEnvKeys,
+                    ...waitReadiness.missingManualTasks,
+                  ].join(', ') || '无'
+                }（仅显示键名/任务名，不显示值）。按 Enter 继续重试，输入 q 退出后可用 --resume 续跑。`,
+              );
+            }
+            const liveWaitFn =
+              typeof deps.waitForHumanInput === 'function'
+                ? deps.waitForHumanInput
+                : waitForHumanAction;
+            let waitRes;
+            try {
+              waitRes = await liveWaitFn({
+                humanAction: waitRecord.humanAction,
+                inputsFile: '.ai/live-inputs.local.env',
+                missingItems: waitReadiness.missingItems,
+                timeoutMs: waitTimeoutMs,
+                stdin: waitStdin,
+                stdout: waitStdout,
+                isTTY: deps.isTTY,
+                signal: deps.waitSignal || deps.signal || null,
+              });
+            } catch {
+              waitRes = { action: 'quit' };
+            }
+            const waitAction = waitRes?.action || 'non_tty';
+            if (waitAction === 'non_tty' && waitCountIncremented) {
+              progress.waitCount = Math.max(0, Number(progress.waitCount || 0) - 1);
+            }
+            if (waitAction === 'continue') {
+              const afterWaitCtx = getStage7LiveEnvContext();
+              const afterWaitReadiness = evaluateLiveInputReadiness(
+                afterWaitCtx.requiredInputs,
+                afterWaitCtx.mergedEnv,
+              );
+              if (!afterWaitReadiness.ready) {
+                const stillMissing = [
+                  ...afterWaitReadiness.missingEnvKeys,
+                  ...afterWaitReadiness.missingManualTasks,
+                ];
+                state.liveVerifyWait = {
+                  ...state.liveVerifyWait,
+                  active: false,
+                  action: 'missing_inputs',
+                  finishedAt: new Date().toISOString(),
+                  missingEnvKeys: [...afterWaitReadiness.missingEnvKeys],
+                  missingManualTasks: [...afterWaitReadiness.missingManualTasks],
+                };
+                state.liveVerifyNeedsHuman = normalizeStage7HumanRecord({
+                  ...waitRecord,
+                  comment: null,
+                  humanAction: `${waitRecord.humanAction}（仍缺少输入: ${stillMissing.join(', ') || 'required inputs'}；请补充 .ai/live-inputs.local.env 后运行 super-orch --resume）`,
+                });
+                state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
+                saveState(cwd, state);
+                const err = new Error(
+                  `Live Verify paused for human action (${state.liveVerifyNeedsHuman.kind}): ${state.liveVerifyNeedsHuman.humanAction}. Run \`super-orch --resume\` after resolving it.`,
+                );
+                err.needsHuman = true;
+                err.retryable = false;
+                err.stage7Human = true;
+                throw err;
+              }
+              state.liveVerifyWait = {
+                ...state.liveVerifyWait,
+                active: false,
+                action: 'continue',
+                finishedAt: new Date().toISOString(),
+              };
+              state.liveVerifyNeedsHuman = null;
+              state.status = 'running';
+              state.error = null;
+              state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
+              saveState(cwd, state);
+              logger.ok(
+                '[Stage 7] 人工输入已就绪，重新获取资源锁并继续 live_verify（保留已通过用例/已用驱动，不消耗 live_fix 轮次）。',
+              );
+              continue;
+            }
+            state.liveVerifyWait = {
+              ...state.liveVerifyWait,
+              active: false,
+              action: waitAction,
+              finishedAt: new Date().toISOString(),
+            };
+            state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
+            saveState(cwd, state);
+            const err = new Error(
+              `Live Verify paused for human action (${waitRecord.kind}): ${waitRecord.humanAction}. Run \`super-orch --resume\` after resolving it.`,
+            );
+            err.needsHuman = true;
+            err.retryable = false;
+            err.stage7Human = true;
+            err.stage7AlreadyNotified = true;
+            throw err;
           }
 
           if (parsedRes.status === 'PASS') {
+            const coverageCheck = evaluateLiveVerifyCoverage(planInfo, parsedRes, {
+              plannedDrivers: planInfo.drivers,
+              cumulativeDriversUsed: [...progress.driversUsed],
+              cumulativePassedCases: [...progress.passedCases],
+              fallbackToDeskdive: Boolean(progress.fallbackToDeskdive),
+            });
+            if (!coverageCheck.ok || coverageCheck.coverageGap) {
+              const gapSummary = `Live Verify coverage gap: ${coverageCheck.notes.join('; ') || 'required coverage missing'}`;
+              state.liveVerifyStatus = 'failed';
+              pauseLiveVerifyHuman({
+                kind: 'live_verify_coverage_gap',
+                tag: '覆盖缺口',
+                humanAction: `${gapSummary}。请补齐受影响端 E2E 用例/环境后运行 super-orch --resume`,
+                blockedReason: `live_verify_coverage_gap:surfaces=${coverageCheck.missingSurfaces.join(',') || 'none'};drivers=${coverageCheck.missingDrivers.join(',') || 'none'}`,
+                reason: 'coverage_gap',
+                summary: gapSummary,
+                extra: {
+                  coverageGap: true,
+                  missingSurfaces: [...coverageCheck.missingSurfaces],
+                  missingDrivers: [...coverageCheck.missingDrivers],
+                  passedCases: [...progress.passedCases],
+                  pendingCases: [...progress.pendingCases],
+                },
+              });
+            }
+            state.liveVerifyStatus = 'passed';
             if (attemptPhase === 'final_verify') {
               const postAuditStep = state.steps.audit_post_live || {};
               const postBlocking = Number(postAuditStep.blockingCount || 0);
@@ -4137,7 +5341,9 @@ export async function runPipeline({
               progress.latestLiveCp || state.checkpoints.cp6 || state.checkpoints.cp5 || null;
             const refChanged = Boolean(preCp && latestLiveCp && preCp !== latestLiveCp);
             const worktreeChanged = Boolean(
-              preCp && typeof git.hasWorkingChanges === 'function' && git.hasWorkingChanges(cwd),
+              preCp &&
+                typeof git.hasWorkingChanges === 'function' &&
+                git.hasWorkingChanges(cwd, { extraExcludes: getCasesExtraExcludes() }),
             );
             const needsPostAudit = Boolean(
               progress.liveFixMadeChanges &&
@@ -4186,6 +5392,11 @@ export async function runPipeline({
             `${stageTag(7)} live_fix 修复真实环境 E2E 失败 (Round ${fixRoundNum}/${maxLiveFixRounds})`,
           );
           const beforeFixFp = fingerprint();
+          const liveFixCasesResolution = getLiveCasesResolution(planTextNow);
+          const liveFixCasesRel =
+            liveFixCasesResolution.info.casesFileRelPath ||
+            liveFixCasesResolution.casesFile?.relPath ||
+            null;
           const fixRes = await runLiveCoderStageWithVerify({
             stageLabel: `live_fix_r${fixRoundNum}`,
             logicalStep: 'live_fix',
@@ -4194,9 +5405,11 @@ export async function runPipeline({
               attempt: fixRoundNum,
               maxRounds: maxLiveFixRounds,
               fixRound: fixRoundNum,
+              casesFile: liveFixCasesRel,
             }),
             initialTitle: `Super-Orch live_fix #${fixRoundNum}`,
             forceFreshInitial: true,
+            injectLiveInputs: true,
           });
           const afterFixFp = fingerprint();
           const fixChanged = fingerprintChanged(beforeFixFp, afterFixFp);
@@ -4225,7 +5438,19 @@ export async function runPipeline({
             const beforeTriageHandoffText = fs.existsSync(handoffPath)
               ? fs.readFileSync(handoffPath, 'utf8')
               : null;
-            const beforeTriageFp = fingerprint();
+            const triageCasesInfo = getLiveCasesResolution(beforeTriagePlanText);
+            const beforeTriageCasesRel =
+              triageCasesInfo.info.casesFileRelPath || triageCasesInfo.casesFile?.relPath || null;
+            const beforeTriageCasesAbs = beforeTriageCasesRel ? path.resolve(cwd, beforeTriageCasesRel) : null;
+            const beforeTriageCasesText =
+              beforeTriageCasesAbs && fs.existsSync(beforeTriageCasesAbs)
+                ? fs.readFileSync(beforeTriageCasesAbs, 'utf8')
+                : null;
+            const triageExtraExcludes = getCasesExtraExcludes(beforeTriagePlanText);
+            const beforeTriageFp =
+              typeof git.getWorkingTreeFingerprint === 'function'
+                ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: triageExtraExcludes })
+                : fingerprint();
             const triageProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
               'e2e-report.md',
               'live-fix-response.md',
@@ -4241,7 +5466,10 @@ export async function runPipeline({
               schemaName: `live-triage-${progress.triageCount}`,
               schemaObj: LIVE_TRIAGE_SCHEMA,
             });
-            const afterTriageFp = fingerprint();
+            const afterTriageFp =
+              typeof git.getWorkingTreeFingerprint === 'function'
+                ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: triageExtraExcludes })
+                : fingerprint();
             const restoredTriage = restoreProtectedAiFiles(cwd, triageProtectedSnapshot, {
               logger,
               stageLabel: triageStageLabel,
@@ -4260,6 +5488,17 @@ export async function runPipeline({
                 logger.warn(
                   `[${triageStageLabel}] Restored .ai/plan.md to pre-triage snapshot before halting.`,
                 );
+              }
+              if (beforeTriageCasesAbs) {
+                try {
+                  if (beforeTriageCasesText === null) {
+                    if (fs.existsSync(beforeTriageCasesAbs)) fs.unlinkSync(beforeTriageCasesAbs);
+                  } else {
+                    fs.writeFileSync(beforeTriageCasesAbs, beforeTriageCasesText, 'utf8');
+                  }
+                } catch {
+                  // ignore cases restore failure
+                }
               }
               saveState(cwd, state);
               throw createTypedError(
@@ -4296,6 +5535,29 @@ export async function runPipeline({
             ).trim();
             const triageHandoff = String(triageOut.handoff_note || triageRootCause).trim();
             const triageScopeChanged = Boolean(triageOut.scope_changed);
+            const triageCasesAfter =
+              beforeTriageCasesAbs && fs.existsSync(beforeTriageCasesAbs)
+                ? fs.readFileSync(beforeTriageCasesAbs, 'utf8')
+                : null;
+            const triageCasesChanged = triageCasesAfter !== beforeTriageCasesText;
+            const restoreTriageCases = (label) => {
+              if (!beforeTriageCasesAbs) return;
+              try {
+                if (beforeTriageCasesText === null) {
+                  if (fs.existsSync(beforeTriageCasesAbs)) fs.unlinkSync(beforeTriageCasesAbs);
+                } else {
+                  fs.writeFileSync(beforeTriageCasesAbs, beforeTriageCasesText, 'utf8');
+                }
+                logger.warn(
+                  `[${label}] Restored independent live cases file to pre-triage snapshot.`,
+                );
+              } catch {
+                // best-effort restore
+              }
+            };
+            if (triageDecision !== 'PATCH_TEST_CASES' && triageCasesChanged) {
+              restoreTriageCases(triageStageLabel);
+            }
             recordStepResult(state, 'live_triage', {
               runner: 'agy',
               durationSec: triageRes.durationSec,
@@ -4342,20 +5604,41 @@ export async function runPipeline({
               const afterTriagePlanText = fs.existsSync(planPath)
                 ? fs.readFileSync(planPath, 'utf8')
                 : beforeTriagePlanText;
-              const guard = enforceLiveVerifyPlanOnlyEdit(beforeTriagePlanText, afterTriagePlanText);
+              const guard = enforceLiveCasesOnlyEdit(beforeTriagePlanText, afterTriagePlanText);
               if (guard.outOfScope) {
                 logger.warn(
-                  `[${triageStageLabel}] Neo edited plan sections outside ## Live Verification Plan / ## Replan Log; restored out-of-scope sections.`,
+                  `[${triageStageLabel}] Neo edited plan sections outside ## Replan Log; restored out-of-scope sections (PATCH_TEST_CASES must edit the independent cases file).`,
                 );
               }
               if (guard.changed || guard.outOfScope) {
                 fs.writeFileSync(planPath, guard.plan, 'utf8');
               }
+              // Validate cases-file modifications; never allow deleting/weakening coverage.
+              let casesRejected = false;
+              if (triageCasesChanged) {
+                const casesValidation = validateUpdatedCasesFile(cwd, config, guard.plan);
+                if (!casesValidation.ok) {
+                  casesRejected = true;
+                  restoreTriageCases(triageStageLabel);
+                  ensureReviewMetrics().protectedAiRestoredCount += 1;
+                  state.steps.live_triage = {
+                    ...(state.steps.live_triage || {}),
+                    casesUpdateRejected: true,
+                  };
+                  logger.warn(
+                    `[${triageStageLabel}] PATCH_TEST_CASES would leave the cases file missing/invalid or reduce affected-surface coverage; restored cases snapshot.`,
+                  );
+                }
+              }
               if (fs.existsSync(blockerPath)) fs.unlinkSync(blockerPath);
+              if (triageCasesChanged && !casesRejected) {
+                progress.passedCases = [];
+                progress.driversUsed = [];
+              }
               progress.lastStatus = 'FAIL';
               saveState(cwd, state);
               logger.ok(
-                `[${triageStageLabel}] decision=PATCH_TEST_CASES — plan test cases updated; zero business code change, skipping static verify and fix-round consumption.`,
+                `[${triageStageLabel}] decision=PATCH_TEST_CASES — independent cases file updated${casesRejected ? ' (invalid/coverage-reducing update rejected and restored)' : ''}; zero business code change, skipping static verify and fix-round consumption.`,
               );
               continue;
             }
@@ -4381,9 +5664,11 @@ export async function runPipeline({
                 maxRounds: maxLiveFixRounds,
                 guidance: true,
                 fixRound: fixRoundNum,
+                casesFile: liveFixCasesRel,
               }),
               initialTitle: `Super-Orch live_fix guidance #${fixRoundNum}`,
               forceFreshInitial: true,
+              injectLiveInputs: true,
             });
             const afterGuidFp = fingerprint();
             const guidChanged = fingerprintChanged(beforeGuidFp, afterGuidFp);
@@ -4412,7 +5697,9 @@ export async function runPipeline({
             }
             const cp5Guid =
               typeof git.createCheckpoint === 'function'
-                ? git.createCheckpoint(cwd, `checkpoint-5 after live_fix guidance round ${fixRoundNum}`)
+                ? git.createCheckpoint(cwd, `checkpoint-5 after live_fix guidance round ${fixRoundNum}`, {
+                    extraExcludes: getCasesExtraExcludes(),
+                  })
                 : null;
             if (cp5Guid) state.checkpoints.cp5 = cp5Guid;
             if (cp5Guid) progress.latestLiveCp = cp5Guid;
@@ -4453,7 +5740,9 @@ export async function runPipeline({
           }
           const cp5 =
             typeof git.createCheckpoint === 'function'
-              ? git.createCheckpoint(cwd, `checkpoint-5 after live_fix round ${fixRoundNum}`)
+              ? git.createCheckpoint(cwd, `checkpoint-5 after live_fix round ${fixRoundNum}`, {
+                  extraExcludes: getCasesExtraExcludes(),
+                })
               : null;
           if (cp5) state.checkpoints.cp5 = cp5;
           if (cp5) progress.latestLiveCp = cp5;
@@ -4503,16 +5792,24 @@ export async function runPipeline({
       toRef: null,
       outPath: finalStatPath,
       maxChars: 24_000,
-      diffExcludes: config.diffExcludes,
+      diffExcludes: getDiffExcludes(getPlanText()),
     });
 
     state.finishedAt = new Date().toISOString();
-    let summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
+    ensureRedactionValuesInitialized();
+    let summaryPath = writeSummaryFile(cwd, state, {
+      verifyInfo,
+      gitStat,
+      redactValues: currentRedactionValues,
+    });
 
     const reportPath = path.join(cwd, '.ai', 'report.md');
     if (config.report !== false && !isDone('report')) {
       setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.ai/report.md)', { icon: '📝' });
       try {
+        const reportCasesInfo = getLiveCasesResolution(getPlanText());
+        const reportCasesRel =
+          reportCasesInfo.info.casesFileRelPath || reportCasesInfo.casesFile?.relPath || null;
         const reportProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
           'summary.md',
           'final-stat.txt',
@@ -4520,16 +5817,19 @@ export async function runPipeline({
           'live-fix-response.md',
           'review-post-live.md',
           'fix-post-live-response.md',
+          ...getLiveCasesProtectionEntries(),
         ]);
         const beforeReportFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callOpencode({
           stageLabel: 'report',
-          prompt: PROMPTS.coderGenerateReport(),
+          prompt: PROMPTS.coderGenerateReport({ casesFile: reportCasesRel }),
           initialSessionId: null,
           title: 'Super-Orch report',
           timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
         });
+        const afterReportFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const restoredAfterReport = restoreProtectedAiFiles(cwd, reportProtectedSnapshot, {
           logger,
           stageLabel: 'report',
@@ -4537,8 +5837,6 @@ export async function runPipeline({
         if (restoredAfterReport.length > 0) {
           ensureReviewMetrics().protectedAiRestoredCount += restoredAfterReport.length;
         }
-        const afterReportFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         if (beforeReportFingerprint && afterReportFingerprint && beforeReportFingerprint !== afterReportFingerprint) {
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
@@ -4623,7 +5921,13 @@ export async function runPipeline({
     if (config.archive !== false && !archiveDir && !isDone('archive')) {
       state.currentStep = 'archive';
       saveState(cwd, state);
-      const archived = archiveRunArtifacts(cwd, { slug });
+      const archiveCasesInfo = getLiveCasesResolution(getPlanText());
+      const archiveCasesRel =
+        archiveCasesInfo.info.casesFileRelPath ||
+        state.liveVerifyCasesFile ||
+        config.liveCasesFile ||
+        null;
+      const archived = archiveRunArtifacts(cwd, { slug, liveCasesFile: archiveCasesRel });
       archiveDir = archived.relativeArchiveDir;
       state.archiveDir = archiveDir;
       recordStepResult(state, 'archive', { path: archiveDir });
@@ -4638,7 +5942,12 @@ export async function runPipeline({
     state.finishedAt = new Date().toISOString();
     delete state.orcaAttentionTarget;
     saveState(cwd, state);
-    summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
+    ensureRedactionValuesInitialized();
+    summaryPath = writeSummaryFile(cwd, state, {
+      verifyInfo,
+      gitStat,
+      redactValues: currentRedactionValues,
+    });
 
     if (archiveDir) {
       // Refresh summary.md and state.json inside the archive so archive pointers are self-consistent
@@ -4700,17 +6009,25 @@ export async function runPipeline({
       formalReportPath,
     };
   } catch (err) {
+    const safeErrMessage = redactWithCurrentSecrets(err?.message || 'Unknown error');
+    if (err && typeof err === 'object' && err.message !== safeErrMessage) {
+      try {
+        err.message = safeErrMessage;
+      } catch {
+        // ignore read-only error message
+      }
+    }
     state.status = err.needsHuman ? 'needs_human' : err.circuitBroken ? 'circuit_broken' : 'failed';
     state.error = {
       step: state.currentStep,
-      message: err.message,
+      message: safeErrMessage,
       at: new Date().toISOString(),
     };
     state.errorHistory = Array.isArray(state.errorHistory) ? state.errorHistory : [];
     state.errorHistory.push({
       status: state.status,
       step: state.currentStep,
-      message: err.message,
+      message: safeErrMessage,
       at: state.error.at,
     });
     if (state.errorHistory.length > 20) state.errorHistory = state.errorHistory.slice(-20);
@@ -4719,6 +6036,11 @@ export async function runPipeline({
       state.liveVerifyNeedsHuman &&
       typeof state.liveVerifyNeedsHuman === 'object' &&
       (err.stage7Human || state.liveVerifyNeedsHuman.kind);
+    const inputGateHuman = Boolean(
+      err.needsHuman &&
+        (err.inputGateHuman ||
+          (state.inputGateNeedsHuman && typeof state.inputGateNeedsHuman === 'object')),
+    );
     if (stage7Human) {
       state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
     }
@@ -4729,19 +6051,14 @@ export async function runPipeline({
 
     const icon = err.needsHuman ? '🙋' : err.circuitBroken ? '⛔' : '❌';
     const label = err.needsHuman ? '🙋 等待人工确认' : err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
-    const ensureResumeHint = (text) => {
-      const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
-      return /--resume/.test(cleaned) ? cleaned : `${cleaned} · 处理后运行 super-orch --resume 续跑`;
-    };
     if (stage7Human) {
-      const info = notifyLiveVerifyHuman(state.liveVerifyNeedsHuman);
-      const question = ensureResumeHint(info.comment);
-      const reportResult = await reportOrcaAgentStatus({
-        state: 'needs_input',
-        header: 'Super-Orch',
-        question,
-      });
-      ringOrcaBellFallback(reportResult);
+      let info = normalizeStage7HumanRecord(state.liveVerifyNeedsHuman);
+      let question = ensureResumeHint(info.comment);
+      if (!err.stage7AlreadyNotified) {
+        const notified = await notifyStage7HumanOnce(info);
+        info = notified.info;
+        question = notified.question;
+      }
       scheduleOrcaStatusRepost({
         state: 'needs_input',
         header: 'Super-Orch',
@@ -4750,9 +6067,62 @@ export async function runPipeline({
         expectedStatus: state.status,
         expectedErrorAt: state.error?.at || null,
       });
-      logger.err(`${info.comment}`);
+    } else if (inputGateHuman) {
+      const gate = state.inputGateNeedsHuman || {};
+      const missingParts = [];
+      if (Array.isArray(gate.missingEnvKeys) && gate.missingEnvKeys.length > 0) {
+        missingParts.push(`env keys: ${gate.missingEnvKeys.join(', ')}`);
+      }
+      if (Array.isArray(gate.missingManualTasks) && gate.missingManualTasks.length > 0) {
+        const ackKeys = Array.isArray(gate.missingManualAckKeys) ? gate.missingManualAckKeys : [];
+        missingParts.push(
+          `manual ACK tasks: ${gate.missingManualTasks
+            .map((id, idx) => `${id}${ackKeys[idx] ? ` (${ackKeys[idx]}=1)` : ''}`)
+            .join(', ')}`,
+        );
+      }
+      if (gate.missingEnvProbe) {
+        missingParts.push(
+          `environment probe: ${gate.missingEnvProbe.blockedReason || gate.missingEnvProbe.reason || 'blocked'}`,
+        );
+      }
+      if (Array.isArray(gate.missingCoverageNotes) && gate.missingCoverageNotes.length > 0) {
+        missingParts.push(`plan readiness: ${gate.missingCoverageNotes.join('; ')}`);
+      }
+      const gateFiles = [
+        gate.inputsFile ? `inputsFile=${gate.inputsFile}` : '.ai/live-inputs.local.env',
+        gate.casesFile ? `casesFile=${gate.casesFile}` : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      const gateDetail = `${missingParts.join('; ') || 'required input missing'} · ${gateFiles}`;
+      const gateComment = redactWithCurrentSecrets(
+        `🙋 [等待输入] ${gateDetail} · 填写/处理后运行 super-orch --resume`,
+      );
+      syncOrcaBadge({
+        icon: '🙋',
+        tag: '等待输入',
+        comment: gateComment,
+        workspaceStatus: 'in-progress',
+        unread: true,
+      });
+      const gateReportResult = await reportOrcaAgentStatus({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question: ensureResumeHint(gateComment),
+      });
+      ringOrcaBellFallback(gateReportResult);
+      scheduleOrcaStatusRepost({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question: ensureResumeHint(gateComment),
+        delayMs: 1500,
+        expectedStatus: state.status,
+        expectedErrorAt: state.error?.at || null,
+      });
+      logger.err(gateComment);
       logger.info(
-        `Stage 7 paused (${info.kind}) — resolve "${info.humanAction}" (see .ai/e2e-report.md) and run \`super-orch --resume\` to continue.`,
+        `Pre-implement input gate needs human input: fill ${gate.inputsFile || '.ai/live-inputs.local.env'} (keys: ${(gate.missingEnvKeys || []).join(', ') || 'none'}; manual tasks: ${(gate.missingManualTasks || []).join(', ') || 'none'}) and run \`super-orch --resume\`. Secret values are never logged.`,
       );
     } else {
       syncOrcaBadge({
@@ -4763,7 +6133,7 @@ export async function runPipeline({
       });
       const attentionLabel = err.needsHuman ? '等待人工确认' : err.circuitBroken ? '校验熔断' : '流程中断';
       const question = ensureResumeHint(
-        `${attentionLabel}（${state.currentStep || 'init'}）：${err.message}`,
+        `${attentionLabel}（${state.currentStep || 'init'}）：${safeErrMessage}`,
       );
       const reportResult = await reportOrcaAgentStatus({
         state: 'needs_input',
@@ -4779,7 +6149,7 @@ export async function runPipeline({
         expectedStatus: state.status,
         expectedErrorAt: state.error?.at || null,
       });
-      logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
+      logger.err(`${label} at step "${state.currentStep}": ${safeErrMessage}`);
       logger.info(
         err.needsHuman
           ? 'Resolve the requested human input (see .ai/plan.md / .ai/review-*.md) and run `super-orch --resume` to continue.'

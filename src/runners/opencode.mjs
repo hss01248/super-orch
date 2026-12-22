@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createTypedError, killProcessTree, registerActiveChild, unregisterActiveChild } from '../retry.mjs';
 import { createActivityReporter } from '../activity-reporter.mjs';
+import { mergeLiveEnv, redactSecretValues } from '../live-verify.mjs';
 
 /**
  * Resolve the native opencode.exe binary directly on Windows so we bypass
@@ -205,6 +206,34 @@ export function formatOpencodeModel(model, effort = null) {
   return `${base}#${eff}`;
 }
 
+function redactDeepValue(value, values) {
+  if (!Array.isArray(values) || values.length === 0) return value;
+  if (typeof value === 'string') return redactSecretValues(value, values);
+  if (Array.isArray(value)) return value.map((item) => redactDeepValue(item, values));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[key] = redactDeepValue(item, values);
+    }
+    return out;
+  }
+  return value;
+}
+
+function redactErrorMessage(err, values) {
+  if (!err || typeof err !== 'object') return err;
+  if (!Array.isArray(values) || values.length === 0) return err;
+  if (typeof err.message !== 'string') return err;
+  const redactedMessage = redactSecretValues(err.message, values);
+  if (redactedMessage === err.message) return err;
+  try {
+    err.message = redactedMessage;
+    return err;
+  } catch {
+    return new Error(redactedMessage);
+  }
+}
+
 export async function runOpencode({
   cwd,
   prompt,
@@ -218,10 +247,22 @@ export async function runOpencode({
   verbose = false,
   onSessionId = null,
   logger = null,
+  extraEnv = null,
+  redactValues = [],
+  spawnFn = null,
 }) {
   const bin = resolveOpencodeBin();
   const effectiveModel = formatOpencodeModel(model, effort);
   const args = ['run'];
+  const secretValues = Array.isArray(redactValues)
+    ? redactValues
+    : redactValues && typeof redactValues === 'object'
+      ? Object.values(redactValues)
+      : redactValues
+        ? [redactValues]
+        : [];
+  const redact = (value) => redactDeepValue(value, secretValues);
+  const spawnImpl = typeof spawnFn === 'function' ? spawnFn : spawn;
 
   if (standalone) args.push('--standalone');
   args.push('--model', effectiveModel, '--auto', '--archived', '--format', 'json');
@@ -249,16 +290,27 @@ export async function runOpencode({
   });
 
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, {
+    const spawnOptions = {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-    });
+    };
+    if (extraEnv && typeof extraEnv === 'object') {
+      spawnOptions.env = mergeLiveEnv(process.env, extraEnv);
+    }
+    let child;
+    try {
+      child = spawnImpl(bin, args, spawnOptions);
+    } catch (spawnErr) {
+      reject(redactErrorMessage(spawnErr, secretValues));
+      return;
+    }
     registerActiveChild(child);
 
     let stdout = '';
     let stderr = '';
     let lineBuf = '';
+    let stderrBuf = '';
     let hardTimedOut = false;
     let idleTimedOut = false;
     let detectedSessionId = sessionId || null;
@@ -299,7 +351,7 @@ export async function runOpencode({
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        if (logger) logger.raw(`[opencode:out] ${trimmed}\n`);
+        if (logger) logger.raw(redact(`[opencode:out] ${trimmed}\n`));
         try {
           const evt = JSON.parse(trimmed);
           if (evt.sessionID && evt.sessionID !== detectedSessionId) {
@@ -315,11 +367,11 @@ export async function runOpencode({
           if (logger && evt.type === 'tool_use' && evt.part?.tool) {
             reporter.recordTool({
               tool: evt.part.tool,
-              input: evt.part.state?.input || {},
+              input: redact(evt.part.state?.input || {}),
               status: evt.part.state?.status || 'completed',
             });
           } else if (logger && evt.type === 'text' && evt.part?.text) {
-            reporter.recordMessage(evt.part.text);
+            reporter.recordMessage(redact(evt.part.text));
           }
         } catch {
           // ignore non-json line
@@ -331,21 +383,33 @@ export async function runOpencode({
       resetIdleTimer();
       const s = chunk.toString('utf8');
       stderr += s;
-      if (logger) logger.raw(`[opencode:err] ${s}`);
+      stderrBuf += s;
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        if (logger) logger.raw(redact(`[opencode:err] ${line}\n`));
+      }
     });
 
     child.on('error', (err) => {
       clearTimers();
       unregisterActiveChild(child);
-      reject(err);
+      reject(redactErrorMessage(err, secretValues));
     });
 
     child.on('close', (code) => {
       clearTimers();
       unregisterActiveChild(child);
+      if (stderrBuf) {
+        if (logger) logger.raw(redact(`[opencode:err] ${stderrBuf}`));
+        stderrBuf = '';
+      }
       reporter.flush({ includeSummary: code === 0 && !idleTimedOut && !hardTimedOut });
       const durationSec = (Date.now() - startedAt) / 1000;
       const parsed = parseOpencodeNdjson(stdout);
+      parsed.text = redact(parsed.text);
+      parsed.errors = (parsed.errors || []).map((msg) => redact(msg));
       const finalSessionId = parsed.sessionId || detectedSessionId;
 
       if (idleTimedOut) {
@@ -369,7 +433,9 @@ export async function runOpencode({
       if (code !== 0) {
         reject(
           createTypedError(
-            `opencode exited with code ${code}: ${(parsed.errors.join('; ') || stderr || stdout).trim().slice(0, 800)}`,
+            redact(
+              `opencode exited with code ${code}: ${(parsed.errors.join('; ') || stderr || stdout).trim().slice(0, 800)}`,
+            ),
             { sessionId: finalSessionId },
           ),
         );
@@ -377,7 +443,7 @@ export async function runOpencode({
       }
       if (parsed.errors.length > 0 && !parsed.text) {
         reject(
-          createTypedError(`opencode error event: ${parsed.errors.join('; ')}`, {
+          createTypedError(redact(`opencode error event: ${parsed.errors.join('; ')}`), {
             sessionId: finalSessionId,
           }),
         );

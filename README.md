@@ -14,12 +14,16 @@
 
 ![Gemini_Generated_Image_bb7bdecec58f4555](https://oss.timefly.art/imgs/2026/12/b620d7af951eb9b9eb91ec9f4ca7a684.jpg)
 
+输出统计：
+
+![image-20261222215553694](https://oss.timefly.art/imgs/2026/12/1bc6ef32e082a3052c39adbc436f20a9.jpg)
+
 ```text
 [阶段 A：人机交互对齐 — Orca GUI Chat (Antigravity Neo)]
   1. 在目标 Worktree 中打开 Antigravity (Neo) 对话
   2. 运行 `/grill-me`（强制调用 Orca 交互式点选卡片，推荐项置顶）把需求、边界与验证标准聊透
   3. 输入 `/super-orch`：
-     - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers`、`## Verify Commands` 与可选的 `## Live Verification Plan`；无需真机实测时写 `none`）
+     - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers`、`## Verify Commands` 与可选的 `## Live Verification Plan`；无需真机实测时写 `none`），并同步产出独立测试用例文件（默认 `.ai/live-verify-cases.md`，含 `## Required Human Inputs` 与带 `Surface:`/`Driver:` 的 `## Test Cases`）
      - 执行 `super-orch --from-plan --spawn`
      - 通过 `orca terminal create` 在当前 Worktree 内新建托管终端 Tab "Super-Orch" 异步启动
      - Chat 瞬间返回（零超时），你可立刻切走干别的，或开多个 Worktree 并行跑别的 `/super-orch`
@@ -30,13 +34,17 @@
 
   Step 1  plan            校验 `.ai/plan.md`，记录基准 `baseCommit` 与 `startedDirty` 安全护栏
         │
-  Step 2  refine          0ms 本地 Pre-flight 体检（补骨架、校验 Scope 路径、Verify 段与 Live Verification Plan：驱动/Base Suite 越界与用例格式/占位符/凭据泄露）
-          (最多 2 轮)     ├─ DeepSeek **只读**核查代码并输出结构化 JSON（问题带 ID/证据/默认建议/是否阻塞），同步核查 `## Live Verification Plan` 的真实路由/控件标签/Activity/启动命令/断言与账号污染风险
-                          ├─ Harness 确定性写入 `## Open Questions (Q&A)`；仅非阻塞建议（blocking=0）且计划就绪时 `[AUTO-DEFAULT]` 提前锁定
-                          ├─ 若 DeepSeek `no_questions` + `Locked Plan`/校验段/Live Verification Plan 就绪 + Q&A 无 OPEN → 提前锁定
-                          └─ 否则 Neo (`--json-schema`) 逐条 `[RESOLVED]` 并同步修订锁定 `## Live Verification Plan`；Round 2 续接 Round 1 会话 + `.ai/refine-plan.diff`；需人工拍板测试账号/环境前提/红线禁区时置 `needs_human: true` 暂停亮红点
+  Step 2  refine          0ms 本地 Pre-flight 体检（补骨架、校验 Scope 路径、Verify 段与 Live Verification Plan：路径冲突/保留路径、独立用例文件与 `Required Human Inputs`、多驱动组合、`Affected Surfaces`/`Surface Exemptions` 覆盖矩阵、跨来源重复 `E2E-<n>` ID、Base Suite 越界与用例格式/占位符/凭据泄露、Scope→Android 端识别启发式）
+          (最多 2 轮)     ├─ DeepSeek **只读**核查代码并输出结构化 JSON（问题带 ID/证据/默认建议/是否阻塞），同步核查 `## Live Verification Plan`、独立 `Test Cases File` 与 `Required Human Inputs` 的真实路由/控件标签/Activity/启动命令/断言/账号污染风险，并执行 Scope/改动面 → E2E 覆盖反向对账（0 覆盖且无豁免必须 `blocking: true`）
+                          ├─ Harness 确定性写入 `## Open Questions (Q&A)`；仅非阻塞建议（blocking=0）且计划与用例/覆盖就绪时 `[AUTO-DEFAULT]` 提前锁定
+                          ├─ 若 DeepSeek `no_questions` + `Locked Plan`/校验段/Live Verification Plan + 独立 cases 文件就绪 + Q&A 无 OPEN → 提前锁定
+                          └─ 否则 Neo (`--json-schema`) 逐条 `[RESOLVED]` 并同步修订锁定 `## Live Verification Plan` 与独立 cases 文件（补齐受端用例/Driver 或经确认的 `Surface Exemptions`、完善 `Required Human Inputs`）；Round 2 续接 Round 1 会话 + `.ai/refine-plan.diff`；需人工拍板测试账号/环境前提/红线禁区时置 `needs_human: true` 暂停亮红点
         │
-  Step 3  implement       DeepSeek 按 `Locked Plan` 实施代码
+  Pre-Implement Input Gate  独立门控（refine 锁定后、implement 前）：首次缺失时生成 `.ai/live-inputs.local.env` 模板（已有文件绝不覆盖），
+                          按 OS 环境变量优先于本地文件合并校验 required env 键（含占位符/空值）与 manual ACK，并在 Android/adb 场景做明细环境探测；
+                          未就绪则保存 `inputGateNeedsHuman` / `needs_human`、发 Orca `🙋 [等待输入]` comment+unread+终端 BEL 并退出；`--resume` 重检通过后直接进入 implement（不重跑 refine）
+        │
+  Step 3  implement       DeepSeek 按 `Locked Plan` 实施代码（锁定后独立 cases 文件纳入受保护快照，普通 implement/fix 不得修改，违规自动还原并计数）
           + 校验熔断      ──► 自动跑本地构建/类型检查/单测（Verify Commands）
           + 受控重规划    ──► 报错日志写入 `.ai/verify-error.log`，喂回同一会话自动修复（最多 2 次）
                           ──► 若连修未果【被动触发】，或 DeepSeek 触及 `## Replan Triggers` 写入
@@ -48,42 +56,44 @@
                           ──► 校验通过后打基线检查点 `checkpoint-0` (`cp0`)
         │
   Step 4  self_review     导出 `.ai/self.diff` → 强制新开零历史 DeepSeek 会话（独立 `coderSelfReview` 会话）独立自审与修复
-                          ──► 产出 `.ai/self-review.md`（Findings / Fixes Applied / Not Changed）；保护 `self.diff` 与 `plan.md`
+                          ──► 产出 `.ai/self-review.md`（Findings / Fixes Applied / Not Changed）；保护 `self.diff`、`plan.md` 与独立 cases 文件；检查 cases 与实际 diff 端覆盖是否漂移并写入 Finding
                           ──► 相对 `cp0` 零业务改动时自动跳过重复校验并复用 `cp0`；有改动则复跑校验（可安全回滚至 `cp0`）并打 `checkpoint-1`
         │
-  Step 5  audit_1         0ms Pre-Audit 确定性体检（Verify 实况、Scope 漂移、Dirty Start、新增行坏味提示）+ 分文件优先级预算 Diff（`.ai/review-1.diff`）
-          + fix_1         ──► 清除旧 `.ai/review-1.md` → Neo (`--json-schema`) 深度审计（参考 `.ai/self-review.md`）并校验源码指纹
+  Step 5  audit_1         0ms Pre-Audit 确定性体检（Verify 实况、Scope/端覆盖漂移、Dirty Start、新增行坏味提示、cases 文件路径与 surface→passed/planned 摘要）+ 分文件优先级预算 Diff（`.ai/review-1.diff`）
+          + fix_1         ──► 清除旧 `.ai/review-1.md` → Neo (`--json-schema`) 深度审计（参考 `.ai/self-review.md` 与独立 cases 文件）并校验源码指纹
                           写入 `.ai/review-1.md`（稳定 Finding ID `B1/R1` + `[blocking]`/`[recommended]` + `path:line`）并输出强一致性裁决：
                               `{ verdict: "APPROVE" | "RE_REVIEW", blocking_count, action_items_count, needs_human }`
                           ├─ 强一致性 fail-closed：忽略代码块内伪指令；`blocking_count > 0` 或报告内含 `[blocking]` 必升级为 `RE_REVIEW`
                           ├─ needs_human: true → 暂停亮红点，兼容用户直接手改代码或改 `plan.md` 后 `super-orch --resume`（自动捕获新检查点防误回滚）
                           ├─ 零待修项：直接跳过 `fix_1` 与后续审计
-                          └─ 有待修项：DeepSeek 按 ID 修复（产出 `.ai/fix-1-response.md`；校验缺失 `B*` ID 提醒二审）→ 校验 → 打 `checkpoint-2`
+                          └─ 有待修项：DeepSeek 按 ID 修复（产出 `.ai/fix-1-response.md`；校验缺失 `B*` ID 提醒二审）→ 校验 → 打 `checkpoint-2`；仅当 review 明确写出指向 cases 文件的 Finding/`Update <casesRelPath>`/`Test Cases File` 时才放行更新 cases 并记录 `cases-updated`，否则修改被还原
         │
   Step 6  audit_2 / 3     ├─ Audit 1 == APPROVE 且 `fix_1` 未触发 `replan` → 自动跳过二审（可用 `--force-audit-2` 强制）
           (条件, 1..3 轮) └─ 否则 Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`；`cp1==cp2` 回退全量并标注）+ Pre-Audit 提示 + 源码指纹护栏
                              默认 `--max-audit-rounds 3`：若二审仍 `blocking > 0`（或 `fix_2` 触发 `replan`），追加增量 `audit_3` + `fix_3`
+                             全部审核均复检独立 cases 文件与实际 diff 端覆盖漂移，漂移作为 review Finding 要求 fixer 按白名单更新并下轮复检
           终态门控：末轮仍为 `RE_REVIEW` 时写入 `Review Unresolved Warning`；若开启 `--strict-audit` 且 `blocking > 0` 未复审，暂停为 `needs_human` 亮红点；
           收尾 `report` 阶段同样受源码指纹与受保护 `.ai` 文件护栏保护，断线重开会话保留原阶段任务契约。
         │
   Step 7  live_verify      仅当计划启用 `## Live Verification Plan` 且未 `--no-live-verify` 时运行（旧计划缺省按 `none` 跳过并记录 `skipped`）
-          + live_fix       ├─ 0ms 环境前置探测（Base Suite 可读、`adb devices` 目标设备在线、orca CLI 可用；不耗 Token）
+          + live_fix       ├─ 0ms 环境前置探测（cases/Base Suite 可读、`adb devices` 目标 `adb_serial`/任一 device 在线、orca CLI 可用；不耗 Token）
           + live_triage    ├─ 前台门控（`deskdive` 默认 `gated`；`--live-verify-gate gated` 强制；未批准时暂停喊人释放鼠标）
           + audit_post_live├─ 跨 Worktree 资源锁（`desktop.lock` / `app-<slug>.lock` / `adb-<serial>.lock`；死进程锁自动接管）
-          + fix_post_live  ├─ DeepSeek（`config.coderModel`，多模态）4 层驱动：Web `orca-browser`/`playwright` → 桌面 `orca-computer`（先 `get-app-state` 查 `treeText`，空/仅外框且 `Fallback: deskdive` 时请求切门控 DeskDive 视觉断言+坐标点击）→ Android `adb`（uiautomator dump / logcat / screencap）
-                           ├─ 硬护栏：`live_verify` 阶段源码指纹只读 fail-fast + 受保护 `.ai` 快照还原；`.ai/e2e-report.md` 文末与最终回复双端一致 `LIVE_VERIFY_SCHEMA` fail-closed 交叉校验
-                           ├─ 三态裁决 `PASS` / `FAIL` / `ENV_BLOCKED`：扫码登录/验证码/2FA/DeskDive 本地确认 → 截屏存 `.ai/e2e-artifacts/`、写具体 `human_action`、释放锁并暂停 `needs_human`；Orca 精准 `🙋 [状态]` comment + 未读红点 + 不开焦点打开报告 Tab + 终端 BEL；`--resume` 优先续跑 `pendingCases`（跳过已通过 `passedCases`）
+          + fix_post_live  ├─ DeepSeek 多驱动**组合**执行（按 `Affected Surfaces` 与每条 case 的 `Surface:`/`Driver:` 覆盖所有受影响端）：Web/Backend 用 `orca-browser`/`playwright` 或 HTTP；桌面 `orca-computer`（先 `get-app-state` 查 `treeText`，空/仅外框且 `Fallback: deskdive` 时请求切门控 DeskDive 视觉断言+坐标点击）；Android 必须本轮构建 workspace APK、安装到计划 `adb_serial`、启动 App 并走真实 UI/行为用例（禁止用 curl/PowerShell 调服务端接口冒充客户端闭环）
+                           ├─ 硬护栏：`live_verify` 阶段源码指纹只读 fail-fast + 受保护 `.ai`/cases 文件快照还原；`.ai/e2e-report.md` 文末与最终回复双端一致 `LIVE_VERIFY_SCHEMA` fail-closed 交叉校验；仅 Stage 7 `live_verify`/`live_fix` 子进程注入本地输入 env，敏感值在日志/state/summary/通知/报告统一脱敏 `[REDACTED]`
+                           ├─ 三态裁决 `PASS` / `FAIL` / `ENV_BLOCKED`：扫码登录/验证码/2FA/DeskDive 本地确认 → 截屏存 `.ai/e2e-artifacts/`、写具体 `human_action`、释放锁；TTY 下不立即退出而是原地等待（Enter 重新读取 `.ai/live-inputs.local.env` 并保留 passed/pending/drivers 重跑当前 Stage 7、不耗 `live_fix` 轮次；`q`/超时 `--live-human-wait-timeout`/非 TTY 自动回退 `needs_human` + `--resume`）；Orca 精准 `🙋 [状态]` comment + 未读红点 + 不开焦点打开报告 Tab + 终端 BEL
+                           ├─ PASS 后确定性 closure 收口：累计 `progress.driversUsed ∪ parsedRes.driversUsed` 必须覆盖计划 required Drivers，且每个 `Affected Surfaces` 至少 1 条 passing case；不满足 fail-closed 暂停 `live_verify_coverage_gap`，不标记 passed；`live_fix` 改业务代码时同步清空 `passedCases` 与 `driversUsed`
                            ├─ `FAIL` → `live_fix` 独立会话修真实 Bug（上限 `maxLiveFixRounds` 默认 3，与 `maxTransientRetries` 解耦）→ 静态 `Verify Commands` 复跑 → 打 `cp5` → 复测（必测上轮失败用例并回归关联核心用例）
-                           ├─ `live_fix` 主动上报测试用例/局部前提偏差 → 轻量 3 路 `live_triage`（Neo，`LIVE_TRIAGE_SCHEMA`）：`PATCH_TEST_CASES` 仅改 `## Live Verification Plan`+`## Replan Log`（确定性护栏越界还原，零改代码不耗 fix 轮）/ `PATCH_CODE_GUIDANCE` 保留代码按指导小修 / `ABORT_TO_HUMAN` 人工拍板；严禁第 7 步整段回滚重写且不消耗 `replanCount`
-                           ├─ `live_fix` 实际改业务代码且复测 `PASS` → 自动 `audit_post_live`（导出 `cp5` 相对 `preLiveCp` 增量 diff；`APPROVE` 无待修项即完成）→ 有待修项 `fix_post_live` 打 `cp6` → `final_verify` 最终复验（`--strict-audit` 仍有 blocking 未复审则暂停 `post_live_strict_audit_gate`）
+                           ├─ `live_fix` 主动上报测试用例/局部前提偏差 → 轻量 3 路 `live_triage`（Neo，`LIVE_TRIAGE_SCHEMA`）：`PATCH_TEST_CASES` 仅改独立 cases 文件并追加 `## Replan Log`（严格护栏：禁止改 plan 其他节、禁止删减受影响端覆盖/重复 ID/非法 Surface；越界还原，零改代码不耗 fix 轮）/ `PATCH_CODE_GUIDANCE` 保留代码按指导小修 / `ABORT_TO_HUMAN` 人工拍板；严禁第 7 步整段回滚重写且不消耗 `replanCount`
+                           ├─ `live_fix` 实际改业务代码且复测 `PASS` → 自动 `audit_post_live`（导出 `cp5` 相对 `preLiveCp` 增量 diff 并复检 cases；`APPROVE` 无待修项即完成）→ 有待修项 `fix_post_live` 打 `cp6` → `final_verify` 最终复验（`--strict-audit` 仍有 blocking 未复审则暂停 `post_live_strict_audit_gate`）
                            └─ 全链路 Token/耗时记账纳入 `calls[]`、`summary.md`、报告附录、`--status`、`--stats` 与历史 Live Verify 效能看板
         │
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]
   - 默认执行 `git reset --soft <baseCommit>`，合并临时 `super-orch-wip` commits 留下干净工作区 diff
   - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`
-  - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git）
-  - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录、阶段 7 状态/驱动/用例/修复/增量审计摘要），并在正式报告末尾自动追加确定性统计附录（含阶段 7 小计）
+  - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git；含 `.ai/` 下的独立 cases 文件，但**明确排除 `.ai/live-inputs.local.env` 与任何本地敏感输入文件**）
+  - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录、阶段 7 状态/驱动/用例/修复/增量审计摘要、cases 文件路径、覆盖矩阵状态与输入门控/等待状态，仅键名/状态不含值），并在正式报告末尾自动追加确定性统计附录（含阶段 7 小计）
   - 归档自动纳入脱敏文本报告与响应文件（`e2e-report.md` / `live-fix-response.md` / `review-post-live.md` / `fix-post-live-response.md`），**绝不归档 `.ai/e2e-artifacts/` 原始截图目录**
   - 终端实时打印每条模型调用耗时与 Token，收尾打印中英文宽字符对齐的步骤明细 + 分模型汇总两张 Unicode 看板表
   - 将 Orca 卡片置为 `in-review` + 点亮未读红点
@@ -225,20 +235,27 @@ super-orch --status
 # 汇总当前仓库 .ai/archive/*/state.json 中历次任务的分模型耗时与 Token 总量
 super-orch --stats
 
-# 生成标准 .ai/plan.md 空白模板
+# 生成标准 .ai/plan.md + .ai/live-verify-cases.md 空白模板（已有文件不覆盖；拒绝非法/保留路径）
 super-orch --init-plan
+
+# 覆盖独立用例文件路径（仓库内相对路径，需与 plan 的 Test Cases File 一致）与 Stage 7 TTY 原地等待超时（秒，0=不自动超时）
+super-orch --from-plan --live-cases-file docs/e2e/cases.md --live-human-wait-timeout 600
 ```
 
-### Orca 原生 needs-input / 任务完成状态对接
+### Orca 原生 needs-input / 任务完成状态对接（默认关闭，opt-in）
 
-在 Orca 托管终端中运行时，Super-Orch 会自动通过 Orca 注入的 agent hook endpoint（`ORCA_AGENT_HOOK_*` / `ORCA_PANE_KEY`）上报原生 agent 状态（无需额外配置；非 Orca 终端或旧版 Orca 自动降级）：
+默认**不**启用 Orca 原生 agent hook 上报，以保持终端输出在 Orca Desktop / Mobile 中默认可见。原因：Super-Orch 通过 `/hook/opencode2`（或 `/hook/opencode`）以 `opencode2` 智能体身份上报状态后，Orca 会把这个终端窗格识别成可聊天的 OpenCode 2 智能体会话，手机端/桌面端默认显示 native chat 视图（空的“与 OpenCode 2 开始聊天”）而不是终端 stdout，需要手动切回终端模式才能看到输出。
+
+默认路径沿用 Orca CLI 同步：worktree 状态/comment + unread 红点 + 终端 BEL 铃（`needs_human` / `circuit_broken` / 中断 / Stage 7 人工阻断时），终端输出始终是主界面。
+
+如需此原生状态能力，可显式在运行环境设置 `SUPER_ORCH_ORCA_AGENT_HOOK=1` 重新启用（非 Orca 终端或旧版 Orca 仍会自动降级）：
 
 - 运行 / 续跑 / 步骤推进：`working`（`SessionBusy`）；
 - `needs_human`、`circuit_broken` 或流程中断：`waiting`（`AskUserQuestion`，通知正文携带具体 `humanAction` / 错误与 `super-orch --resume` 提示），桌面端与手机端可显示 `?` / Needs You；
 - 成功完成：`done`（`SessionIdle`）；
 - 进程退出后由短生命周期 detached helper 在 shell 空闲时补发一次状态，避免 Orca 在 shell 恢复提示符的瞬间清掉等待 / 完成状态；`.ai/state.json` 的 `orcaAttentionTarget` 会记住等待中的 pane，之后从 Orca Chat 或其它终端 `--resume` 也能清除旧 pane 的等待状态。
 
-Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要我时** 开（只过滤“任务完成”推送，保留 needs-input 推送）、**仅在我离开时** 按需；桌面端 Settings → Notifications 的 **Agent needs input** 保持开启（默认开启）。hook 请求失败、不在托管终端或使用旧版 Orca 时自动降级为 unread 红点 + terminal BEL 回退，不影响主流程。
+Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启用通知** 开、**仅在智能体需要我时** 开（只过滤“任务完成”推送，保留 needs-input 推送）、**仅在我离开时** 按需；桌面端 Settings → Notifications 的 **Agent needs input** 保持开启（默认开启）。hook 请求失败、不在托管终端、开关未开启或使用旧版 Orca 时自动降级为 unread 红点 + terminal BEL 回退，不影响主流程。开启 opt-in 后如果手机端默认进入聊天视图，手动切到终端模式即可看到完整输出。
 
 ### 断点续跑与恢复语义（`--resume`）
 
@@ -249,7 +266,8 @@ Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要�
   - `--strict-audit` 终态门控暂停：`--resume` 会重新打开被门控的 `audit_N + fix_N` 步骤，在捕获人工修改后重新审计，而不是在同一门控原地重复报错；
   - `ABORT_TO_HUMAN` replan 归为 `needs_human`，解决阻塞后 `--resume` 可从当前未完成步骤继续；
   - `live_verify_gate`（前台/DeskDive 门控）：`--resume` 置 `liveVerifyGateApproved = true` 放行本次执行后复位；
-  - `live_verify_env_blocked` / `live_verify_lock_busy`：保留 `passedCases` / `pendingCases` / `fallbackToDeskdive`，`--resume` 优先从被阻断/未执行用例继续；
+  - `live_verify_env_blocked` / `live_verify_lock_busy` / `live_verify_coverage_gap`：保留 `passedCases` / `pendingCases` / `driversUsed` / `fallbackToDeskdive`，`--resume` 优先从被阻断/未执行用例继续（`coverage_gap` 需补齐用例/环境后重跑）并在 TTY 原地等待退出后兼容续跑；
+  - `input_gate`（pre-implement 人工输入门控）：`--resume` 清除 `inputGateNeedsHuman` 并重新读取 `.ai/live-inputs.local.env` 重检 readiness/Android 探测；通过后直接进入 implement，不重跑已完成的 refine；仍缺失则继续 `needs_human` 并更新缺失键名；
   - `live_verify_failed` / `live_triage_abort`：重置本轮 `fixRoundsRun = 0`（保留累计 `totalFixRoundsRun`）并清空 `passedCases` 强制复测；
   - `post_live_strict_audit_gate`：仿照 `strict_audit_gate` 移除 `audit_post_live`/`fix_post_live` 已完成标记并重置 `phase = "audit_post_live"`，捕获人工修改后重审。
 - **跨 Worktree 资源锁**：阶段 7 按驱动申请 `os.tmpdir()/super-orch-locks/` 下 `desktop.lock` / `app-<slug>.lock` / `adb-<serial>.lock`，活进程占用短暂等待后暂停 `needs_human`，死进程残留锁按 PID 存活检测自动接管；暂停或中断立即释放全部资源锁与 `.ai/run.lock`。
@@ -263,6 +281,9 @@ Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要�
 - **按 `mode` 区分力度 + Round 2 续接**：`--from-plan` 聚焦可执行性核验（路径/签名/调用方/校验命令），`--task` 做更全面的方案挑战；Round 2 优先续接 Round 1 的 `coderRefine` 会话并附带 `.ai/refine-plan.diff`。
 - **严格早锁与非阻塞自动默认**：早锁须满足真实 `Locked Plan`、就绪的 `Verify Commands`（兼容 `--no-verify` / `--verify` 与显式 `none`）、Q&A 无未解决顶层条目；若本轮仅含非阻塞建议（`blocking_count === 0`）且计划已就绪，自动标 `[AUTO-DEFAULT]` 并提前锁定跳过 Neo。
 - **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `super-orch --resume` 续跑。
+- **独立 Live Cases 文件契约与覆盖门禁**：`## Live Verification Plan` 保留环境/驱动/门控/Base Suite/Target & Preconditions/Test Data Scope 元信息，并通过 `Test Cases File:` 指向仓库内相对路径（默认 `.ai/live-verify-cases.md`；显式 `liveCasesFile` 与 plan 冲突/绝对路径/越界/命中 harness 保留路径/指向目录均阻塞；非 `.ai/` 自定义路径在 `refine-answer` 与 `live_triage` 通过 git-guard `extraExcludes` 放行，并在 WIP checkpoint 中排除）。独立 cases 文件包含机器可读 `## Required Human Inputs`（`env: KEY (required|optional, secret|plain) — 说明`；`manual: task-id (required|optional) — 说明`，归一化为 `ACK_<UPPER_SNAKE_ID>=1`）与 `## Test Cases`（每条 `E2E-<n>` 声明 `Surface: backend|web|desktop|android` 与可选 `Driver:`，保留 Steps/Assert/Expected/Teardown）；Base Suite 与旧内联 `## Test Cases` 继续兼容并共同计入 `validCaseCount`，跨内联/cases 文件/Base Suite 的重复 `E2E-<n>` ID 阻塞。`Drivers` 表示多端**组合**（如 `orca-browser, adb`）而非优先级链；每个 `Affected Surfaces` 至少 1 条 valid E2E（Driver 与 Surface 兼容：backend/web→orca-browser|playwright、desktop→orca-computer|deskdive、android→adb）或带非空理由的 `Surface Exemptions`；Scope 路径启发式识别 Android（`.java/.kt/.kts/.gradle/AndroidManifest.xml/res/` 或 `android/` 等）却无 android 覆盖/豁免时 preflight 阻塞。cases 文件同样执行凭据泄露扫描且不回显命中值。
+- **pre-implement 输入门控**：refine 锁定后、Stage 3 implement 前独立执行；首次缺失时自动生成 `.ai/live-inputs.local.env` 模板（含 `KEY=` 与 `ACK_<ID>=`；已有文件绝不覆盖/改写/清空）。解析支持 `KEY=VALUE`、`#` 注释、`export` 与可选单/双引号且不做 shell 展开；统一以 `mergeLiveEnv(process.env, fileEnv)` 合并（OS 非空环境变量严格优先于本地文件）；required env 缺失/空/占位符（`<...>`/`TODO`/`TBD`/`CHANGEME`/`xxx` 等）或 required manual ACK 非 truthy（`1/true/yes/on`）视为未就绪；Android/adb 场景同步探测目标 `adb_serial`/任一在线 device。未就绪保存 `status=needs_human`、`inputGateNeedsHuman`（仅键名/状态/文件路径，无值）、发 Orca `🙋 [等待输入]` comment + unread + 终端 BEL，并提示 `.ai/live-inputs.local.env` 路径与缺失键；`--resume` 重检通过后直接进入实现。
+- **敏感 env 注入与脱敏边界**：仅 Stage 7 的 `live_verify`（含 `final_verify`）与 `live_fix` 通过 `callOpencode` 向子进程注入 `mergeLiveEnv(process.env, fileEnv)`（每次重试透传）；`live_triage`、`audit_post_live`、`fix_post_live`、`generate_report` 及 Stage 1–6 从不注入本地 env。`runOpencode` 支持 `extraEnv`、`redactValues` 与可注入 `spawnFn`，并在写入 `logger.raw`、activity reporter 文本/工具入参、错误消息及返回 `text`/`errors` 前按长度降序将非空敏感值（排除短于 4 字符与纯 ACK 布尔值）确定性替换为 `[REDACTED]`；pipeline 同步脱敏 state/summary/Orca 通知/`e2e-report.md`。`.ai/live-inputs.local.env` 永不归档、不被 stale 清理删除。
 
 ### Review 阶段护栏
 
@@ -270,7 +291,7 @@ Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要�
 - **0ms Pre-Audit 确定性体检**：导出 `review-N.diff` 时自动在 `# Diff Context` 中注入 Verify 实况、Scope Drift（对比 `## Scope & Files`）、`startedDirty` 提醒、新增行坏味提示（`TODO/FIXME/debugger/console.log`）以及上轮漏答的 blocking ID。
 - **分文件优先级预算 Diff 与二进制安全**：未跟踪二进制文件仅输出字节大小摘要；超 `maxDiffChars` 时按 **核心源码 > 测试 > 文档/配置/Fixture** 排序并做单文件软上限截断，避免大 fixture/测试文件饿死核心源码 diff（支持 `.ai/flow.json` 的 `diffExcludes` 扩展排除列表）。
 - **稳定 Finding ID 与强一致性 Fail-Closed**：`review-1.md` 使用 `B1/R1`、`review-2/3.md` 使用 `B2-1/R2-1`；`extractVerdictFromReviewText` 忽略代码块内伪指令；`blocking_count > 0` 或报告正文含 `[blocking]` 时一律强制升级为 `RE_REVIEW`；`fix_N` 完成后校验 `.ai/fix-N-response.md` 是否覆盖全部 `B*` ID。
-- **全链路护栏与人工续跑**：`audit`、`replan`、`report` 均校验业务源码指纹，`self_review`/`fix_N`/`report` 均按阶段保护 `.ai/` 输入文件；`audit` 触发 `needs_human` 后用户可直接手改代码或改 `plan.md` 再 `super-orch --resume`（自动捕获新检查点防误回滚）；`replan` 失败或越界不消耗 `maxReplans` 额度并还原 `plan.md`。
+- **全链路护栏与人工续跑**：`audit`、`replan`、`report` 均校验业务源码指纹，`self_review`/`fix_N`/`report`/`live_verify`/`live_fix`/`fix_post_live` 均按阶段保护 `.ai/` 输入与独立 cases 文件；锁定后独立 cases 文件纳入受保护快照，普通 coder implement/fix/self-review/replan 不得修改（违规自动还原并计入 `protectedAiRestored`）；`self_review`、Audit 1/2/3 与 `audit_post_live` 全部读取 cases 文件并对照实际 git diff 检查 `Affected Surfaces`/新增路由、Activity、控件标签、断言、数据前提、过期 E2E 与 `Required Human Inputs` 漂移，将问题作为 Finding 写入对应 review 文件；Pre-Audit 上下文附带 cases 路径、`surface→passed/planned` 覆盖摘要与实际 diff 端漂移事实；只有当对应 review 文件明确包含指向 cases 文件相对路径的 Finding（如 `path:line` 或 `Update <casesRelPath>`/`Test Cases File`）时，该轮 fixer 才可按白名单更新 cases 文件并须在 `.ai/fix-N-response.md` / `.ai/fix-post-live-response.md` 记录 `cases-updated`，否则快照还原并由下轮审核（audit 或 post-live audit）复检；`live_triage` 的 `PATCH_TEST_CASES` 仅允许修改独立 cases 文件 + `## Replan Log`，禁止改 plan 其他节或删减受影响端覆盖（违界/覆盖率缺口自动还原）；`audit` 触发 `needs_human` 后用户可直接手改代码或改 `plan.md` 再 `super-orch --resume`（自动捕获新检查点防误回滚）；`replan` 失败或越界不消耗 `maxReplans` 额度并还原 `plan.md`。
 - **默认 3 轮审修与严格终态门控**：`--max-audit-rounds` 默认 `3`，仅在二审仍留 `blocking > 0` 或 `fix_2` 触发 `replan` 时追加增量 `audit_3` + `fix_3`；`--strict-audit` 在末轮仍留 `blocking > 0` 且终修后无复审时暂停为 `needs_human` 亮红点，人工修复后 `--resume` 会重新打开该轮审计 + 修复步骤重审（`auditNeedsHuman.kind = strict_audit_gate`）。
 
 ### 耗时与 Token 统计口径
@@ -278,7 +299,7 @@ Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要�
 - **按实际调用记账**：`state.calls[]` 明细记录每次模型调用（含 `verify-fix`、瞬态重试、Replan 恢复）与本地校验耗时，按实际模型 ID 分账；
 - **四类 Token 分开列**：新输入 `input_tokens`、缓存命中 `cache_read_tokens`、输出 `output_tokens`、思考 `thinking_tokens`，避免把缓存命中混入新输入误判成本；
 - **三处呈现**：终端每步收尾单行 + 结束时 Unicode 看板表；`.ai/summary.md` 与 `docs/dev-reports/` 正式报告附录的确定性 Markdown 表格；`super-orch --status` / `super-orch --stats` 随时回查（旧版 `state.json` 无 `calls[]` 时自动从 `steps` 兼容折算）。
-- **Review 效能度量**：`state.reviewMetrics` 与 `super-orch --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 还原 / Diff 截断）；`super-orch --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning`、`reviewMetrics` 与 `liveVerifyStatus`/`liveVerifyNeedsHuman`/`liveVerifyProgress`/`liveVerifyMetrics`。
+- **Review 效能度量**：`state.reviewMetrics` 与 `super-orch --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 与 cases 文件还原 / Diff 截断）；`super-orch --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`inputGateNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning`、`reviewMetrics`、`liveCasesFile`、`liveVerifyCoverage`、`liveVerifyWait`、`liveVerifyStatus`/`liveVerifyNeedsHuman`/`liveVerifyProgress`/`liveVerifyMetrics`（仅键名/状态，不显示输入值）。
 - **阶段 7 Live Verify 效能口径**：`live_verify`、`live_fix`、`live_triage`、`audit_post_live`、`fix_post_live` 的模型调用与阶段内静态校验均写入 `state.calls[]`；`computeRunStats(state).liveVerify` 给出阶段 7 调用次数、耗时与四类 Token 小计并在 `renderStatsMarkdown` 追加汇总行；`computeLiveVerifyMetrics(state)` 从 calls/progress/status/steps 确定性派生尝试次数、用例通过率、修复轮次、triage 次数、降级、增量审计结论等，收尾固化到 `state.liveVerifyMetrics`，历史归档缺字段时实时派生并在 `--stats` 渲染 `Live Verify 效能汇总` Unicode 看板表。
 
 ---
@@ -324,6 +345,8 @@ Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要�
   "liveVerifyGate": "auto",
   "postLiveAudit": true,
   "liveVerifyTimeoutMs": 900000,
+  "liveCasesFile": ".ai/live-verify-cases.md",
+  "liveHumanWaitTimeoutMs": 600000,
   "diffExcludes": [],
   "verify": ["npm run typecheck", "npm test"],
   "reportDir": "docs/dev-reports",
@@ -342,7 +365,7 @@ Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要�
 | `--resume` | - | 从 `.ai/state.json` 断点续跑（默认恢复保存的完整运行配置，CLI 显式覆盖） |
 | `--ignore-saved-config` | `false` | `--resume` 时忽略 `state.config` 快照，按 `.ai/flow.json` / 默认值 / CLI 重新解析配置 |
 | `--force` | `false` | 允许对已完成（`completed`）的运行执行幂等收尾重跑（不重复发布报告/归档） |
-| `--status` | - | 输出当前进度 JSON（含最近 10 条 `errorHistory`）与已跑步骤/分模型耗时 Token 看板 |
+| `--status` | - | 输出当前进度 JSON（含最近 10 条 `errorHistory`、cases 文件路径/覆盖矩阵、输入门控与 Stage 7 原地等待状态及缺失键名）与已跑步骤/分模型耗时 Token 看板 |
 | `--stats` | - | 扫描 `.ai/archive/*/state.json` 汇总历次任务分模型耗时与 Token |
 | `--spawn` | `false` | 通过 `orca terminal create` 在当前 Worktree 开托管终端异步运行 |
 | `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |
@@ -370,6 +393,8 @@ Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要�
 | `--live-verify-gate <auto\|gated>` | `auto` | 前台门控模式；`deskdive` 计划默认 `gated`，需 `--resume` 批准释放鼠标 |
 | `--post-live-audit` / `--no-post-live-audit` | `true` | `live_fix` 实际改业务代码且复测通过后自动跑 1 轮 Neo 增量审计 |
 | `--live-verify-timeout <seconds>` | `900` | 单次 Stage 7 `live_verify` 会话超时（30s..120m） |
+| `--live-cases-file <path>` | `.ai/live-verify-cases.md` | 独立 Live Verify 用例文件（仓库内相对路径；显式指定时与 plan `Test Cases File` 冲突则阻塞） |
+| `--live-human-wait-timeout <seconds>` | `600` | Stage 7 `ENV_BLOCKED` TTY 原地等待超时（秒；`0` 表示不自动超时，非 TTY 立即回退 `needs_human`） |
 | `--keep-wip` | `false` | 保留临时 `super-orch-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
 
@@ -403,8 +428,8 @@ super-orch/
 ```
 
 **已踩平的 Windows 原生工程坑**：
-- **无 BOM JSON Schema**：`agy --json-schema` 严格拒绝 UTF-8 BOM，Harness 统一用 Node.js 无 BOM UTF-8 写入 `.ai/schemas/*.json`。
+- **无 BOM JSON Schema**：`agy --json-schema` 严格拒绝 UTF-8 BOM，Harness 统一用 Node.js 无 BOM UTF-8 原子写入 `.ai/schemas/*.json`。
 - **绕过 `opencode.ps1` 管道挂起**：Windows 下直接解析并 `spawn` 原生 `opencode.exe` 且关闭 `stdin`（`stdio: ['ignore', 'pipe', 'pipe']`），彻底避免 PowerShell shim 的 stdin 死等与引号转义问题。
-- **隔离 `.ai/` 避免 `git add` 冲突**：自动写入仓库 `.git/info/exclude`，打 WIP checkpoint 时显式排除 `.ai/`，收尾默认 `git reset --soft`，且在 `ROLLBACK_AND_REPLAN` 时使用 `git clean -fd -e .ai`（绝不传 `-x`），确保 `.ai/` 过程文件与归档永不误删。
+- **隔离 `.ai/` 避免 `git add` 冲突**：自动写入仓库 `.git/info/exclude`，打 WIP checkpoint 时显式排除 `.ai/` 与自定义非 `.ai/` cases 文件（`git reset -q HEAD -- .ai <casesRelPath>`，且 fingerprint/status/hasWorkingChanges 均支持 `extraExcludes` pathspec），收尾默认 `git reset --soft`，且在 `ROLLBACK_AND_REPLAN` 时使用 `git clean -fd -e .ai`（绝不传 `-x`），确保 `.ai/` 过程文件、归档与 `.ai/live-inputs.local.env` 永不误删/误归档。
 - **双超时 + 进程树清理 + 会话续接**：用 `idleTimeoutMs`（默认 5m）抓真卡死、用 `stepTimeoutMs`（默认 45m）防误杀大任务；超时时及收到 `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK` 时在 Windows 用 `taskkill /pid <pid> /T /F` 彻底清子进程树（verify 命令超时同样清理整棵进程树）；首条 NDJSON 即落盘 `sessionID`，瞬态中断或超时后最多自动重试 2 次并优先续聊原会话（连续静默卡死第 2 次切换全新会话脱困；保存的会话失效/过期时自动降级全新会话重试），认证/额度/参数类不可重试错误立刻 Fail-Fast。
 - **并发锁与中断落盘**：每个 Worktree 的运行持有 `.ai/run.lock`（PID + 模式），活动进程存活时拒绝第二个 Super-Orch 并发写入；异常/硬退出残留的死 PID 锁会被下次启动自动接管。收到终止信号时先把 `state.status = "paused"` 与 `errorHistory` 原子落盘再退出，之后可直接 `--resume`。

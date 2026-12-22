@@ -44,6 +44,17 @@ export function stripStatusPrefix(name) {
   return String(name || '').replace(STATUS_PREFIX_RE, '').trim();
 }
 
+/**
+ * Orca's agent hook endpoint expects an agent identity (e.g. `opencode2`). Reporting
+ * terminal status through it makes Orca treat the pane as a chat-capable agent, so
+ * Orca Mobile/Desktop switches to an empty native chat view instead of the terminal
+ * output. Keep native hook reporting opt-in; the default path uses Orca CLI comments,
+ * unread badges and the terminal BEL fallback.
+ */
+export function areOrcaAgentHooksEnabled(env = process.env) {
+  return /^(?:1|true|yes|on)$/i.test(String(env?.SUPER_ORCH_ORCA_AGENT_HOOK || '').trim());
+}
+
 function parseHookEndpointText(raw) {
   const parsed = {};
   for (const rawLine of String(raw || '').split(/\r?\n/)) {
@@ -215,6 +226,7 @@ setTimeout(() => {
 
 export function createOrcaClient({ cwd, logger, env = process.env } = {}) {
   const bin = resolveOrcaBin();
+  const agentHooksEnabled = areOrcaAgentHooksEnabled(env);
 
   const run = (args) => {
     if (!bin) return { ok: false, reason: 'orca_not_found' };
@@ -285,6 +297,7 @@ export function createOrcaClient({ cwd, logger, env = process.env } = {}) {
     });
 
   const getAgentHookTarget = () => {
+    if (!agentHooksEnabled) return null;
     const context = resolveOrcaHookContext(env);
     if (!context) return null;
     return {
@@ -301,6 +314,9 @@ export function createOrcaClient({ cwd, logger, env = process.env } = {}) {
     header = 'Super-Orch',
     target = null,
   } = {}) => {
+    if (!agentHooksEnabled) {
+      return Promise.resolve({ ok: false, reason: 'orca_agent_hook_disabled' });
+    }
     const task = async () => {
       const context = resolveOrcaHookContext(env, target);
       if (!context) return { ok: false, reason: 'no_orca_hook_context' };
@@ -340,6 +356,7 @@ export function createOrcaClient({ cwd, logger, env = process.env } = {}) {
     expectedErrorAt = null,
     expectedFinishedAt = null,
   } = {}) => {
+    if (!agentHooksEnabled) return { ok: false, reason: 'orca_agent_hook_disabled' };
     const context = resolveOrcaHookContext(env, target);
     if (!context) return { ok: false, reason: 'no_orca_hook_context' };
     const payload = buildOrcaAgentHookPayload(context, { state, question, header });
@@ -372,6 +389,7 @@ export function createOrcaClient({ cwd, logger, env = process.env } = {}) {
   return {
     available: Boolean(bin),
     bin,
+    agentHooksEnabled,
     reportAgentStatus,
     repostAgentStatusLater,
     getAgentHookTarget,

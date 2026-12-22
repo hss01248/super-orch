@@ -28,6 +28,9 @@ export const DEFAULT_CONFIG = {
   liveVerifyGate: 'auto',
   postLiveAudit: true,
   liveVerifyTimeoutMs: 15 * 60 * 1000,
+  liveCasesFile: '.ai/live-verify-cases.md',
+  liveCasesFileExplicit: false,
+  liveHumanWaitTimeoutMs: 600_000,
   report: true,
   archive: true,
   reportDir: 'docs/dev-reports',
@@ -64,6 +67,13 @@ export function resolveConfig(cwd, cliOverrides = {}) {
   const fileCfg = readFlowConfig(cwd);
   const explicitNeoEffort =
     cliOverrides.neoEffort !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'neoEffort');
+  const hasCliCasesFile =
+    Object.prototype.hasOwnProperty.call(cliOverrides || {}, 'liveCasesFile') &&
+    cliOverrides.liveCasesFile !== undefined;
+  const hasFileCasesFile = Object.prototype.hasOwnProperty.call(fileCfg, 'liveCasesFile');
+  const hasExplicitCasesFlag =
+    Object.prototype.hasOwnProperty.call(cliOverrides || {}, 'liveCasesFileExplicit') &&
+    typeof cliOverrides.liveCasesFileExplicit === 'boolean';
   const merged = {
     ...DEFAULT_CONFIG,
     ...fileCfg,
@@ -118,6 +128,26 @@ export function resolveConfig(cwd, cliOverrides = {}) {
     120 * 60 * 1000,
     DEFAULT_CONFIG.liveVerifyTimeoutMs,
   );
+  merged.liveCasesFile =
+    typeof merged.liveCasesFile === 'string'
+      ? merged.liveCasesFile.trim()
+      : merged.liveCasesFile === null || merged.liveCasesFile === undefined
+        ? DEFAULT_CONFIG.liveCasesFile
+        : String(merged.liveCasesFile);
+  merged.liveCasesFileExplicit = hasExplicitCasesFlag
+    ? Boolean(cliOverrides.liveCasesFileExplicit)
+    : Boolean(hasCliCasesFile || hasFileCasesFile);
+  const waitTimeoutNumber =
+    merged.liveHumanWaitTimeoutMs === null ||
+    merged.liveHumanWaitTimeoutMs === undefined ||
+    typeof merged.liveHumanWaitTimeoutMs === 'boolean' ||
+    (typeof merged.liveHumanWaitTimeoutMs === 'string' && !merged.liveHumanWaitTimeoutMs.trim())
+      ? NaN
+      : Number(merged.liveHumanWaitTimeoutMs);
+  merged.liveHumanWaitTimeoutMs =
+    Number.isFinite(waitTimeoutNumber) && waitTimeoutNumber >= 0
+      ? Math.trunc(waitTimeoutNumber)
+      : DEFAULT_CONFIG.liveHumanWaitTimeoutMs;
 
   return merged;
 }
@@ -154,7 +184,17 @@ export function mergeResumeConfig(cwd, savedConfig, cliOverrides = {}) {
   for (const [key, value] of Object.entries(cliOverrides || {})) {
     if (value !== undefined) definedCli[key] = value;
   }
-  return resolveConfig(cwd, { ...pickSavedConfig(savedConfig), ...definedCli });
+  const saved = pickSavedConfig(savedConfig);
+  const mergedOverrides = { ...saved, ...definedCli };
+  if (Object.prototype.hasOwnProperty.call(definedCli, 'liveCasesFile')) {
+    mergedOverrides.liveCasesFileExplicit = true;
+  } else if (
+    !Object.prototype.hasOwnProperty.call(saved, 'liveCasesFileExplicit') &&
+    Object.prototype.hasOwnProperty.call(saved, 'liveCasesFile')
+  ) {
+    mergedOverrides.liveCasesFileExplicit = true;
+  }
+  return resolveConfig(cwd, mergedOverrides);
 }
 
 /**

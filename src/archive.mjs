@@ -18,12 +18,20 @@ const ARCHIVE_FILES = [
   'summary.md',
   'report.md',
   'e2e-report.md',
+  'live-verify-cases.md',
   'live-fix-response.md',
   'review-post-live.md',
   'fix-post-live-response.md',
   'state.json',
   'run.log',
 ];
+
+const ARCHIVE_EXCLUDED_LOCAL_INPUT_RE = /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$/i;
+
+function isExcludedLocalInputFile(fileName) {
+  const base = path.basename(String(fileName || ''));
+  return ARCHIVE_EXCLUDED_LOCAL_INPUT_RE.test(base);
+}
 
 const DEFAULT_BRANCHES = new Set(['main', 'master', 'dev', 'develop', 'HEAD', '']);
 
@@ -140,6 +148,8 @@ export function cleanStaleRunArtifacts(cwd) {
     'final-stat.txt',
   ];
   for (const name of staleFiles) {
+    // Never clean local human input files (for example .ai/live-inputs.local.env).
+    if (isExcludedLocalInputFile(name)) continue;
     const full = path.join(aiDir, name);
     if (fs.existsSync(full)) {
       try {
@@ -159,7 +169,7 @@ export function cleanStaleRunArtifacts(cwd) {
   }
 }
 
-export function archiveRunArtifacts(cwd, { slug, now = new Date() } = {}) {
+export function archiveRunArtifacts(cwd, { slug, now = new Date(), liveCasesFile = null } = {}) {
   const aiDir = path.join(cwd, '.ai');
   const archiveRoot = path.join(aiDir, 'archive');
   fs.mkdirSync(archiveRoot, { recursive: true });
@@ -171,10 +181,45 @@ export function archiveRunArtifacts(cwd, { slug, now = new Date() } = {}) {
 
   const copied = [];
   for (const fileName of ARCHIVE_FILES) {
+    if (isExcludedLocalInputFile(fileName)) continue;
     const src = path.join(aiDir, fileName);
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, path.join(destDir, fileName));
       copied.push(fileName);
+    }
+  }
+
+  // Archive a custom independent cases file only when it lives under .ai/
+  // (never archive .ai/live-inputs.local.env or any other local sensitive input file).
+  if (typeof liveCasesFile === 'string' && liveCasesFile.trim()) {
+    const posixRel = path.posix.normalize(liveCasesFile.replace(/\\/g, '/').replace(/^\.\/+/, ''));
+    if (posixRel.startsWith('.ai/') && !posixRel.split('/').some((seg) => isExcludedLocalInputFile(seg))) {
+      const insideAi = posixRel.slice('.ai/'.length);
+      const src = path.resolve(cwd, posixRel);
+      const relInside = path.relative(cwd, src);
+      if (
+        insideAi &&
+        !path.posix.isAbsolute(insideAi) &&
+        relInside &&
+        !relInside.startsWith('..') &&
+        !path.isAbsolute(relInside) &&
+        fs.existsSync(src)
+      ) {
+        try {
+          if (fs.statSync(src).isFile()) {
+            const dest = path.resolve(destDir, insideAi);
+            const destRel = path.relative(destDir, dest);
+            if (destRel && !destRel.startsWith('..') && !path.isAbsolute(destRel)) {
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              fs.copyFileSync(src, dest);
+              const archiveRel = insideAi.replace(/\\/g, '/');
+              if (!copied.includes(archiveRel)) copied.push(archiveRel);
+            }
+          }
+        } catch {
+          // ignore custom cases copy failure
+        }
+      }
     }
   }
 
