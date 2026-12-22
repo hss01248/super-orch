@@ -41,10 +41,12 @@ You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job i
      - `--coder-model <id>` (default `opencode-go/deepseek-v4.1-flash`)
      - `--report-dir <dir>` (override formal docs dir; defaults to `docs/dev-reports`) / `--no-report-dir`
      - `--slug <name>` / `--no-report` / `--no-archive`
+     - `--max-audit-rounds <n>` (default 2, 1..3; round 3 only runs when blocking remains or `fix_2` replans)
+     - `--strict-audit` (pause as `needs_human` if the final audit still reports `blocking > 0` without re-audit)
      - `--force-audit-2` or `--keep-wip`
    - Do **NOT** run `duoflow --from-plan` synchronously inside chat (long pipelines can exceed chat tool timeouts). Always use `--spawn` when triggered from GUI chat.
 
 4. **Report back concisely and stop**:
    - Confirm `.ai/plan.md` has been written (with clickable link).
    - Report the spawned Orca terminal tab title/handle returned by `--spawn`.
-   - Remind the user that progress will sync live to the Orca sidebar worktree card, and an unread badge will appear once the distilled report is written to `docs/dev-reports/` (with full run artifacts archived under `.ai/archive/`) and `.ai/summary.md` is ready (or if the verify circuit breaker needs attention, in which case `duoflow --resume` continues from the checkpoint).
+   - Remind the user that progress will sync live to the Orca sidebar worktree card, and an unread badge will appear once the distilled report is written to `docs/dev-reports/` (with full run artifacts archived under `.ai/archive/`) and `.ai/summary.md` is ready (or if `needs_human` / verify circuit breaker pauses the pipeline, in which case resolve the item in `.ai/plan.md` / code and run `duoflow --resume`).
