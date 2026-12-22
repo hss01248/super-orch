@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { createTypedError, killProcessTree } from '../retry.mjs';
+import { createTypedError, killProcessTree, registerActiveChild, unregisterActiveChild } from '../retry.mjs';
 import { createActivityReporter } from '../activity-reporter.mjs';
 
 export function resolveAgyBin() {
@@ -217,8 +217,15 @@ export async function runAgyInteractive({ cwd, initialPrompt, model = 'gemini-4-
       cwd,
       stdio: 'inherit',
     });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code: code ?? 0 }));
+    registerActiveChild(child);
+    child.on('error', (err) => {
+      unregisterActiveChild(child);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      unregisterActiveChild(child);
+      resolve({ code: code ?? 0 });
+    });
   });
 }
 
@@ -229,6 +236,7 @@ function spawnStreamAgy(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, reporter
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    registerActiveChild(child);
 
     let stdout = '';
     let stderr = '';
@@ -322,12 +330,14 @@ function spawnStreamAgy(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, reporter
 
     child.on('error', (err) => {
       clearTimers();
+      unregisterActiveChild(child);
       reject(err);
     });
 
     child.on('close', (code) => {
       if (lineBuf.trim()) handleLine(lineBuf.trim());
       clearTimers();
+      unregisterActiveChild(child);
       resolve({ code: code ?? 1, stdout, stderr, hardTimedOut, idleTimedOut });
     });
   });

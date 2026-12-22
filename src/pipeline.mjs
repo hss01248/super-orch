@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { diffConfigs, pickSavedConfig } from './config.mjs';
 import {
   createInitialState,
   ensureAiDir,
@@ -29,7 +30,7 @@ import {
   deriveTaskSlug,
   publishFormalReport,
 } from './archive.mjs';
-import { createTypedError, withSmartRetry } from './retry.mjs';
+import { createTypedError, isInvalidSessionError, withSmartRetry } from './retry.mjs';
 import { stripStatusPrefix } from './runners/orca.mjs';
 import {
   STATS_APPENDIX_MARKER,
@@ -1226,6 +1227,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
       if (info.verifyRetries) extra.push(`verifyRetries=${info.verifyRetries}`);
       if (info.replans) extra.push(`replans=${info.replans}`);
       if (info.checkpoint) extra.push(`checkpoint=${String(info.checkpoint).slice(0, 8)}`);
+      if (info.path) extra.push(String(info.path));
       if (info.questionCount != null) {
         extra.push(
           `questions=${info.questionCount}${info.blockingCount != null ? ` (blocking=${info.blockingCount})` : ''}`,
@@ -1295,6 +1297,7 @@ export async function runPipeline({
   mode = 'from-plan',
   task = '',
   resume = false,
+  force = false,
   deps,
 }) {
   const { agy, opencode, orca, git, verify = runVerifySuite, logger, sleep } = deps;
@@ -1309,21 +1312,18 @@ export async function runPipeline({
     if (!state) {
       throw new Error('No .ai/state.json found to resume. Start with --from-plan or --task.');
     }
+    if (state.status === 'completed' && !force) {
+      throw new Error(
+        'This workspace run is already completed. Start a new run with --from-plan/--task, or pass --force to re-run idempotent finalize.',
+      );
+    }
+    const previousError = state.error || null;
+    const savedConfig = state.config || {};
+    const configChanges = diffConfigs(savedConfig, config);
     state.status = 'running';
     state.error = null;
-    state.config = {
-      ...state.config,
-      neoModel: config.neoModel,
-      neoEffort: config.neoEffort ?? null,
-      coderModel: config.coderModel,
-      coderEffort: config.coderEffort ?? null,
-      maxRefineRounds: config.maxRefineRounds,
-      maxVerifyRetries: config.maxVerifyRetries,
-      maxReplans: config.maxReplans,
-      maxAuditRounds: config.maxAuditRounds ?? 2,
-      strictAudit: Boolean(config.strictAudit),
-      keepWip: config.keepWip,
-    };
+    state.errorHistory = Array.isArray(state.errorHistory) ? state.errorHistory : [];
+    state.config = { ...state.config, ...pickSavedConfig(config) };
     state.replanCount = state.replanCount || 0;
     state.replans = state.replans || [];
     state.checkpoints = { cp0: null, cp1: null, cp2: null, cp3: null, cp4: null, ...state.checkpoints };
@@ -1338,10 +1338,60 @@ export async function runPipeline({
       ...state.reviewMetrics,
     };
     state.refineNeedsHuman = null;
+
+    // Strict-audit gate resume: re-open the gated audit + fix steps so human edits get a real re-audit
+    // instead of hitting the same gate again. state.auditNeedsHuman is intentionally kept so the resumed
+    // audit can capture manual working-tree edits into a checkpoint.
+    let reopenedAuditRound = null;
+    if (state.auditNeedsHuman?.kind === 'strict_audit_gate') {
+      const round = Math.max(1, Math.min(3, Math.trunc(Number(state.auditNeedsHuman.round || 2))));
+      for (const stepName of [`audit_${round}`, `fix_${round}`]) {
+        const idx = state.completedSteps.indexOf(stepName);
+        if (idx >= 0) state.completedSteps.splice(idx, 1);
+        delete state.steps[stepName];
+      }
+      state.auditRounds = state.auditRounds.filter((entry) => entry.round !== round);
+      if (round === 1) {
+        state.audit1Verdict = null;
+        state.audit1BlockingCount = 0;
+        state.audit1HasActionItems = true;
+      } else if (round === 2) {
+        state.audit2Verdict = null;
+      }
+      state.finalAuditVerdict = null;
+      state.finalAuditBlockingCount = 0;
+      state.reviewUnresolvedWarning = null;
+      reopenedAuditRound = round;
+    }
+
     // Preserve state.auditNeedsHuman until the resumed audit stage actually consumes it,
     // so we can detect human edits made during the pause before regenerating the audit diff.
     saveState(cwd, state);
     logger.step(`Resuming SuperOrch from checkpoint (${state.completedSteps.length} steps already done)`);
+    if (previousError) {
+      logger.info(
+        `[resume] Previous error at step "${previousError.step || 'n/a'}" (${previousError.at || 'n/a'}): ${previousError.message}`,
+      );
+    }
+    if (reopenedAuditRound) {
+      logger.info(
+        `[resume] Human pause was the strict-audit gate — re-opening Audit ${reopenedAuditRound} + Fix ${reopenedAuditRound} for re-audit.`,
+      );
+    }
+    if (configChanges.length > 0) {
+      const formatVal = (v) => {
+        const s = typeof v === 'string' ? `"${v}"` : JSON.stringify(v);
+        const out = s === undefined ? 'undefined' : s;
+        return out.length > 120 ? `${out.slice(0, 117)}...` : out;
+      };
+      logger.warn(
+        `[resume] Config changes vs saved state: ${configChanges
+          .map((c) => `${c.key}: ${formatVal(c.from)} -> ${formatVal(c.to)}`)
+          .join('; ')}`,
+      );
+    } else {
+      logger.info('[resume] Using saved run config (no changes).');
+    }
   } else {
     cleanStaleRunArtifacts(cwd);
     const baseCommit = git.isGitRepo(cwd) ? git.getHeadCommit(cwd) : null;
@@ -1531,8 +1581,9 @@ export async function runPipeline({
         if (attempt > 0) {
           const category = lastClassification?.category || 'transient';
           const reason = `${category}: ${lastError?.message || 'interrupted'}`;
-          // If idle-stalled twice in a row, drop the potentially stuck session and start fresh
-          const forceFreshOnRetry = category === 'timeout_idle' && attempt >= 2;
+          // If idle-stalled twice in a row, or the saved session is invalid/expired, drop it and start fresh
+          const forceFreshOnRetry =
+            (category === 'timeout_idle' && attempt >= 2) || category === 'invalid_session';
 
           if (forceFreshOnRetry) {
             attemptSessionId = null;
@@ -1608,6 +1659,19 @@ export async function runPipeline({
             ok: false,
             error: err?.message,
           });
+          if (attemptSessionId && isInvalidSessionError(err)) {
+            // Saved/resumed session no longer exists (e.g. stale state from another run): drop it and
+            // retry once in a fresh session using the continuation prompt instead of failing fast.
+            capturedSessionId = null;
+            if (sessionKey) {
+              state.sessions[sessionKey] = null;
+              saveState(cwd, state);
+            }
+            throw createTypedError(
+              `opencode session ${String(attemptSessionId).slice(0, 12)} is invalid or expired (${err?.message || 'session error'}); retrying in a fresh session`,
+              { kind: 'invalid_session', retryable: true, sessionId: null },
+            );
+          }
           throw err;
         }
       },
@@ -1740,8 +1804,11 @@ export async function runPipeline({
     logger.ok(`Neo replan #${replanNum} decision: ${decision} — ${rootCause}`);
 
     if (decision === 'ABORT_TO_HUMAN') {
-      const err = new Error(`Neo requested human intervention (${stageLabel}): ${rootCause}`);
-      err.circuitBroken = true;
+      const err = new Error(
+        `Neo requested human intervention (${stageLabel}): ${rootCause}. Resolve the blocker (see .ai/blocker.md / .ai/replan-handoff.md), then run \`superorch --resume\`.`,
+      );
+      err.needsHuman = true;
+      err.retryable = false;
       throw err;
     }
 
@@ -2011,7 +2078,7 @@ export async function runPipeline({
     // Stage 1: Initial Plan (Neo) — skipped if --from-plan with existing plan.md
     // =========================================================================
     if (!isDone('plan')) {
-      if (mode === 'from-plan' && fs.existsSync(planPath)) {
+      if ((state.mode || mode) === 'from-plan' && fs.existsSync(planPath)) {
         logger.step('[1/6] Using existing .ai/plan.md from interactive alignment');
         recordStepResult(state, 'plan', { skipped: true, reason: 'existing_plan' });
         saveState(cwd, state);
@@ -2085,7 +2152,7 @@ export async function runPipeline({
             hasPlanDiff = true;
           }
         }
-        const reuseRefineSession = round > 1 ? state.sessions.coderRefine || null : null;
+        const reuseRefineSession = state.sessions.coderRefine || null;
         const beforeFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callOpencode({
@@ -2718,7 +2785,10 @@ export async function runPipeline({
     // =========================================================================
     // Stage 6: Conditional Audit 2 (+ optional Audit 3 when maxAuditRounds >= 3)
     // =========================================================================
-    const fix1Replanned = Number(state.steps.fix_1?.replans || 0) > 0;
+    const stageHasReplan = (stageName) =>
+      Number(state.steps[stageName]?.replans || 0) > 0 ||
+      (Array.isArray(state.replans) && state.replans.some((r) => r?.stage === stageName));
+    const fix1Replanned = stageHasReplan('fix_1');
     const shouldRunAudit2 =
       maxAuditRounds >= 2 &&
       (config.forceAudit2 || state.audit1Verdict === 'RE_REVIEW' || fix1Replanned);
@@ -2776,7 +2846,7 @@ export async function runPipeline({
 
     // Optional Audit 3 + Fix 3 when maxAuditRounds >= 3 and blocking issues or fix_2 replan remain.
     const audit2InfoForR3 = state.steps.audit_2 || {};
-    const fix2Replanned = Number(state.steps.fix_2?.replans || 0) > 0;
+    const fix2Replanned = stageHasReplan('fix_2');
     const shouldRunAudit3 =
       maxAuditRounds >= 3 &&
       !audit2InfoForR3.skipped &&
@@ -2852,6 +2922,16 @@ export async function runPipeline({
 
     // Optional strict-audit gate: refuse to mark completed when final audit still has blocking > 0 without re-audit.
     if (config.strictAudit && lastAuditEntry && lastAuditBlocking > 0 && lastFixAttempted) {
+      state.auditNeedsHuman = {
+        stage: `audit_${lastAuditEntry.round}`,
+        kind: 'strict_audit_gate',
+        round: lastAuditEntry.round,
+        verdict: lastAuditVerdict,
+        blockingCount: lastAuditBlocking,
+        actionItemsCount: lastAuditActionItems,
+        summary: `Strict audit gate: Audit ${lastAuditEntry.round} still reported ${lastAuditBlocking} blocking issue(s) after final fix (not re-audited).`,
+        at: new Date().toISOString(),
+      };
       saveState(cwd, state);
       const err = new Error(
         `Strict audit gate blocked completion: Audit ${lastAuditEntry.round} still reported ${lastAuditBlocking} blocking issue(s) after final fix (not re-audited). Inspect .ai/review-${lastAuditEntry.round}.md and .ai/fix-${lastAuditEntry.round}-response.md.`,
@@ -2864,6 +2944,8 @@ export async function runPipeline({
     // =========================================================================
     // Finalize: squash WIP checkpoints, distill report, archive, publish formal report
     // =========================================================================
+    state.currentStep = 'finalize';
+    saveState(cwd, state);
     if (!config.keepWip && state.baseCommit) {
       const resetDone = git.softResetToBase(cwd, state.baseCommit);
       if (resetDone) {
@@ -2965,8 +3047,10 @@ export async function runPipeline({
     });
     state.slug = slug;
 
-    let formalReportPath = null;
-    if (config.reportDir && fs.existsSync(reportPath)) {
+    let formalReportPath = state.formalReportPath || null;
+    if (config.reportDir && fs.existsSync(reportPath) && !isDone('publish')) {
+      state.currentStep = 'publish';
+      saveState(cwd, state);
       const published = publishFormalReport(cwd, {
         reportDir: config.reportDir,
         slug,
@@ -2976,7 +3060,27 @@ export async function runPipeline({
         formalReportPath = published.displayPath;
         state.formalReportPath = formalReportPath;
         logger.ok(`Formal development report written to ${formalReportPath}`);
+      } else {
+        formalReportPath = null;
       }
+      recordStepResult(state, 'publish', formalReportPath ? { path: formalReportPath } : { skipped: true });
+      saveState(cwd, state);
+    } else if (formalReportPath) {
+      logger.info(`[finalize] Formal report already published at ${formalReportPath} — skipping duplicate publish.`);
+    }
+
+    let archiveDir = state.archiveDir || null;
+    if (config.archive !== false && !archiveDir && !isDone('archive')) {
+      state.currentStep = 'archive';
+      saveState(cwd, state);
+      const archived = archiveRunArtifacts(cwd, { slug });
+      archiveDir = archived.relativeArchiveDir;
+      state.archiveDir = archiveDir;
+      recordStepResult(state, 'archive', { path: archiveDir });
+      saveState(cwd, state);
+      logger.info(`Run artifacts archived to ${archiveDir}`);
+    } else if (archiveDir) {
+      logger.info(`[finalize] Run archive already exists at ${archiveDir} — skipping duplicate archive.`);
     }
 
     state.status = 'completed';
@@ -2985,17 +3089,16 @@ export async function runPipeline({
     saveState(cwd, state);
     summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
 
-    let archiveDir = null;
-    if (config.archive !== false) {
-      const archived = archiveRunArtifacts(cwd, { slug });
-      archiveDir = archived.relativeArchiveDir;
-      state.archiveDir = archiveDir;
-      saveState(cwd, state);
-      summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
+    if (archiveDir) {
       // Refresh summary.md and state.json inside the archive so archive pointers are self-consistent
-      fs.copyFileSync(summaryPath, path.join(archived.archiveDir, 'summary.md'));
-      fs.copyFileSync(path.join(cwd, '.ai', 'state.json'), path.join(archived.archiveDir, 'state.json'));
-      logger.info(`Run artifacts archived to ${archiveDir}`);
+      try {
+        const archiveAbsDir = path.isAbsolute(archiveDir) ? archiveDir : path.join(cwd, archiveDir);
+        fs.mkdirSync(archiveAbsDir, { recursive: true });
+        fs.copyFileSync(summaryPath, path.join(archiveAbsDir, 'summary.md'));
+        fs.copyFileSync(path.join(cwd, '.ai', 'state.json'), path.join(archiveAbsDir, 'state.json'));
+      } catch (archiveErr) {
+        logger.warn(`[finalize] Failed to refresh archive copies under ${archiveDir}: ${archiveErr.message}`);
+      }
     }
 
     const finalVerdict = state.finalAuditVerdict || state.audit2Verdict || state.audit1Verdict || 'DONE';
@@ -3038,6 +3141,14 @@ export async function runPipeline({
       message: err.message,
       at: new Date().toISOString(),
     };
+    state.errorHistory = Array.isArray(state.errorHistory) ? state.errorHistory : [];
+    state.errorHistory.push({
+      status: state.status,
+      step: state.currentStep,
+      message: err.message,
+      at: state.error.at,
+    });
+    if (state.errorHistory.length > 20) state.errorHistory = state.errorHistory.slice(-20);
     saveState(cwd, state);
 
     const icon = err.needsHuman ? '🙋' : err.circuitBroken ? '⛔' : '❌';

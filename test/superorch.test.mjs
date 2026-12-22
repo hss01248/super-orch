@@ -5,8 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-import { resolveConfig } from '../src/config.mjs';
-import { createLogger, formatLocalTime, loadState } from '../src/state.mjs';
+import { diffConfigs, mergeResumeConfig, pickSavedConfig, resolveConfig } from '../src/config.mjs';
+import {
+  acquireRunLock,
+  createLogger,
+  formatLocalTime,
+  getRunLockPath,
+  loadState,
+  releaseRunLock,
+} from '../src/state.mjs';
 import { parseAgyJsonOutput, parseAgyStreamJson } from '../src/runners/agy.mjs';
 import { formatOpencodeModel, formatTextSnippet, formatToolUseSummary, parseOpencodeNdjson } from '../src/runners/opencode.mjs';
 import { createActivityReporter, isReadOnlyShellCommand } from '../src/activity-reporter.mjs';
@@ -23,7 +30,7 @@ import {
   publishFormalReport,
   sanitizeSlug,
 } from '../src/archive.mjs';
-import { classifyError, createTypedError } from '../src/retry.mjs';
+import { classifyError, createTypedError, isInvalidSessionError } from '../src/retry.mjs';
 import { stripStatusPrefix } from '../src/runners/orca.mjs';
 import {
   appendQuestionsToPlan,
@@ -550,12 +557,34 @@ test('pipeline: circuit breaker pauses cleanly and --resume skips completed step
     assert.equal(brokenState.currentStep, 'implement');
     assert.equal(orca.calls.at(-1).unread, true);
     assert.equal(refineCalls, 1);
+    assert.ok(Array.isArray(brokenState.errorHistory) && brokenState.errorHistory.length === 1);
 
     // Now simulate user fixing the broken environment and running --resume
     allowVerifyPass = true;
     const { state } = await runPipeline({ cwd: dir, config, resume: true, deps });
     assert.equal(state.status, 'completed');
     assert.equal(refineCalls, 1, 'Completed refine step must NOT re-run on --resume');
+    assert.ok(state.completedSteps.includes('publish'));
+    assert.ok(state.completedSteps.includes('archive'));
+    assert.equal(state.errorHistory.length, 1, 'Error history should survive a successful resume');
+    assert.equal(state.error, null);
+
+    const reportDir = path.join(dir, 'docs', 'dev-reports');
+    const archiveRoot = path.join(dir, '.ai', 'archive');
+    const reportsAfterFirst = fs.readdirSync(reportDir).sort();
+    const archivesAfterFirst = fs.readdirSync(archiveRoot).sort();
+    assert.equal(reportsAfterFirst.length, 1);
+    assert.equal(archivesAfterFirst.length, 1);
+
+    // Completed runs refuse a plain --resume; --force re-runs finalize idempotently without duplicate publish/archive
+    await assert.rejects(
+      () => runPipeline({ cwd: dir, config, resume: true, deps }),
+      /already completed/i,
+    );
+    const forced = await runPipeline({ cwd: dir, config, resume: true, force: true, deps });
+    assert.equal(forced.state.status, 'completed');
+    assert.deepEqual(fs.readdirSync(reportDir).sort(), reportsAfterFirst, 'forced finalize must not duplicate formal report');
+    assert.deepEqual(fs.readdirSync(archiveRoot).sort(), archivesAfterFirst, 'forced finalize must not duplicate archive');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -904,9 +933,11 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
     );
 
     const failedState = loadState(dir);
-    assert.equal(failedState.status, 'circuit_broken');
+    assert.equal(failedState.status, 'needs_human');
     assert.equal(failedState.replanCount, 1);
     assert.equal(failedState.replans[0].decision, 'ABORT_TO_HUMAN');
+    assert.equal(failedState.errorHistory.length, 1);
+    assert.equal(failedState.errorHistory[0].status, 'needs_human');
     assert.ok(
       fs.existsSync(path.join(dir, '.ai', 'blocker.md')),
       'blocker.md must be preserved for human inspection on ABORT_TO_HUMAN',
@@ -941,6 +972,12 @@ test('classifyError distinguishes fail-fast errors from retryable transient and 
   const idle = classifyError(createTypedError('idle timeout', { kind: 'timeout_idle', retryable: true }));
   assert.equal(idle.retryable, true);
   assert.equal(idle.category, 'timeout_idle');
+
+  const staleSession = classifyError(new Error('opencode exited with code 1: Session not found: ses_x'));
+  assert.equal(staleSession.retryable, true);
+  assert.equal(staleSession.category, 'invalid_session');
+  assert.equal(isInvalidSessionError(new Error('session has expired')), true);
+  assert.equal(isInvalidSessionError(new Error('some unrelated error')), false);
 });
 
 test('pipeline: hard timeout resumes same opencode session instead of aborting or redoing work', async () => {
@@ -3470,6 +3507,295 @@ test('effort config and opencode variant formatting pass through to runners', as
     const summary = fs.readFileSync(path.join(dir, '.ai', 'summary.md'), 'utf8');
     assert.ok(summary.includes('(effort=`xhigh`)'));
     assert.ok(summary.includes('(effort=`max`)'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('config helpers: resume restores saved config snapshot and lets explicit CLI override', () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'flow.json'),
+      JSON.stringify({ neoModel: 'flow-model', maxAuditRounds: 3, noVerify: true }),
+      'utf8',
+    );
+    const saved = {
+      neoModel: 'saved-model',
+      neoEffort: 'low',
+      coderModel: 'saved-coder',
+      coderEffort: 'max',
+      maxRefineRounds: 1,
+      maxVerifyRetries: 1,
+      maxReplans: 2,
+      maxTransientRetries: 4,
+      retryBackoffMs: 0,
+      keepWip: true,
+      standalone: true,
+      stepTimeoutMs: 60000,
+      idleTimeoutMs: 20000,
+      verifyTimeoutMs: 20000,
+      maxDiffChars: 50000,
+      diffExcludes: [':!dist'],
+      verify: ['npm test'],
+      noVerify: false,
+      maxAuditRounds: 2,
+      strictAudit: true,
+      forceAudit2: true,
+      report: true,
+      archive: true,
+      reportDir: 'custom-reports',
+      slug: 'saved-slug',
+      verbose: false,
+    };
+    assert.deepEqual(pickSavedConfig({ ...saved, unknownKey: 1 }), saved);
+
+    const restored = mergeResumeConfig(dir, saved, {});
+    assert.equal(restored.neoModel, 'saved-model');
+    assert.deepEqual(restored.verify, ['npm test']);
+    assert.equal(restored.noVerify, false);
+    assert.equal(restored.strictAudit, true);
+    assert.equal(restored.reportDir, 'custom-reports');
+    assert.equal(restored.slug, 'saved-slug');
+    assert.deepEqual(restored.diffExcludes, [':!dist']);
+    assert.equal(diffConfigs(saved, restored).length, 0);
+
+    const overridden = mergeResumeConfig(dir, saved, {
+      maxAuditRounds: 1,
+      strictAudit: false,
+      forceAudit2: false,
+      verify: ['cli cmd'],
+      noVerify: false,
+      maxReplans: undefined,
+    });
+    assert.equal(overridden.maxAuditRounds, 1);
+    assert.equal(overridden.strictAudit, false);
+    assert.equal(overridden.forceAudit2, false);
+    assert.deepEqual(overridden.verify, ['cli cmd']);
+    assert.equal(overridden.maxReplans, 2, 'undefined CLI override must not erase saved value');
+    const changedKeys = diffConfigs(saved, overridden).map((c) => c.key).sort();
+    assert.deepEqual(changedKeys, ['forceAudit2', 'maxAuditRounds', 'strictAudit', 'verify']);
+
+    // Old/partial snapshots still fall back to .ai/flow.json / defaults for missing fields
+    const legacy = mergeResumeConfig(dir, { neoModel: 'old-model' }, {});
+    assert.equal(legacy.neoModel, 'old-model');
+    assert.equal(legacy.maxAuditRounds, 3);
+    assert.equal(legacy.noVerify, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('run lock: blocks a live pid, takes over a dead-pid stale lock, and releases', () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    const lockPath = getRunLockPath(dir);
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, mode: 'other' }), 'utf8');
+    assert.throws(() => acquireRunLock(dir, { mode: 'resume' }), /Another SuperOrch run is already active/);
+
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999999, mode: 'task' }), 'utf8');
+    const acquired = acquireRunLock(dir, { mode: 'resume' });
+    assert.ok(acquired.stale);
+    assert.equal(acquired.stale.pid, 999999999);
+    const info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    assert.equal(info.pid, process.pid);
+    assert.equal(info.mode, 'resume');
+    assert.equal(releaseRunLock(dir), true);
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: strict-audit gate resume re-opens the gated audit/fix round after human fix', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir);
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    const auditCalls = [];
+    let sawHumanEditInDiff = false;
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'SuperOrch implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const impl = 1;\n', 'utf8');
+          return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'SuperOrch self-review (fresh)') {
+          return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'SuperOrch fix-1') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const fix1 = 1;\n', 'utf8');
+          fs.writeFileSync(path.join(dir, '.ai', 'fix-1-response.md'), '- [fixed] B1 — fixed\n', 'utf8');
+          return { sessionId: 's_fix1', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'SuperOrch report') {
+          fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# Report\n', 'utf8');
+          return { sessionId: 's_rep', text: 'report', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        return { sessionId: 's_other', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'audit-1-verdict') {
+          auditCalls.push(opts);
+          if (auditCalls.length === 1) {
+            fs.writeFileSync(
+              path.join(dir, '.ai', 'review-1.md'),
+              '# A1\n## Blocking Issues\n- B1 [blocking] `app.js:1` broken\n## Verdict\nRE_REVIEW\n',
+              'utf8',
+            );
+            return {
+              text: 'blocking',
+              structuredOutput: {
+                verdict: 'RE_REVIEW',
+                blocking_count: 1,
+                action_items_count: 1,
+                needs_human: false,
+                summary: 'bug',
+                key_issues: ['B1'],
+              },
+              conversationId: 'c1',
+              durationSec: 1,
+              usage: { total_tokens: 1 },
+            };
+          }
+          const diffFile = path.join(dir, '.ai', 'review-1.diff');
+          sawHumanEditInDiff =
+            fs.existsSync(diffFile) && fs.readFileSync(diffFile, 'utf8').includes('human_fix');
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# A1\n## Verdict\nAPPROVE\n', 'utf8');
+          return {
+            text: 'approved',
+            structuredOutput: {
+              verdict: 'APPROVE',
+              blocking_count: 0,
+              action_items_count: 0,
+              needs_human: false,
+              summary: 'ok',
+              key_issues: [],
+            },
+            conversationId: 'c2',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        }
+        throw new Error(`Unexpected agy call: ${opts.schemaName}`);
+      },
+    };
+
+    const config = resolveConfig(dir, { slug: 'strict-resume', maxAuditRounds: 1, strictAudit: true });
+    await assert.rejects(
+      () => runPipeline({ cwd: dir, config, mode: 'from-plan', deps }),
+      /Strict audit gate blocked completion: Audit 1/,
+    );
+    const paused = loadState(dir);
+    assert.equal(paused.status, 'needs_human');
+    assert.equal(paused.auditNeedsHuman.kind, 'strict_audit_gate');
+    assert.equal(paused.auditNeedsHuman.round, 1);
+    assert.ok(paused.completedSteps.includes('audit_1'));
+    assert.ok(paused.completedSteps.includes('fix_1'));
+    assert.equal(auditCalls.length, 1);
+
+    // Human fixes the blocking issue during the pause (uncommitted working-tree edit)
+    fs.appendFileSync(path.join(dir, 'app.js'), 'export const human_fix = true;\n', 'utf8');
+    const resumed = await runPipeline({ cwd: dir, config, resume: true, deps });
+    assert.equal(resumed.state.status, 'completed');
+    assert.equal(auditCalls.length, 2);
+    assert.equal(sawHumanEditInDiff, true, 're-opened audit must include human edits made during the pause');
+    assert.equal(resumed.state.audit1Verdict, 'APPROVE');
+    assert.equal(resumed.state.auditNeedsHuman, null);
+    assert.equal(resumed.state.steps.fix_1?.skipped, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: resume falls back to a fresh opencode session when the saved session is invalid', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir);
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let phase = 1;
+    const resumeImplementSessions = [];
+    let freshPrompt = '';
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      sleep: async () => {},
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title.startsWith('SuperOrch implement')) {
+          if (phase === 1) {
+            if (opts.onSessionId) opts.onSessionId('ses_expired');
+            throw createTypedError('quota exceeded: insufficient balance', { retryable: false });
+          }
+          resumeImplementSessions.push(opts.sessionId);
+          if (opts.sessionId === 'ses_expired') {
+            throw new Error('opencode exited with code 1: Session not found: ses_expired');
+          }
+          freshPrompt = opts.prompt;
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const resumed = 1;\n', 'utf8');
+          return { sessionId: 'ses_fresh', text: 'done', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'SuperOrch self-review (fresh)') {
+          return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'SuperOrch report') {
+          fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# Report\n', 'utf8');
+          return { sessionId: 's_rep', text: 'report', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        return { sessionId: 's_other', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+      },
+      agy: async () => ({
+        text: 'ok',
+        structuredOutput: {
+          verdict: 'APPROVE',
+          blocking_count: 0,
+          action_items_count: 0,
+          needs_human: false,
+          summary: 'ok',
+          key_issues: [],
+        },
+        conversationId: 'c1',
+        durationSec: 1,
+        usage: { total_tokens: 1 },
+      }),
+    };
+
+    const config = resolveConfig(dir, { slug: 'stale-session', maxTransientRetries: 2, retryBackoffMs: 0 });
+    await assert.rejects(
+      () => runPipeline({ cwd: dir, config, mode: 'from-plan', deps }),
+      /quota exceeded/i,
+    );
+    const failed = loadState(dir);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.sessions.coderImpl, 'ses_expired');
+    assert.equal(failed.errorHistory.length, 1);
+
+    phase = 2;
+    const { state } = await runPipeline({ cwd: dir, config, resume: true, deps });
+    assert.equal(state.status, 'completed');
+    assert.deepEqual(resumeImplementSessions, ['ses_expired', null]);
+    assert.equal(state.sessions.coderImpl, 'ses_fresh');
+    assert.ok(freshPrompt.includes('FRESH session'), 'fresh fallback prompt should include continuation context');
+    assert.equal(state.errorHistory.length, 1, 'previous error history must survive resume');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

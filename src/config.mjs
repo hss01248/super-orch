@@ -109,3 +109,49 @@ function clampInt(value, min, max, fallback) {
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(n)));
 }
+
+export const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG);
+
+/**
+ * Extract the known, defined config fields from a persisted state.config snapshot
+ * so `--resume` can restore the original run's effective configuration.
+ */
+export function pickSavedConfig(config) {
+  const out = {};
+  if (!config || typeof config !== 'object') return out;
+  for (const key of CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(config, key) && config[key] !== undefined) {
+      out[key] = config[key];
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolve effective config for `--resume`: saved run snapshot < explicit CLI overrides.
+ * (.ai/flow.json and built-in defaults only fill fields absent from the snapshot.)
+ */
+export function mergeResumeConfig(cwd, savedConfig, cliOverrides = {}) {
+  const definedCli = {};
+  for (const [key, value] of Object.entries(cliOverrides || {})) {
+    if (value !== undefined) definedCli[key] = value;
+  }
+  return resolveConfig(cwd, { ...pickSavedConfig(savedConfig), ...definedCli });
+}
+
+/**
+ * Diff saved vs current effective config (only keys present in the saved snapshot).
+ */
+export function diffConfigs(savedConfig, currentConfig) {
+  if (!savedConfig || typeof savedConfig !== 'object') return [];
+  const changes = [];
+  for (const key of CONFIG_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(savedConfig, key)) continue;
+    const before = savedConfig[key];
+    const after = currentConfig ? currentConfig[key] : undefined;
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      changes.push({ key, from: before, to: after });
+    }
+  }
+  return changes;
+}

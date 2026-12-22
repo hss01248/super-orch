@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { killProcessTree, registerActiveChild, unregisterActiveChild } from './retry.mjs';
 
 const VERIFY_PLACEHOLDER_RE = /\[(?:TODO|TBD|OPEN|UNRESOLVED|PENDING)\]/i;
 
@@ -211,6 +212,7 @@ export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    registerActiveChild(child);
 
     let output = '';
     let timedOut = false;
@@ -219,11 +221,7 @@ export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
+            killProcessTree(child);
           }, timeoutMs)
         : null;
 
@@ -238,6 +236,7 @@ export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000
 
     child.on('error', (err) => {
       if (timer) clearTimeout(timer);
+      unregisterActiveChild(child);
       resolve({
         ok: false,
         command,
@@ -250,6 +249,7 @@ export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000
 
     child.on('close', (code) => {
       if (timer) clearTimeout(timer);
+      unregisterActiveChild(child);
       const exitCode = timedOut ? 124 : (code ?? 1);
       resolve({
         ok: !timedOut && exitCode === 0,

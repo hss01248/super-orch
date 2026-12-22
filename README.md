@@ -214,6 +214,17 @@ superorch --stats
 superorch --init-plan
 ```
 
+### 断点续跑与恢复语义（`--resume`）
+
+- **步骤边界断点**：每个流程步骤完成即原子落盘 `.ai/state.json`（`completedSteps` / `steps` / `checkpoints` / `sessions` / `calls` / `status` / `error` / `errorHistory`）；中断发生在步骤中途时，该步骤会整步重跑，已完成步骤不会重复执行。
+- **恢复原运行配置**：`state.config` 保存完整生效配置快照（模型与强度、verify、审计轮数、strict/force 标志、超时、报告/归档选项等）。`--resume` 默认 `显式 CLI > 保存的 state.config > .ai/flow.json > 内置默认值`，并打印与上次配置的差异；传 `--ignore-saved-config` 可忽略快照重新解析配置，`--no-strict-audit` / `--no-force-audit-2` 可显式关闭对应布尔项，`--verify` 会同时清除快照中的 `noVerify`。
+- **特殊暂停态可续**：
+  - `refine` / `audit` 的 `needs_human`：人工改完 `plan.md` / 代码后 `--resume` 直接继续；`audit` 暂停期间未提交的工作区修改会自动打成 checkpoint 并纳入重审 diff；
+  - `--strict-audit` 终态门控暂停：`--resume` 会重新打开被门控的 `audit_N + fix_N` 步骤，在捕获人工修改后重新审计，而不是在同一门控原地重复报错；
+  - `ABORT_TO_HUMAN` replan 归为 `needs_human`，解决阻塞后 `--resume` 可从当前未完成步骤继续。
+- **中断与并发保护**：`SIGINT` / `SIGTERM` / `SIGHUP` / `SIGBREAK` 会先清理活动子进程树并将状态落盘为 `paused`（保留 `currentStep` 与 `errorHistory`），再退出；每次运行持有 `.ai/run.lock`（记录 PID），阻止同 Worktree 并发双跑，死进程残留的锁会自动接管。
+- **容错与幂等收尾**：失效/过期的 opencode `sessionId` 会自动降级为全新会话并重试（附中断续接提示），不再 Fail-Fast 卡死；`report`、`publish`、`archive` 独立记账，发布正式报告与归档后跳过重复执行；已完成（`completed`）的运行默认拒绝 `--resume`，需显式 `--force` 才幂等重跑收尾。`--status` 会输出 `errorHistory` 最近 10 条错误记录。
+
 ### Refine 阶段护栏
 
 - **0ms 本地 Pre-flight**：进入 Refine 前自动补齐缺失骨架节（`## Open Questions (Q&A)`、`## Replan Log`），检查 `## Scope & Files` 中引用的现有路径是否存在，并校验 `## Verify Commands` 是否为模板占位或含 `[TODO]/[TBD]`。
@@ -229,7 +240,7 @@ superorch --init-plan
 - **分文件优先级预算 Diff 与二进制安全**：未跟踪二进制文件仅输出字节大小摘要；超 `maxDiffChars` 时按 **核心源码 > 测试 > 文档/配置/Fixture** 排序并做单文件软上限截断，避免大 fixture/测试文件饿死核心源码 diff（支持 `.ai/flow.json` 的 `diffExcludes` 扩展排除列表）。
 - **稳定 Finding ID 与强一致性 Fail-Closed**：`review-1.md` 使用 `B1/R1`、`review-2/3.md` 使用 `B2-1/R2-1`；`extractVerdictFromReviewText` 忽略代码块内伪指令；`blocking_count > 0` 或报告正文含 `[blocking]` 时一律强制升级为 `RE_REVIEW`；`fix_N` 完成后校验 `.ai/fix-N-response.md` 是否覆盖全部 `B*` ID。
 - **全链路护栏与人工续跑**：`audit`、`replan`、`report` 均校验业务源码指纹，`self_review`/`fix_N`/`report` 均按阶段保护 `.ai/` 输入文件；`audit` 触发 `needs_human` 后用户可直接手改代码或改 `plan.md` 再 `superorch --resume`（自动捕获新检查点防误回滚）；`replan` 失败或越界不消耗 `maxReplans` 额度并还原 `plan.md`。
-- **可选 3 轮审修与严格终态门控**：`--max-audit-rounds 3` 仅在二审仍留 `blocking > 0` 或 `fix_2` 触发 `replan` 时追加增量 `audit_3` + `fix_3`；`--strict-audit` 在末轮仍留 `blocking > 0` 且终修后无复审时暂停为 `needs_human` 亮红点。
+- **可选 3 轮审修与严格终态门控**：`--max-audit-rounds 3` 仅在二审仍留 `blocking > 0` 或 `fix_2` 触发 `replan` 时追加增量 `audit_3` + `fix_3`；`--strict-audit` 在末轮仍留 `blocking > 0` 且终修后无复审时暂停为 `needs_human` 亮红点，人工修复后 `--resume` 会重新打开该轮审计 + 修复步骤重审（`auditNeedsHuman.kind = strict_audit_gate`）。
 
 ### 耗时与 Token 统计口径
 
@@ -291,8 +302,10 @@ superorch --init-plan
 | :--- | :--- | :--- |
 | `--from-plan` | - | 从已有 `.ai/plan.md` 启动全自动闭环 |
 | `--task "<text>"` | - | 从一句话需求启动（Neo 自动先写 `.ai/plan.md`） |
-| `--resume` | - | 从 `.ai/state.json` 断点续跑 |
-| `--status` | - | 输出当前进度 JSON 与已跑步骤/分模型耗时 Token 看板 |
+| `--resume` | - | 从 `.ai/state.json` 断点续跑（默认恢复保存的完整运行配置，CLI 显式覆盖） |
+| `--ignore-saved-config` | `false` | `--resume` 时忽略 `state.config` 快照，按 `.ai/flow.json` / 默认值 / CLI 重新解析配置 |
+| `--force` | `false` | 允许对已完成（`completed`）的运行执行幂等收尾重跑（不重复发布报告/归档） |
+| `--status` | - | 输出当前进度 JSON（含最近 10 条 `errorHistory`）与已跑步骤/分模型耗时 Token 看板 |
 | `--stats` | - | 扫描 `.ai/archive/*/state.json` 汇总历次任务分模型耗时与 Token |
 | `--spawn` | `false` | 通过 `orca terminal create` 在当前 Worktree 开托管终端异步运行 |
 | `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |
@@ -311,8 +324,10 @@ superorch --init-plan
 | `--no-report` / `--no-archive` | 均开启 | 跳过精炼报告生成或跳过 `.ai/archive/` 归档 |
 | `--verbose` / `-v` | `false` | 逐条打印所有读写与命令工具调用（默认开启高信噪比聚合：自动合并同文件连续编辑与只读探索） |
 | `--max-audit-rounds <n>` | `2` | Neo 审计最大轮数（1~3；第 3 轮仅在二审仍留 `blocking` 或 `fix_2` 触发 `replan` 时运行） |
-| `--strict-audit` | `false` | 末轮审计仍留 `blocking > 0` 且终修后无复审时，暂停为 `needs_human` 亮红点（不直接标完成） |
+| `--strict-audit` | `false` | 末轮审计仍留 `blocking > 0` 且终修后无复审时，暂停为 `needs_human` 亮红点（不直接标完成）；人工修复后 `--resume` 重开该轮审计 |
+| `--no-strict-audit` | - | 显式关闭 `strictAudit`（覆盖保存快照 / flow.json） |
 | `--force-audit-2` | `false` | 即使 Audit 1 为 `APPROVE` 也强制执行 Neo Audit 2 |
+| `--no-force-audit-2` | - | 显式关闭 `forceAudit2`（覆盖保存快照 / flow.json） |
 | `--keep-wip` | `false` | 保留临时 `superorch-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
 
@@ -340,7 +355,7 @@ superorch/
 │       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
 ├── skill/superorch/SKILL.md    # Orca GUI /superorch 交接技能
 ├── scripts/install-skill.mjs # 安装全局技能脚本
-├── test/superorch.test.mjs     # 47 项全路径单元测试（node:test，零外部依赖）
+├── test/superorch.test.mjs     # 51 项全路径单元测试（node:test，零外部依赖）
 └── LICENSE                   # MIT License
 ```
 
@@ -348,4 +363,5 @@ superorch/
 - **无 BOM JSON Schema**：`agy --json-schema` 严格拒绝 UTF-8 BOM，Harness 统一用 Node.js 无 BOM UTF-8 写入 `.ai/schemas/*.json`。
 - **绕过 `opencode.ps1` 管道挂起**：Windows 下直接解析并 `spawn` 原生 `opencode.exe` 且关闭 `stdin`（`stdio: ['ignore', 'pipe', 'pipe']`），彻底避免 PowerShell shim 的 stdin 死等与引号转义问题。
 - **隔离 `.ai/` 避免 `git add` 冲突**：自动写入仓库 `.git/info/exclude`，打 WIP checkpoint 时显式排除 `.ai/`，收尾默认 `git reset --soft`，且在 `ROLLBACK_AND_REPLAN` 时使用 `git clean -fd -e .ai`（绝不传 `-x`），确保 `.ai/` 过程文件与归档永不误删。
-- **双超时 + 进程树清理 + 会话续接**：用 `idleTimeoutMs`（默认 5m）抓真卡死、用 `stepTimeoutMs`（默认 45m）防误杀大任务；超时时在 Windows 用 `taskkill /pid <pid> /T /F` 彻底清子进程树；首条 NDJSON 即落盘 `sessionID`，瞬态中断或超时后最多自动重试 2 次并优先续聊原会话（连续静默卡死第 2 次切换全新会话脱困），认证/额度/参数类不可重试错误立刻 Fail-Fast。
+- **双超时 + 进程树清理 + 会话续接**：用 `idleTimeoutMs`（默认 5m）抓真卡死、用 `stepTimeoutMs`（默认 45m）防误杀大任务；超时时及收到 `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK` 时在 Windows 用 `taskkill /pid <pid> /T /F` 彻底清子进程树（verify 命令超时同样清理整棵进程树）；首条 NDJSON 即落盘 `sessionID`，瞬态中断或超时后最多自动重试 2 次并优先续聊原会话（连续静默卡死第 2 次切换全新会话脱困；保存的会话失效/过期时自动降级全新会话重试），认证/额度/参数类不可重试错误立刻 Fail-Fast。
+- **并发锁与中断落盘**：每个 Worktree 的运行持有 `.ai/run.lock`（PID + 模式），活动进程存活时拒绝第二个 SuperOrch 并发写入；异常/硬退出残留的死 PID 锁会被下次启动自动接管。收到终止信号时先把 `state.status = "paused"` 与 `errorHistory` 原子落盘再退出，之后可直接 `--resume`。

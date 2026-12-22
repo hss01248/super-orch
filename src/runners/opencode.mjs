@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { createTypedError, killProcessTree } from '../retry.mjs';
+import { createTypedError, killProcessTree, registerActiveChild, unregisterActiveChild } from '../retry.mjs';
 import { createActivityReporter } from '../activity-reporter.mjs';
 
 /**
@@ -254,6 +254,7 @@ export async function runOpencode({
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    registerActiveChild(child);
 
     let stdout = '';
     let stderr = '';
@@ -335,11 +336,13 @@ export async function runOpencode({
 
     child.on('error', (err) => {
       clearTimers();
+      unregisterActiveChild(child);
       reject(err);
     });
 
     child.on('close', (code) => {
       clearTimers();
+      unregisterActiveChild(child);
       reporter.flush({ includeSummary: code === 0 && !idleTimedOut && !hardTimedOut });
       const durationSec = (Date.now() - startedAt) / 1000;
       const parsed = parseOpencodeNdjson(stdout);

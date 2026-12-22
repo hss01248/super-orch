@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { pickSavedConfig } from './config.mjs';
 
 export function getAiDir(cwd) {
   return path.join(cwd, '.ai');
@@ -69,18 +70,15 @@ export function createInitialState(
       cp3: null,
       cp4: null,
     },
-    config: {
-      neoModel: config.neoModel,
-      neoEffort: config.neoEffort ?? null,
-      coderModel: config.coderModel,
-      coderEffort: config.coderEffort ?? null,
-      maxRefineRounds: config.maxRefineRounds,
-      maxVerifyRetries: config.maxVerifyRetries,
-      maxReplans: config.maxReplans,
+    // Full effective config snapshot so --resume restores the original run's flags (verify, models,
+    // audit rounds, strict/force flags, timeouts, report/archive options, ...).
+    config: pickSavedConfig({
+      ...config,
       maxAuditRounds: config.maxAuditRounds ?? 2,
       strictAudit: Boolean(config.strictAudit),
-      keepWip: config.keepWip,
-    },
+      neoEffort: config.neoEffort ?? null,
+      coderEffort: config.coderEffort ?? null,
+    }),
     completedSteps: [],
     currentStep: null,
     refineLocked: false,
@@ -115,7 +113,64 @@ export function createInitialState(
     steps: {},
     calls: [],
     error: null,
+    errorHistory: [],
   };
+}
+
+export function getRunLockPath(cwd) {
+  return path.join(getAiDir(cwd), 'run.lock');
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Acquire a per-workspace run lock so two SuperOrch processes cannot mutate the same worktree concurrently.
+ * A lock owned by a dead PID is treated as stale and safely taken over.
+ */
+export function acquireRunLock(cwd, { mode = null } = {}) {
+  ensureAiDir(cwd);
+  const lockPath = getRunLockPath(cwd);
+  let stale = null;
+  if (fs.existsSync(lockPath)) {
+    let info = null;
+    try {
+      info = JSON.parse(fs.readFileSync(lockPath, 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      info = null;
+    }
+    if (info && Number.isInteger(info.pid) && info.pid !== process.pid && isPidAlive(info.pid)) {
+      const err = new Error(
+        `Another SuperOrch run is already active in this workspace (pid ${info.pid}${info.mode ? `, mode ${info.mode}` : ''}). Wait for it to finish, or remove ${path.relative(cwd, lockPath) || '.ai/run.lock'} if it is stale.`,
+      );
+      err.code = 'ERUNLOCKED';
+      throw err;
+    }
+    if (info) stale = info;
+  }
+  const record = { pid: process.pid, mode: mode || null, startedAt: new Date().toISOString() };
+  fs.writeFileSync(lockPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  return { lockPath, stale: stale ? { pid: stale.pid, startedAt: stale.startedAt } : null };
+}
+
+export function releaseRunLock(cwd) {
+  const lockPath = getRunLockPath(cwd);
+  try {
+    if (!fs.existsSync(lockPath)) return false;
+    const info = JSON.parse(fs.readFileSync(lockPath, 'utf8').replace(/^\uFEFF/, ''));
+    if (info?.pid && info.pid !== process.pid) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function loadState(cwd) {

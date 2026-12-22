@@ -27,6 +27,64 @@ export function createTypedError(message, { kind = null, retryable = undefined, 
   return err;
 }
 
+const INVALID_SESSION_PATTERNS = [
+  /session[^.\n]{0,60}(not found|does not exist|no longer exists|invalid|expired|missing|unknown|deleted)/i,
+  /(not found|invalid|expired|unknown|missing|deleted)[^.\n]{0,40}session/i,
+  /no such session/i,
+  /unknown session/i,
+  /会话.{0,20}(不存在|失效|过期|无效|已删除)/,
+  /(不存在|失效|过期|无效|已删除).{0,10}会话/,
+];
+
+export function isInvalidSessionError(err) {
+  if (err?.errorKind === 'invalid_session') return true;
+  const message = String(err?.message || err || '');
+  if (!message) return false;
+  return INVALID_SESSION_PATTERNS.some((re) => re.test(message));
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+const activeChildren = new Set();
+
+export function registerActiveChild(child) {
+  if (child && typeof child === 'object') activeChildren.add(child);
+  return child;
+}
+
+export function unregisterActiveChild(child) {
+  if (child) activeChildren.delete(child);
+}
+
+export function getActiveChildCount() {
+  return activeChildren.size;
+}
+
+/**
+ * Kill every spawned model/verify child process tree still tracked (used on SIGINT/SIGTERM pause
+ * so orphaned opencode/agy/verify processes cannot keep editing the worktree during a later --resume).
+ */
+export function killActiveChildren() {
+  const children = [...activeChildren];
+  activeChildren.clear();
+  for (const child of children) {
+    try {
+      if (child.pid && isPidAlive(child.pid)) killProcessTree(child);
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+  return children.length;
+}
+
 export function classifyError(err) {
   const message = String(err?.message || err || '');
 
@@ -47,6 +105,14 @@ export function classifyError(err) {
         reason: message.slice(0, 200),
       };
     }
+  }
+
+  if (err?.errorKind === 'invalid_session' || isInvalidSessionError(err)) {
+    return {
+      retryable: true,
+      category: 'invalid_session',
+      reason: message.slice(0, 200),
+    };
   }
 
   if (err?.errorKind === 'timeout_idle') {

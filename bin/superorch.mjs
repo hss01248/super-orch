@@ -1,14 +1,22 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveConfig } from '../src/config.mjs';
-import { createLogger, ensureAiDir, loadState } from '../src/state.mjs';
+import { mergeResumeConfig, resolveConfig } from '../src/config.mjs';
+import {
+  acquireRunLock,
+  createLogger,
+  ensureAiDir,
+  loadState,
+  releaseRunLock,
+  saveState,
+} from '../src/state.mjs';
 import { PLAN_TEMPLATE, PROMPTS } from '../src/prompts.mjs';
 import { createOrcaClient, stripStatusPrefix } from '../src/runners/orca.mjs';
 import { runAgyInteractive, runAgyPrint } from '../src/runners/agy.mjs';
 import { runOpencode } from '../src/runners/opencode.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
+import { killActiveChildren } from '../src/retry.mjs';
 import {
   collectArchiveStats,
   computeRunStats,
@@ -21,6 +29,8 @@ function parseArgs(argv) {
     help: false,
     fromPlan: false,
     resume: false,
+    force: false,
+    ignoreSavedConfig: false,
     spawn: false,
     initPlan: false,
     status: false,
@@ -57,6 +67,8 @@ function parseArgs(argv) {
     if (arg === '-h' || arg === '--help') opts.help = true;
     else if (arg === '--from-plan') opts.fromPlan = true;
     else if (arg === '--resume') opts.resume = true;
+    else if (arg === '--force') opts.force = true;
+    else if (arg === '--ignore-saved-config') opts.ignoreSavedConfig = true;
     else if (arg === '--spawn') opts.spawn = true;
     else if (arg === '--init-plan') opts.initPlan = true;
     else if (arg === '--status') opts.status = true;
@@ -64,7 +76,9 @@ function parseArgs(argv) {
     else if (arg === '--no-verify') opts.noVerify = true;
     else if (arg === '--keep-wip') opts.keepWip = true;
     else if (arg === '--strict-audit') opts.strictAudit = true;
+    else if (arg === '--no-strict-audit') opts.strictAudit = false;
     else if (arg === '--force-audit-2') opts.forceAudit2 = true;
+    else if (arg === '--no-force-audit-2') opts.forceAudit2 = false;
     else if (arg === '--no-standalone') opts.noStandalone = true;
     else if (arg === '--no-report') opts.report = false;
     else if (arg === '--no-archive') opts.archive = false;
@@ -107,7 +121,7 @@ USAGE
   superorch                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
   superorch --from-plan            Run full autonomous loop starting from existing .ai/plan.md
   superorch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
-  superorch --resume               Resume from last .ai/state.json checkpoint
+  superorch --resume               Resume from last .ai/state.json checkpoint (restores saved run config)
   superorch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
   superorch --init-plan            Scaffold a standard .ai/plan.md state-machine template
   superorch --status               Show current .ai/state.json progress and live step/token stats
@@ -130,7 +144,11 @@ OPTIONS
   --keep-wip                      Keep temporary superorch-wip commits instead of soft-resetting
   --max-audit-rounds <n>          Max Neo audit rounds, 1..3 (default: 2; round 3 only when blocking remains)
   --strict-audit                  Pause as needs_human if final audit still has blocking > 0 without re-audit
+  --no-strict-audit               Explicitly disable --strict-audit (overrides saved/flow config)
   --force-audit-2                 Always run Neo Audit 2 even when Audit 1 returns APPROVE
+  --no-force-audit-2              Explicitly disable --force-audit-2 (overrides saved/flow config)
+  --force                         Allow --resume to re-run idempotent finalize on an already completed run
+  --ignore-saved-config           On --resume, ignore saved state.config and re-resolve from flow.json/defaults/CLI
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
   --no-report-dir                 Skip writing distilled report into formal docs dir
   --slug <name>                   Custom slug for archive folder and report filename
@@ -215,6 +233,7 @@ async function main() {
           reviewUnresolvedWarning: state.reviewUnresolvedWarning || null,
           reviewMetrics: state.reviewMetrics || null,
           error: state.error,
+          errorHistory: Array.isArray(state.errorHistory) ? state.errorHistory.slice(-10) : [],
           updatedAt: state.updatedAt,
         },
         null,
@@ -229,7 +248,7 @@ async function main() {
     return;
   }
 
-  const config = resolveConfig(cwd, {
+  const cliOverrides = {
     neoModel: opts.neoModel,
     neoEffort: opts.neoEffort,
     coderModel: opts.coderModel,
@@ -252,7 +271,21 @@ async function main() {
     reportDir: opts.reportDir,
     slug: opts.slug,
     verbose: opts.verbose,
-  });
+  };
+  if (cliOverrides.verify !== undefined && cliOverrides.noVerify === undefined) {
+    cliOverrides.noVerify = false;
+  }
+
+  // On --resume, default to the saved run config snapshot; only explicit CLI flags override it.
+  let config;
+  if (opts.resume && !opts.ignoreSavedConfig) {
+    const savedState = loadState(cwd);
+    config = savedState?.config
+      ? mergeResumeConfig(cwd, savedState.config, cliOverrides)
+      : resolveConfig(cwd, cliOverrides);
+  } else {
+    config = resolveConfig(cwd, cliOverrides);
+  }
 
   // Spawn inside a managed Orca terminal tab in the active worktree (instant return, zero GUI timeout)
   if (opts.spawn) {
@@ -271,72 +304,131 @@ async function main() {
   const orca = createOrcaClient({ cwd, logger });
   const git = createGitGuard();
 
-  const handleManualInterrupt = () => {
-    const st = loadState(cwd);
-    const baseName = st?.originalDisplayName ? stripStatusPrefix(st.originalDisplayName) : '';
-    orca.setWorktreeStatus({
-      displayName: baseName ? `⏸️ ${baseName}` : undefined,
-      comment: '⏸️ SuperOrch 已手动暂停 · 运行 superorch --resume 续跑',
-      workspaceStatus: 'in-progress',
-    });
-    orca.renameCurrentTerminal('⏸️ SuperOrch');
-    process.exit(130);
+  let lockHeld = false;
+  let exiting = false;
+  const releaseLock = () => {
+    if (!lockHeld) return;
+    releaseRunLock(cwd);
+    lockHeld = false;
   };
-  process.once('SIGINT', handleManualInterrupt);
-
-  // Interactive grill-me -> auto-handoff mode (when invoked as bare `superorch`)
-  let mode = 'from-plan';
-  if (opts.resume) {
-    mode = 'resume';
-  } else if (opts.fromPlan) {
-    const planPath = path.join(cwd, '.ai', 'plan.md');
-    if (!fs.existsSync(planPath)) {
-      throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `superorch --init-plan` or align in chat first.');
+  const handleTermination = (signal) => {
+    if (exiting) return;
+    exiting = true;
+    try {
+      const killed = killActiveChildren();
+      if (killed > 0) logger.warn(`Killed ${killed} active child process tree(s) on ${signal}.`);
+    } catch {
+      // ignore cleanup failures
     }
-    mode = 'from-plan';
-  } else if (opts.task) {
-    mode = 'task';
-  } else {
-    // Bare `superorch`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
-    ensureAiDir(cwd);
-    const planPath = path.join(cwd, '.ai', 'plan.md');
-    const prevMtime = fs.existsSync(planPath) ? fs.statSync(planPath).mtimeMs : 0;
-    logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start SuperOrch.');
-    orca.setWorktreeStatus({
-      comment: 'SuperOrch [阶段A] agy grill-me 需求对齐中...',
-      workspaceStatus: 'in-progress',
-    });
-
-    await runAgyInteractive({
-      cwd,
-      initialPrompt: PROMPTS.interactiveGrill(''),
-      model: config.neoModel,
-    });
-
-    const newExists = fs.existsSync(planPath);
-    const newMtime = newExists ? fs.statSync(planPath).mtimeMs : 0;
-    if (!newExists || (prevMtime > 0 && newMtime === prevMtime)) {
-      logger.warn('.ai/plan.md was not created/updated during interactive session. Exiting without starting pipeline.');
-      return;
+    try {
+      const st = loadState(cwd);
+      if (st && st.status === 'running') {
+        const at = new Date().toISOString();
+        st.status = 'paused';
+        st.error = {
+          step: st.currentStep,
+          message: `Interrupted by ${signal} — run \`superorch --resume\` to continue.`,
+          at,
+        };
+        st.errorHistory = Array.isArray(st.errorHistory) ? st.errorHistory : [];
+        st.errorHistory.push({ status: 'paused', step: st.currentStep, message: st.error.message, signal, at });
+        if (st.errorHistory.length > 20) st.errorHistory = st.errorHistory.slice(-20);
+        saveState(cwd, st);
+      }
+    } catch {
+      // best-effort pause persistence
     }
-    logger.ok('.ai/plan.md detected! Taking over in full autonomous mode...');
-    mode = 'from-plan';
+    try {
+      const st = loadState(cwd);
+      const baseName = st?.originalDisplayName ? stripStatusPrefix(st.originalDisplayName) : '';
+      orca.setWorktreeStatus({
+        displayName: baseName ? `⏸️ ${baseName}` : undefined,
+        comment: `⏸️ SuperOrch 已暂停 (${signal}) · 运行 superorch --resume 续跑`,
+        workspaceStatus: 'in-progress',
+      });
+      orca.renameCurrentTerminal('⏸️ SuperOrch');
+    } catch {
+      // ignore badge failures
+    }
+    logger.warn(`SuperOrch paused by ${signal}. Run \`superorch --resume\` to continue.`);
+    releaseLock();
+    process.exit(signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 129);
+  };
+  const terminationSignals =
+    process.platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of terminationSignals) {
+    try {
+      process.once(signal, () => handleTermination(signal));
+    } catch {
+      // signal not supported on this platform/runtime
+    }
   }
 
-  await runPipeline({
-    cwd,
-    config,
-    mode,
-    task: opts.task,
-    resume: opts.resume,
-    deps: {
-      agy: runAgyPrint,
-      opencode: runOpencode,
-      orca,
-      git,
-      logger,
-    },
-  });
+  const modeLabel = opts.resume ? 'resume' : opts.fromPlan ? 'from-plan' : opts.task ? 'task' : 'interactive';
+  const lock = acquireRunLock(cwd, { mode: modeLabel });
+  lockHeld = true;
+  if (lock.stale) {
+    logger.warn(`Took over stale .ai/run.lock from dead pid ${lock.stale.pid}.`);
+  }
+
+  try {
+    // Interactive grill-me -> auto-handoff mode (when invoked as bare `superorch`)
+    let mode = 'from-plan';
+    if (opts.resume) {
+      mode = 'resume';
+    } else if (opts.fromPlan) {
+      const planPath = path.join(cwd, '.ai', 'plan.md');
+      if (!fs.existsSync(planPath)) {
+        throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `superorch --init-plan` or align in chat first.');
+      }
+      mode = 'from-plan';
+    } else if (opts.task) {
+      mode = 'task';
+    } else {
+      // Bare `superorch`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
+      ensureAiDir(cwd);
+      const planPath = path.join(cwd, '.ai', 'plan.md');
+      const prevMtime = fs.existsSync(planPath) ? fs.statSync(planPath).mtimeMs : 0;
+      logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start SuperOrch.');
+      orca.setWorktreeStatus({
+        comment: 'SuperOrch [阶段A] agy grill-me 需求对齐中...',
+        workspaceStatus: 'in-progress',
+      });
+
+      await runAgyInteractive({
+        cwd,
+        initialPrompt: PROMPTS.interactiveGrill(''),
+        model: config.neoModel,
+      });
+
+      const newExists = fs.existsSync(planPath);
+      const newMtime = newExists ? fs.statSync(planPath).mtimeMs : 0;
+      if (!newExists || (prevMtime > 0 && newMtime === prevMtime)) {
+        logger.warn('.ai/plan.md was not created/updated during interactive session. Exiting without starting pipeline.');
+        return;
+      }
+      logger.ok('.ai/plan.md detected! Taking over in full autonomous mode...');
+      mode = 'from-plan';
+    }
+
+    await runPipeline({
+      cwd,
+      config,
+      mode,
+      task: opts.task,
+      resume: opts.resume,
+      force: opts.force,
+      deps: {
+        agy: runAgyPrint,
+        opencode: runOpencode,
+        orca,
+        git,
+        logger,
+      },
+    });
+  } finally {
+    releaseLock();
+  }
 }
 
 main().catch((err) => {
