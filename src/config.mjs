@@ -20,9 +20,14 @@ export const DEFAULT_CONFIG = {
   diffExcludes: [],
   verify: null,
   noVerify: false,
-  maxAuditRounds: 2,
+  maxAuditRounds: 3,
   strictAudit: false,
   forceAudit2: false,
+  liveVerify: true,
+  maxLiveFixRounds: 3,
+  liveVerifyGate: 'auto',
+  postLiveAudit: true,
+  liveVerifyTimeoutMs: 15 * 60 * 1000,
   report: true,
   archive: true,
   reportDir: 'docs/dev-reports',
@@ -100,6 +105,19 @@ export function resolveConfig(cwd, cliOverrides = {}) {
   merged.stepTimeoutMs = clampInt(merged.stepTimeoutMs, 10_000, 180 * 60 * 1000, DEFAULT_CONFIG.stepTimeoutMs);
   merged.idleTimeoutMs = clampInt(merged.idleTimeoutMs, 10_000, 60 * 60 * 1000, DEFAULT_CONFIG.idleTimeoutMs);
   merged.verifyTimeoutMs = clampInt(merged.verifyTimeoutMs, 5_000, 30 * 60 * 1000, DEFAULT_CONFIG.verifyTimeoutMs);
+  merged.liveVerify = merged.liveVerify !== false;
+  merged.maxLiveFixRounds = clampInt(merged.maxLiveFixRounds, 0, 3, DEFAULT_CONFIG.maxLiveFixRounds);
+  merged.liveVerifyGate =
+    String(merged.liveVerifyGate ?? DEFAULT_CONFIG.liveVerifyGate).trim().toLowerCase() === 'gated'
+      ? 'gated'
+      : 'auto';
+  merged.postLiveAudit = merged.postLiveAudit !== false;
+  merged.liveVerifyTimeoutMs = clampInt(
+    merged.liveVerifyTimeoutMs,
+    30_000,
+    120 * 60 * 1000,
+    DEFAULT_CONFIG.liveVerifyTimeoutMs,
+  );
 
   return merged;
 }

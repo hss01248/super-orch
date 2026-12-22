@@ -10,7 +10,7 @@
 
 ## 一、端到端完整工作流
 
-日常使用时，整套流程拆为 **阶段 A（人机交互对齐）→ 阶段 B（全自动 6 阶段确定性闭环）→ 阶段 C（报告沉淀、归档与红点提醒）**：
+日常使用时，整套流程拆为 **阶段 A（人机交互对齐）→ 阶段 B（全自动 7 阶段确定性闭环）→ 阶段 C（报告沉淀、归档与红点提醒）**：
 
 ![Gemini_Generated_Image_7f7e9c6ea65f8e5a](https://oss.timefly.art/imgs/2026/12/1022d4dbfcf105f2a2ec19a1d74fb1b7.jpg)
 
@@ -19,7 +19,7 @@
   1. 在目标 Worktree 中打开 Antigravity (Neo) 对话
   2. 运行 `/grill-me`（强制调用 Orca 交互式点选卡片，推荐项置顶）把需求、边界与验证标准聊透
   3. 输入 `/super-orch`：
-     - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers` 与 `## Verify Commands`）
+     - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers`、`## Verify Commands` 与可选的 `## Live Verification Plan`；无需真机实测时写 `none`）
      - 执行 `super-orch --from-plan --spawn`
      - 通过 `orca terminal create` 在当前 Worktree 内新建托管终端 Tab "Super-Orch" 异步启动
      - Chat 瞬间返回（零超时），你可立刻切走干别的，或开多个 Worktree 并行跑别的 `/super-orch`
@@ -30,11 +30,11 @@
 
   Step 1  plan            校验 `.ai/plan.md`，记录基准 `baseCommit` 与 `startedDirty` 安全护栏
         │
-  Step 2  refine          0ms 本地 Pre-flight 体检（补骨架、校验 Scope 路径与 Verify 段）
-          (最多 2 轮)     ├─ DeepSeek **只读**核查代码并输出结构化 JSON（问题带 ID/证据/默认建议/是否阻塞）
+  Step 2  refine          0ms 本地 Pre-flight 体检（补骨架、校验 Scope 路径、Verify 段与 Live Verification Plan：驱动/Base Suite 越界与用例格式/占位符/凭据泄露）
+          (最多 2 轮)     ├─ DeepSeek **只读**核查代码并输出结构化 JSON（问题带 ID/证据/默认建议/是否阻塞），同步核查 `## Live Verification Plan` 的真实路由/控件标签/Activity/启动命令/断言与账号污染风险
                           ├─ Harness 确定性写入 `## Open Questions (Q&A)`；仅非阻塞建议（blocking=0）且计划就绪时 `[AUTO-DEFAULT]` 提前锁定
-                          ├─ 若 DeepSeek `no_questions` + `Locked Plan`/校验段就绪 + Q&A 无 OPEN → 提前锁定
-                          └─ 否则 Neo (`--json-schema`) 逐条 `[RESOLVED]` 并同步收敛；Round 2 续接 Round 1 会话 + `.ai/refine-plan.diff`；需人工拍板时置 `needs_human: true` 暂停亮红点
+                          ├─ 若 DeepSeek `no_questions` + `Locked Plan`/校验段/Live Verification Plan 就绪 + Q&A 无 OPEN → 提前锁定
+                          └─ 否则 Neo (`--json-schema`) 逐条 `[RESOLVED]` 并同步修订锁定 `## Live Verification Plan`；Round 2 续接 Round 1 会话 + `.ai/refine-plan.diff`；需人工拍板测试账号/环境前提/红线禁区时置 `needs_human: true` 暂停亮红点
         │
   Step 3  implement       DeepSeek 按 `Locked Plan` 实施代码
           + 校验熔断      ──► 自动跑本地构建/类型检查/单测（Verify Commands）
@@ -62,16 +62,29 @@
         │
   Step 6  audit_2 / 3     ├─ Audit 1 == APPROVE 且 `fix_1` 未触发 `replan` → 自动跳过二审（可用 `--force-audit-2` 强制）
           (条件, 1..3 轮) └─ 否则 Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`；`cp1==cp2` 回退全量并标注）+ Pre-Audit 提示 + 源码指纹护栏
-                             若 `--max-audit-rounds 3` 且二审仍 `blocking > 0`（或 `fix_2` 触发 `replan`），追加增量 `audit_3` + `fix_3`
+                             默认 `--max-audit-rounds 3`：若二审仍 `blocking > 0`（或 `fix_2` 触发 `replan`），追加增量 `audit_3` + `fix_3`
           终态门控：末轮仍为 `RE_REVIEW` 时写入 `Review Unresolved Warning`；若开启 `--strict-audit` 且 `blocking > 0` 未复审，暂停为 `needs_human` 亮红点；
           收尾 `report` 阶段同样受源码指纹与受保护 `.ai` 文件护栏保护，断线重开会话保留原阶段任务契约。
+        │
+  Step 7  live_verify      仅当计划启用 `## Live Verification Plan` 且未 `--no-live-verify` 时运行（旧计划缺省按 `none` 跳过并记录 `skipped`）
+          + live_fix       ├─ 0ms 环境前置探测（Base Suite 可读、`adb devices` 目标设备在线、orca CLI 可用；不耗 Token）
+          + live_triage    ├─ 前台门控（`deskdive` 默认 `gated`；`--live-verify-gate gated` 强制；未批准时暂停喊人释放鼠标）
+          + audit_post_live├─ 跨 Worktree 资源锁（`desktop.lock` / `app-<slug>.lock` / `adb-<serial>.lock`；死进程锁自动接管）
+          + fix_post_live  ├─ DeepSeek（`config.coderModel`，多模态）4 层驱动：Web `orca-browser`/`playwright` → 桌面 `orca-computer`（先 `get-app-state` 查 `treeText`，空/仅外框且 `Fallback: deskdive` 时请求切门控 DeskDive 视觉断言+坐标点击）→ Android `adb`（uiautomator dump / logcat / screencap）
+                           ├─ 硬护栏：`live_verify` 阶段源码指纹只读 fail-fast + 受保护 `.ai` 快照还原；`.ai/e2e-report.md` 文末与最终回复双端一致 `LIVE_VERIFY_SCHEMA` fail-closed 交叉校验
+                           ├─ 三态裁决 `PASS` / `FAIL` / `ENV_BLOCKED`：扫码登录/验证码/2FA/DeskDive 本地确认 → 截屏存 `.ai/e2e-artifacts/`、写具体 `human_action`、释放锁并暂停 `needs_human`；Orca 精准 `🙋 [状态]` comment + 未读红点 + 不开焦点打开报告 Tab + 终端 BEL；`--resume` 优先续跑 `pendingCases`（跳过已通过 `passedCases`）
+                           ├─ `FAIL` → `live_fix` 独立会话修真实 Bug（上限 `maxLiveFixRounds` 默认 3，与 `maxTransientRetries` 解耦）→ 静态 `Verify Commands` 复跑 → 打 `cp5` → 复测（必测上轮失败用例并回归关联核心用例）
+                           ├─ `live_fix` 主动上报测试用例/局部前提偏差 → 轻量 3 路 `live_triage`（Neo，`LIVE_TRIAGE_SCHEMA`）：`PATCH_TEST_CASES` 仅改 `## Live Verification Plan`+`## Replan Log`（确定性护栏越界还原，零改代码不耗 fix 轮）/ `PATCH_CODE_GUIDANCE` 保留代码按指导小修 / `ABORT_TO_HUMAN` 人工拍板；严禁第 7 步整段回滚重写且不消耗 `replanCount`
+                           ├─ `live_fix` 实际改业务代码且复测 `PASS` → 自动 `audit_post_live`（导出 `cp5` 相对 `preLiveCp` 增量 diff；`APPROVE` 无待修项即完成）→ 有待修项 `fix_post_live` 打 `cp6` → `final_verify` 最终复验（`--strict-audit` 仍有 blocking 未复审则暂停 `post_live_strict_audit_gate`）
+                           └─ 全链路 Token/耗时记账纳入 `calls[]`、`summary.md`、报告附录、`--status`、`--stats` 与历史 Live Verify 效能看板
         │
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]
   - 默认执行 `git reset --soft <baseCommit>`，合并临时 `super-orch-wip` commits 留下干净工作区 diff
   - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`
   - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git）
-  - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录），并在正式报告末尾自动追加确定性统计附录
+  - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录、阶段 7 状态/驱动/用例/修复/增量审计摘要），并在正式报告末尾自动追加确定性统计附录（含阶段 7 小计）
+  - 归档自动纳入脱敏文本报告与响应文件（`e2e-report.md` / `live-fix-response.md` / `review-post-live.md` / `fix-post-live-response.md`），**绝不归档 `.ai/e2e-artifacts/` 原始截图目录**
   - 终端实时打印每条模型调用耗时与 Token，收尾打印中英文宽字符对齐的步骤明细 + 分模型汇总两张 Unicode 看板表
   - 将 Orca 卡片置为 `in-review` + 点亮未读红点
 ```
@@ -223,13 +236,18 @@ super-orch --init-plan
 - **特殊暂停态可续**：
   - `refine` / `audit` 的 `needs_human`：人工改完 `plan.md` / 代码后 `--resume` 直接继续；`audit` 暂停期间未提交的工作区修改会自动打成 checkpoint 并纳入重审 diff；
   - `--strict-audit` 终态门控暂停：`--resume` 会重新打开被门控的 `audit_N + fix_N` 步骤，在捕获人工修改后重新审计，而不是在同一门控原地重复报错；
-  - `ABORT_TO_HUMAN` replan 归为 `needs_human`，解决阻塞后 `--resume` 可从当前未完成步骤继续。
+  - `ABORT_TO_HUMAN` replan 归为 `needs_human`，解决阻塞后 `--resume` 可从当前未完成步骤继续；
+  - `live_verify_gate`（前台/DeskDive 门控）：`--resume` 置 `liveVerifyGateApproved = true` 放行本次执行后复位；
+  - `live_verify_env_blocked` / `live_verify_lock_busy`：保留 `passedCases` / `pendingCases` / `fallbackToDeskdive`，`--resume` 优先从被阻断/未执行用例继续；
+  - `live_verify_failed` / `live_triage_abort`：重置本轮 `fixRoundsRun = 0`（保留累计 `totalFixRoundsRun`）并清空 `passedCases` 强制复测；
+  - `post_live_strict_audit_gate`：仿照 `strict_audit_gate` 移除 `audit_post_live`/`fix_post_live` 已完成标记并重置 `phase = "audit_post_live"`，捕获人工修改后重审。
+- **跨 Worktree 资源锁**：阶段 7 按驱动申请 `os.tmpdir()/super-orch-locks/` 下 `desktop.lock` / `app-<slug>.lock` / `adb-<serial>.lock`，活进程占用短暂等待后暂停 `needs_human`，死进程残留锁按 PID 存活检测自动接管；暂停或中断立即释放全部资源锁与 `.ai/run.lock`。
 - **中断与并发保护**：`SIGINT` / `SIGTERM` / `SIGHUP` / `SIGBREAK` 会先清理活动子进程树并将状态落盘为 `paused`（保留 `currentStep` 与 `errorHistory`），再退出；每次运行持有 `.ai/run.lock`（记录 PID），阻止同 Worktree 并发双跑，死进程残留的锁会自动接管。
 - **容错与幂等收尾**：失效/过期的 opencode `sessionId` 会自动降级为全新会话并重试（附中断续接提示），不再 Fail-Fast 卡死；`report`、`publish`、`archive` 独立记账，发布正式报告与归档后跳过重复执行；已完成（`completed`）的运行默认拒绝 `--resume`，需显式 `--force` 才幂等重跑收尾。`--status` 会输出 `errorHistory` 最近 10 条错误记录。
 
 ### Refine 阶段护栏
 
-- **0ms 本地 Pre-flight**：进入 Refine 前自动补齐缺失骨架节（`## Open Questions (Q&A)`、`## Replan Log`），检查 `## Scope & Files` 中引用的现有路径是否存在，并校验 `## Verify Commands` 是否为模板占位或含 `[TODO]/[TBD]`。
+- **0ms 本地 Pre-flight**：进入 Refine 前自动补齐缺失骨架节（`## Open Questions (Q&A)`、`## Replan Log`），检查 `## Scope & Files` 中引用的现有路径是否存在，并校验 `## Verify Commands` 是否为模板占位或含 `[TODO]/[TBD]`；同时校验 `## Live Verification Plan`（合法驱动、`Base Suite` 引用存在且路径严格位于仓库内并含有效 `E2E-<n>` 用例、无占位符、无明文密码/Bearer/API Key/私钥泄露；旧计划缺失该节按 `none` 兼容）。
 - **单数据源（DeepSeek 只读 JSON → Harness 写入）**：DeepSeek 在 `refine-ask` 阶段完全只读，只返回结构化 JSON（`no_questions / question_count / blocking_count / questions[]`），由 Harness 确定性地分配不冲突 `Q<n>` ID、去重并写入 `## Open Questions (Q&A)`；同时保留旧版 `NO_QUESTIONS` 文本回退与 Q&A-only 越界恢复兜底。
 - **按 `mode` 区分力度 + Round 2 续接**：`--from-plan` 聚焦可执行性核验（路径/签名/调用方/校验命令），`--task` 做更全面的方案挑战；Round 2 优先续接 Round 1 的 `coderRefine` 会话并附带 `.ai/refine-plan.diff`。
 - **严格早锁与非阻塞自动默认**：早锁须满足真实 `Locked Plan`、就绪的 `Verify Commands`（兼容 `--no-verify` / `--verify` 与显式 `none`）、Q&A 无未解决顶层条目；若本轮仅含非阻塞建议（`blocking_count === 0`）且计划已就绪，自动标 `[AUTO-DEFAULT]` 并提前锁定跳过 Neo。
@@ -242,14 +260,15 @@ super-orch --init-plan
 - **分文件优先级预算 Diff 与二进制安全**：未跟踪二进制文件仅输出字节大小摘要；超 `maxDiffChars` 时按 **核心源码 > 测试 > 文档/配置/Fixture** 排序并做单文件软上限截断，避免大 fixture/测试文件饿死核心源码 diff（支持 `.ai/flow.json` 的 `diffExcludes` 扩展排除列表）。
 - **稳定 Finding ID 与强一致性 Fail-Closed**：`review-1.md` 使用 `B1/R1`、`review-2/3.md` 使用 `B2-1/R2-1`；`extractVerdictFromReviewText` 忽略代码块内伪指令；`blocking_count > 0` 或报告正文含 `[blocking]` 时一律强制升级为 `RE_REVIEW`；`fix_N` 完成后校验 `.ai/fix-N-response.md` 是否覆盖全部 `B*` ID。
 - **全链路护栏与人工续跑**：`audit`、`replan`、`report` 均校验业务源码指纹，`self_review`/`fix_N`/`report` 均按阶段保护 `.ai/` 输入文件；`audit` 触发 `needs_human` 后用户可直接手改代码或改 `plan.md` 再 `super-orch --resume`（自动捕获新检查点防误回滚）；`replan` 失败或越界不消耗 `maxReplans` 额度并还原 `plan.md`。
-- **可选 3 轮审修与严格终态门控**：`--max-audit-rounds 3` 仅在二审仍留 `blocking > 0` 或 `fix_2` 触发 `replan` 时追加增量 `audit_3` + `fix_3`；`--strict-audit` 在末轮仍留 `blocking > 0` 且终修后无复审时暂停为 `needs_human` 亮红点，人工修复后 `--resume` 会重新打开该轮审计 + 修复步骤重审（`auditNeedsHuman.kind = strict_audit_gate`）。
+- **默认 3 轮审修与严格终态门控**：`--max-audit-rounds` 默认 `3`，仅在二审仍留 `blocking > 0` 或 `fix_2` 触发 `replan` 时追加增量 `audit_3` + `fix_3`；`--strict-audit` 在末轮仍留 `blocking > 0` 且终修后无复审时暂停为 `needs_human` 亮红点，人工修复后 `--resume` 会重新打开该轮审计 + 修复步骤重审（`auditNeedsHuman.kind = strict_audit_gate`）。
 
 ### 耗时与 Token 统计口径
 
 - **按实际调用记账**：`state.calls[]` 明细记录每次模型调用（含 `verify-fix`、瞬态重试、Replan 恢复）与本地校验耗时，按实际模型 ID 分账；
 - **四类 Token 分开列**：新输入 `input_tokens`、缓存命中 `cache_read_tokens`、输出 `output_tokens`、思考 `thinking_tokens`，避免把缓存命中混入新输入误判成本；
 - **三处呈现**：终端每步收尾单行 + 结束时 Unicode 看板表；`.ai/summary.md` 与 `docs/dev-reports/` 正式报告附录的确定性 Markdown 表格；`super-orch --status` / `super-orch --stats` 随时回查（旧版 `state.json` 无 `calls[]` 时自动从 `steps` 兼容折算）。
-- **Review 效能度量**：`state.reviewMetrics` 与 `super-orch --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 还原 / Diff 截断）；`super-orch --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning` 与 `reviewMetrics`。
+- **Review 效能度量**：`state.reviewMetrics` 与 `super-orch --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 还原 / Diff 截断）；`super-orch --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning`、`reviewMetrics` 与 `liveVerifyStatus`/`liveVerifyNeedsHuman`/`liveVerifyProgress`/`liveVerifyMetrics`。
+- **阶段 7 Live Verify 效能口径**：`live_verify`、`live_fix`、`live_triage`、`audit_post_live`、`fix_post_live` 的模型调用与阶段内静态校验均写入 `state.calls[]`；`computeRunStats(state).liveVerify` 给出阶段 7 调用次数、耗时与四类 Token 小计并在 `renderStatsMarkdown` 追加汇总行；`computeLiveVerifyMetrics(state)` 从 calls/progress/status/steps 确定性派生尝试次数、用例通过率、修复轮次、triage 次数、降级、增量审计结论等，收尾固化到 `state.liveVerifyMetrics`，历史归档缺字段时实时派生并在 `--stats` 渲染 `Live Verify 效能汇总` Unicode 看板表。
 
 ---
 
@@ -287,8 +306,13 @@ super-orch --init-plan
   "maxRefineRounds": 2,
   "maxVerifyRetries": 2,
   "maxReplans": 1,
-  "maxAuditRounds": 2,
+  "maxAuditRounds": 3,
   "strictAudit": false,
+  "liveVerify": true,
+  "maxLiveFixRounds": 3,
+  "liveVerifyGate": "auto",
+  "postLiveAudit": true,
+  "liveVerifyTimeoutMs": 900000,
   "diffExcludes": [],
   "verify": ["npm run typecheck", "npm test"],
   "reportDir": "docs/dev-reports",
@@ -325,11 +349,16 @@ super-orch --init-plan
 | `--slug <name>` | 自动推导 | 自定义归档目录与正式报告文件名短名 |
 | `--no-report` / `--no-archive` | 均开启 | 跳过精炼报告生成或跳过 `.ai/archive/` 归档 |
 | `--verbose` / `-v` | `false` | 逐条打印所有读写与命令工具调用（默认开启高信噪比聚合：自动合并同文件连续编辑与只读探索） |
-| `--max-audit-rounds <n>` | `2` | Neo 审计最大轮数（1~3；第 3 轮仅在二审仍留 `blocking` 或 `fix_2` 触发 `replan` 时运行） |
+| `--max-audit-rounds <n>` | `3` | Neo 审计最大轮数（1~3；第 3 轮仅在二审仍留 `blocking` 或 `fix_2` 触发 `replan` 时运行） |
 | `--strict-audit` | `false` | 末轮审计仍留 `blocking > 0` 且终修后无复审时，暂停为 `needs_human` 亮红点（不直接标完成）；人工修复后 `--resume` 重开该轮审计 |
 | `--no-strict-audit` | - | 显式关闭 `strictAudit`（覆盖保存快照 / flow.json） |
 | `--force-audit-2` | `false` | 即使 Audit 1 为 `APPROVE` 也强制执行 Neo Audit 2 |
 | `--no-force-audit-2` | - | 显式关闭 `forceAudit2`（覆盖保存快照 / flow.json） |
+| `--live-verify` / `--no-live-verify` | `true` | 开启/关闭阶段 7 真实环境 Live Verify（旧计划缺省按 `none` 跳过） |
+| `--max-live-fix-rounds <n>` | `3` | Stage 7 `FAIL` 后 `live_fix` 最大轮数（0..3，与 `maxTransientRetries` 解耦） |
+| `--live-verify-gate <auto\|gated>` | `auto` | 前台门控模式；`deskdive` 计划默认 `gated`，需 `--resume` 批准释放鼠标 |
+| `--post-live-audit` / `--no-post-live-audit` | `true` | `live_fix` 实际改业务代码且复测通过后自动跑 1 轮 Neo 增量审计 |
+| `--live-verify-timeout <seconds>` | `900` | 单次 Stage 7 `live_verify` 会话超时（30s..120m） |
 | `--keep-wip` | `false` | 保留临时 `super-orch-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
 
@@ -341,7 +370,8 @@ super-orch --init-plan
 super-orch/
 ├── bin/super-orch.mjs           # 全局 CLI 入口与参数解析
 ├── src/
-│   ├── pipeline.mjs          # 6 阶段确定性状态机 + Bounded Replan + 收尾归档
+│   ├── pipeline.mjs          # 7 阶段确定性状态机 + Bounded Replan + Stage 7 Live Verify + 收尾归档
+│   ├── live-verify.mjs       # Live Verification Plan 解析/Pre-flight、确定性护栏、环境探测、资源锁与 fail-closed 结果校验
 │   ├── config.mjs            # 默认值 + .ai/flow.json + CLI 合并
 │   ├── state.mjs             # 原子状态持久化、本地时区流式日志、.git/info/exclude 注入
 │   ├── prompts.mjs           # .ai/plan.md 状态机模板、极短阶段指令、JSON Schemas
@@ -354,10 +384,10 @@ super-orch/
 │   └── runners/
 │       ├── agy.mjs           # 封装 agy.exe（stream-json 实时流式输出、无 BOM --json-schema、-p、-i）
 │       ├── opencode.mjs      # 直调原生 opencode.exe（关 stdin 防挂起、NDJSON 实时解析）
-│       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
+│       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步、openFile 与托管终端创建
 ├── skill/super-orch/SKILL.md    # Orca GUI /super-orch 交接技能
 ├── scripts/install-skill.mjs # 安装全局技能脚本
-├── test/super-orch.test.mjs     # 51 项全路径单元测试（node:test，零外部依赖）
+├── test/super-orch.test.mjs     # 全路径单元测试（node:test，零外部依赖）
 └── LICENSE                   # MIT License
 ```
 

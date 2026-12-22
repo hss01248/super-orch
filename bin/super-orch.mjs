@@ -16,6 +16,7 @@ import { runAgyInteractive, runAgyPrint } from '../src/runners/agy.mjs';
 import { runOpencode } from '../src/runners/opencode.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
+import { releaseAllActiveResourceLocks } from '../src/live-verify.mjs';
 import { killActiveChildren } from '../src/retry.mjs';
 import {
   collectArchiveStats,
@@ -52,6 +53,11 @@ function parseArgs(argv) {
     maxAuditRounds: undefined,
     strictAudit: undefined,
     forceAudit2: undefined,
+    liveVerify: undefined,
+    maxLiveFixRounds: undefined,
+    liveVerifyGate: undefined,
+    postLiveAudit: undefined,
+    liveVerifyTimeoutMs: undefined,
     noStandalone: false,
     report: undefined,
     archive: undefined,
@@ -79,6 +85,10 @@ function parseArgs(argv) {
     else if (arg === '--no-strict-audit') opts.strictAudit = false;
     else if (arg === '--force-audit-2') opts.forceAudit2 = true;
     else if (arg === '--no-force-audit-2') opts.forceAudit2 = false;
+    else if (arg === '--live-verify') opts.liveVerify = true;
+    else if (arg === '--no-live-verify') opts.liveVerify = false;
+    else if (arg === '--post-live-audit') opts.postLiveAudit = true;
+    else if (arg === '--no-post-live-audit') opts.postLiveAudit = false;
     else if (arg === '--no-standalone') opts.noStandalone = true;
     else if (arg === '--no-report') opts.report = false;
     else if (arg === '--no-archive') opts.archive = false;
@@ -96,6 +106,9 @@ function parseArgs(argv) {
     else if (arg === '--max-replans' && argv[i + 1]) opts.maxReplans = Number(argv[++i]);
     else if (arg === '--max-audit-rounds' && argv[i + 1]) opts.maxAuditRounds = Number(argv[++i]);
     else if (arg === '--max-retries' && argv[i + 1]) opts.maxTransientRetries = Number(argv[++i]);
+    else if (arg === '--max-live-fix-rounds' && argv[i + 1]) opts.maxLiveFixRounds = Number(argv[++i]);
+    else if (arg === '--live-verify-gate' && argv[i + 1]) opts.liveVerifyGate = argv[++i];
+    else if (arg === '--live-verify-timeout' && argv[i + 1]) opts.liveVerifyTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--step-timeout' && argv[i + 1]) opts.stepTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--idle-timeout' && argv[i + 1]) opts.idleTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--report-dir' && argv[i + 1]) opts.reportDir = argv[++i];
@@ -142,11 +155,18 @@ OPTIONS
   --step-timeout <seconds>        Hard max duration per model step in seconds (default: 2700)
   --idle-timeout <seconds>        Stall timeout with zero output in seconds (default: 300)
   --keep-wip                      Keep temporary super-orch-wip commits instead of soft-resetting
-  --max-audit-rounds <n>          Max Neo audit rounds, 1..3 (default: 2; round 3 only when blocking remains)
+  --max-audit-rounds <n>          Max Neo audit rounds, 1..3 (default: 3; round 3 only when blocking remains)
   --strict-audit                  Pause as needs_human if final audit still has blocking > 0 without re-audit
   --no-strict-audit               Explicitly disable --strict-audit (overrides saved/flow config)
   --force-audit-2                 Always run Neo Audit 2 even when Audit 1 returns APPROVE
   --no-force-audit-2              Explicitly disable --force-audit-2 (overrides saved/flow config)
+  --live-verify                   Enable Stage 7 real-environment Live Verify (default when plan enables it)
+  --no-live-verify                Disable Stage 7 Live Verify even if the plan defines it
+  --max-live-fix-rounds <n>       Max live_fix rounds after Stage 7 FAIL, 0..3 (default: 3; decoupled from transient retries)
+  --live-verify-gate <auto|gated> Gate mode for desktop/DeskDive takeover (default: auto; deskdive plans default gated)
+  --post-live-audit               Run one incremental Neo audit after live_fix changed code (default: enabled)
+  --no-post-live-audit            Disable automatic post-live incremental audit
+  --live-verify-timeout <seconds> Max duration per Stage 7 live_verify turn in seconds (default: 900)
   --force                         Allow --resume to re-run idempotent finalize on an already completed run
   --ignore-saved-config           On --resume, ignore saved state.config and re-resolve from flow.json/defaults/CLI
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
@@ -230,6 +250,11 @@ async function main() {
           checkpoints: state.checkpoints || null,
           refineNeedsHuman: state.refineNeedsHuman || null,
           auditNeedsHuman: state.auditNeedsHuman || null,
+          liveVerifyStatus: state.liveVerifyStatus || null,
+          liveVerifyNeedsHuman: state.liveVerifyNeedsHuman || null,
+          liveVerifyProgress: state.liveVerifyProgress || null,
+          liveVerifyMetrics: state.liveVerifyMetrics || null,
+          liveVerifyGateApproved: Boolean(state.liveVerifyGateApproved),
           reviewUnresolvedWarning: state.reviewUnresolvedWarning || null,
           reviewMetrics: state.reviewMetrics || null,
           error: state.error,
@@ -265,6 +290,11 @@ async function main() {
     maxAuditRounds: opts.maxAuditRounds,
     strictAudit: opts.strictAudit,
     forceAudit2: opts.forceAudit2,
+    liveVerify: opts.liveVerify,
+    maxLiveFixRounds: opts.maxLiveFixRounds,
+    liveVerifyGate: opts.liveVerifyGate,
+    postLiveAudit: opts.postLiveAudit,
+    liveVerifyTimeoutMs: opts.liveVerifyTimeoutMs,
     standalone: opts.noStandalone ? false : undefined,
     report: opts.report,
     archive: opts.archive,
@@ -314,6 +344,11 @@ async function main() {
   const handleTermination = (signal) => {
     if (exiting) return;
     exiting = true;
+    try {
+      releaseAllActiveResourceLocks();
+    } catch {
+      // ignore lock cleanup failures
+    }
     try {
       const killed = killActiveChildren();
       if (killed > 0) logger.warn(`Killed ${killed} active child process tree(s) on ${signal}.`);
@@ -428,6 +463,11 @@ async function main() {
     });
   } finally {
     releaseLock();
+    try {
+      releaseAllActiveResourceLocks();
+    } catch {
+      // ignore lock cleanup failures
+    }
   }
 }
 

@@ -37,7 +37,7 @@ export function resolveOrcaBin() {
   return null;
 }
 
-const STATUS_PREFIX_RE = /^(?:(?:⏳|🔍|🔁|⚠️|✅|⛔|❌|⏸️|📝)\s*(?:\[[^\]]+\]\s*)?)+/u;
+const STATUS_PREFIX_RE = /^(?:(?:⏳|🔍|🔁|⚠️|✅|⛔|❌|⏸️|📝|🙋)\s*(?:\[[^\]]+\]\s*)?)+/u;
 
 export function stripStatusPrefix(name) {
   return String(name || '').replace(STATUS_PREFIX_RE, '').trim();
@@ -107,6 +107,17 @@ export function createOrcaClient({ cwd, logger } = {}) {
       const handle = process.env.ORCA_TERMINAL_HANDLE;
       if (!handle) return false;
       const res = run(['terminal', 'rename', '--terminal', handle, '--title', title.slice(0, 60), '--json']);
+      return res.ok;
+    },
+    openFile(filePath, { focus = false } = {}) {
+      if (!bin || !filePath) return false;
+      const args = ['file', 'open', String(filePath), '--worktree', 'active'];
+      if (focus === true) args.push('--focus');
+      args.push('--json');
+      const res = run(args);
+      if (!res.ok && logger) {
+        logger.info(`Orca open file skipped: ${res.stderr || res.error || res.reason || 'unknown'}`);
+      }
       return res.ok;
     },
     spawnManagedTerminal({ title = 'Super-Orch', command }) {

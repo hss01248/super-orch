@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { LIVE_VERIFY_STEP_NAMES } from './live-verify.mjs';
 
 export const STATS_APPENDIX_MARKER = '<!-- super-orch-stats-appendix -->';
 
@@ -366,6 +367,31 @@ export function computeRunStats(state = {}) {
     durationSec: verifyDurationSec,
   };
 
+  const liveVerifySteps = new Set(LIVE_VERIFY_STEP_NAMES);
+  const liveVerify = {
+    callCount: 0,
+    modelCallCount: 0,
+    verifyCallCount: 0,
+    durationSec: 0,
+    usage: zeroUsage(),
+  };
+  for (const call of calls) {
+    if (!liveVerifySteps.has(call.step)) continue;
+    liveVerify.callCount += 1;
+    liveVerify.durationSec += call.durationSec;
+    if (call.kind === 'verify') {
+      liveVerify.verifyCallCount += 1;
+    } else {
+      liveVerify.modelCallCount += 1;
+      addUsage(liveVerify.usage, call.usage);
+    }
+  }
+  liveVerify.input_tokens = liveVerify.usage.input_tokens;
+  liveVerify.output_tokens = liveVerify.usage.output_tokens;
+  liveVerify.thinking_tokens = liveVerify.usage.thinking_tokens;
+  liveVerify.cache_read_tokens = liveVerify.usage.cache_read_tokens;
+  liveVerify.total_tokens = liveVerify.usage.total_tokens;
+
   const modelRows = [...modelMap.values()].sort(
     (a, b) => b.durationSec - a.durationSec || a.shortModel.localeCompare(b.shortModel),
   );
@@ -402,6 +428,7 @@ export function computeRunStats(state = {}) {
     stepRows,
     modelRows,
     verify: verifySummary,
+    liveVerify,
     totals: {
       callCount: calls.length,
       modelCallCount: modelCalls.length,
@@ -417,6 +444,170 @@ export function formatCallSummary(call) {
   const usage = normalizeUsage(call.usage);
   const model = shortModelName(call.model);
   return `[${call.stage || call.step}] ${formatDuration(call.durationSec)} | ${model} | in ${formatTokens(usage.input_tokens)} (cache ${formatTokens(usage.cache_read_tokens)}) · out ${formatTokens(usage.output_tokens)} (think ${formatTokens(usage.thinking_tokens)})`;
+}
+
+/**
+ * Deterministically derive Stage 7 Live Verify efficiency metrics from
+ * `state.calls`, `state.liveVerifyProgress`, `state.liveVerifyStatus`, and `state.steps`.
+ */
+export function computeLiveVerifyMetrics(state = {}) {
+  const safeState = state && typeof state === 'object' ? state : {};
+  const stats = computeRunStats(safeState);
+  const lv = stats.liveVerify || {
+    callCount: 0,
+    modelCallCount: 0,
+    verifyCallCount: 0,
+    durationSec: 0,
+    usage: zeroUsage(),
+  };
+  const rawProgress =
+    safeState.liveVerifyProgress && typeof safeState.liveVerifyProgress === 'object'
+      ? safeState.liveVerifyProgress
+      : {};
+  const steps = safeState.steps && typeof safeState.steps === 'object' ? safeState.steps : {};
+  const liveStep = steps.live_verify && typeof steps.live_verify === 'object' ? steps.live_verify : {};
+  const postAuditStep =
+    steps.audit_post_live && typeof steps.audit_post_live === 'object' ? steps.audit_post_live : null;
+  const fixPostStep =
+    steps.fix_post_live && typeof steps.fix_post_live === 'object' ? steps.fix_post_live : null;
+
+  const passedCasesRaw = Array.isArray(rawProgress.passedCases)
+    ? rawProgress.passedCases
+    : Array.isArray(liveStep.passedCases)
+      ? liveStep.passedCases
+      : [];
+  const failedCasesRaw = Array.isArray(rawProgress.failedCases)
+    ? rawProgress.failedCases
+    : Array.isArray(liveStep.failedCases)
+      ? liveStep.failedCases
+      : [];
+  const pendingCasesRaw = Array.isArray(rawProgress.pendingCases)
+    ? rawProgress.pendingCases
+    : Array.isArray(liveStep.pendingCases)
+      ? liveStep.pendingCases
+      : [];
+  const passedCases = passedCasesRaw.map((item) => String(item ?? '').trim()).filter(Boolean);
+  const failedCases = failedCasesRaw.map((item) => String(item ?? '').trim()).filter(Boolean);
+  const pendingCases = pendingCasesRaw.map((item) => String(item ?? '').trim()).filter(Boolean);
+
+  const rawStatus =
+    typeof safeState.liveVerifyStatus === 'string' && safeState.liveVerifyStatus.trim()
+      ? safeState.liveVerifyStatus.trim().toLowerCase()
+      : null;
+  let status = rawStatus;
+  if (!status) {
+    if (liveStep.skipped === true) status = 'skipped';
+    else if (
+      rawProgress.lastStatus === 'PASS' ||
+      liveStep.lastStatus === 'PASS' ||
+      liveStep.status === 'PASS'
+    ) {
+      status = 'passed';
+    } else if (
+      rawProgress.lastStatus === 'FAIL' ||
+      liveStep.lastStatus === 'FAIL' ||
+      liveStep.status === 'FAIL'
+    ) {
+      status = 'failed';
+    } else if (
+      rawProgress.lastStatus === 'ENV_BLOCKED' ||
+      liveStep.lastStatus === 'ENV_BLOCKED' ||
+      liveStep.status === 'ENV_BLOCKED'
+    ) {
+      status = 'env_blocked';
+    } else if (lv.callCount > 0 || Number(rawProgress.attempts || 0) > 0) {
+      status = 'pending';
+    } else if (postAuditStep && !postAuditStep.skipped) {
+      status = 'passed';
+    }
+  }
+
+  const liveVerifyModelAttempts = Array.isArray(safeState.calls)
+    ? safeState.calls.filter(
+        (call) =>
+          (call?.step || call?.stage) === 'live_verify' &&
+          (call?.kind || (call?.runner === 'verify' ? 'verify' : 'model')) !== 'verify',
+      ).length
+    : 0;
+  const attemptCount =
+    Number(rawProgress.attempts || 0) > 0 ? Number(rawProgress.attempts) : liveVerifyModelAttempts;
+  const fixRoundsRun = Math.max(0, Number(rawProgress.fixRoundsRun || 0) || 0);
+  const totalFixRoundsRun = Math.max(
+    0,
+    Number(rawProgress.totalFixRoundsRun ?? fixRoundsRun) || 0,
+  );
+  const triageCount = Math.max(0, Number(rawProgress.triageCount || 0) || 0);
+  const liveFixMadeChanges = Boolean(rawProgress.liveFixMadeChanges);
+  const fallbackToDeskdive = Boolean(rawProgress.fallbackToDeskdive);
+  const driversUsed = Array.isArray(rawProgress.driversUsed)
+    ? [...new Set(rawProgress.driversUsed.map((d) => String(d ?? '').trim()).filter(Boolean))]
+    : Array.isArray(liveStep.driversUsed)
+      ? [...new Set(liveStep.driversUsed.map((d) => String(d ?? '').trim()).filter(Boolean))]
+      : [];
+
+  const hasCallStep = (name) => stats.calls.some((call) => call.step === name);
+  const postLiveAuditRan =
+    Boolean(postAuditStep && !postAuditStep.skipped) || hasCallStep('audit_post_live');
+  const fixPostLiveRan =
+    Boolean(fixPostStep && !fixPostStep.skipped) || hasCallStep('fix_post_live');
+  const postLiveAuditVerdict = postAuditStep?.verdict || null;
+  const postLiveAuditBlockingCount = Math.max(0, Number(postAuditStep?.blockingCount || 0) || 0);
+  const postLiveAuditActionItemsCount = Math.max(
+    0,
+    Number(postAuditStep?.actionItemsCount || 0) || 0,
+  );
+
+  const passedCaseCount = passedCases.length;
+  const failedCaseCount = failedCases.length;
+  const pendingCaseCount = pendingCases.length;
+  const caseCount = passedCaseCount + failedCaseCount + pendingCaseCount;
+  const passRate = caseCount > 0 ? passedCaseCount / caseCount : null;
+
+  const usage = zeroUsage();
+  addUsage(usage, lv.usage);
+
+  return {
+    status,
+    liveVerifyStatus: status,
+    skipped: status === 'skipped' || Boolean(liveStep.skipped),
+    passed: status === 'passed',
+    attemptCount,
+    attempts: attemptCount,
+    callCount: lv.callCount,
+    modelCallCount: lv.modelCallCount,
+    verifyCallCount: lv.verifyCallCount,
+    durationSec: lv.durationSec,
+    usage,
+    input_tokens: usage.input_tokens,
+    output_tokens: usage.output_tokens,
+    thinking_tokens: usage.thinking_tokens,
+    cache_read_tokens: usage.cache_read_tokens,
+    passedCases,
+    failedCases,
+    pendingCases,
+    passedCaseCount,
+    failedCaseCount,
+    pendingCaseCount,
+    passedCount: passedCaseCount,
+    failedCount: failedCaseCount,
+    pendingCount: pendingCaseCount,
+    caseCount,
+    passRate,
+    fixRoundsRun,
+    totalFixRoundsRun,
+    triageCount,
+    liveFixMadeChanges,
+    fallbackToDeskdive,
+    driversUsed,
+    postLiveAuditRan,
+    auditPostLiveRan: postLiveAuditRan,
+    postLiveAuditVerdict,
+    auditPostLiveVerdict: postLiveAuditVerdict,
+    postLiveAuditBlockingCount,
+    postLiveAuditActionItemsCount,
+    fixPostLiveRan,
+    finalVerifyPassed: Boolean(fixPostLiveRan && status === 'passed'),
+  };
 }
 
 export function renderStatsTables(stats, { title = '' } = {}) {
@@ -608,6 +799,12 @@ export function renderStatsMarkdown(stats, { includeSteps = true } = {}) {
   lines.push(
     `- **模型调用次数**：${stats.totals.modelCallCount} ｜ **本地校验次数**：${stats.verify.callCount} ｜ **Token 合计（新输入）**：${formatExactNumber(totalUsage.input_tokens)} ｜ **缓存命中**：${formatExactNumber(totalUsage.cache_read_tokens)} ｜ **输出**：${formatExactNumber(totalUsage.output_tokens)}（含思考 ${formatExactNumber(totalUsage.thinking_tokens)}）`,
   );
+  if (stats.liveVerify && stats.liveVerify.callCount > 0) {
+    const lvUsage = stats.liveVerify.usage;
+    lines.push(
+      `- **阶段 7 Live Verify 小计**：调用 ${stats.liveVerify.callCount} 次（模型 ${stats.liveVerify.modelCallCount} / 本地校验 ${stats.liveVerify.verifyCallCount}）｜ **耗时**：${formatDuration(stats.liveVerify.durationSec)} ｜ **输入(新)**：${formatExactNumber(lvUsage.input_tokens)} ｜ **缓存命中**：${formatExactNumber(lvUsage.cache_read_tokens)} ｜ **输出**：${formatExactNumber(lvUsage.output_tokens)}（含思考 ${formatExactNumber(lvUsage.thinking_tokens)}）`,
+    );
+  }
   return lines.join('\n');
 }
 
@@ -712,6 +909,14 @@ export function collectArchiveStats(cwd) {
       const state = JSON.parse(raw);
       const stats = computeRunStats(state);
       const reviewMetrics = computeReviewMetrics(state);
+      let liveVerifyMetrics = computeLiveVerifyMetrics(state);
+      if (state.liveVerifyMetrics && typeof state.liveVerifyMetrics === 'object') {
+        liveVerifyMetrics = {
+          ...liveVerifyMetrics,
+          ...state.liveVerifyMetrics,
+          usage: state.liveVerifyMetrics.usage || liveVerifyMetrics.usage,
+        };
+      }
       runs.push({
         name,
         status: state.status || 'unknown',
@@ -719,6 +924,7 @@ export function collectArchiveStats(cwd) {
         finishedAt: state.finishedAt || null,
         stats,
         reviewMetrics,
+        liveVerifyMetrics,
       });
     } catch {
       // Skip malformed archive entries
@@ -742,6 +948,27 @@ export function collectArchiveStats(cwd) {
   let sourceGuardTotal = 0;
   let protectedAiRestoredTotal = 0;
   let diffTruncatedTotal = 0;
+  const liveVerifySummary = {
+    measuredRuns: 0,
+    skippedRuns: 0,
+    executedRuns: 0,
+    passedRuns: 0,
+    failedRuns: 0,
+    envBlockedRuns: 0,
+    totalAttempts: 0,
+    totalFixRounds: 0,
+    totalTriageCount: 0,
+    postLiveAuditRuns: 0,
+    postLiveAuditApproved: 0,
+    fixPostLiveRuns: 0,
+    fallbackRuns: 0,
+    totalPassedCases: 0,
+    totalFailedCases: 0,
+    totalPendingCases: 0,
+    callCount: 0,
+    durationSec: 0,
+    usage: zeroUsage(),
+  };
 
   for (const run of runs) {
     for (const row of run.stats.modelRows) {
@@ -786,6 +1013,48 @@ export function collectArchiveStats(cwd) {
       protectedAiRestoredTotal += rm.protectedAiRestoredCount;
       diffTruncatedTotal += rm.diffTruncatedCount;
     }
+
+    const lvm = run.liveVerifyMetrics || {};
+    const lvStatus = lvm.status || null;
+    const lvCallCount = Number(lvm.callCount || 0);
+    const lvAttempts = Number(lvm.attemptCount ?? lvm.attempts ?? 0) || 0;
+    const hasStage7 = Boolean(lvStatus || lvCallCount > 0 || lvAttempts > 0);
+    if (hasStage7) {
+      liveVerifySummary.measuredRuns += 1;
+      if (lvStatus === 'skipped' || lvm.skipped === true) {
+        liveVerifySummary.skippedRuns += 1;
+      } else {
+        liveVerifySummary.executedRuns += 1;
+        if (lvStatus === 'passed') liveVerifySummary.passedRuns += 1;
+        else if (lvStatus === 'failed') liveVerifySummary.failedRuns += 1;
+        else if (lvStatus === 'env_blocked') liveVerifySummary.envBlockedRuns += 1;
+      }
+      liveVerifySummary.totalAttempts += lvAttempts;
+      liveVerifySummary.totalFixRounds += Number(
+        lvm.totalFixRoundsRun ?? lvm.fixRoundsRun ?? 0,
+      ) || 0;
+      liveVerifySummary.totalTriageCount += Number(lvm.triageCount || 0) || 0;
+      if (lvm.postLiveAuditRan) {
+        liveVerifySummary.postLiveAuditRuns += 1;
+        if (String(lvm.postLiveAuditVerdict || '').toUpperCase() === 'APPROVE') {
+          liveVerifySummary.postLiveAuditApproved += 1;
+        }
+      }
+      if (lvm.fixPostLiveRan) liveVerifySummary.fixPostLiveRuns += 1;
+      if (lvm.fallbackToDeskdive) liveVerifySummary.fallbackRuns += 1;
+      liveVerifySummary.totalPassedCases += Number(
+        lvm.passedCaseCount ?? lvm.passedCount ?? 0,
+      ) || 0;
+      liveVerifySummary.totalFailedCases += Number(
+        lvm.failedCaseCount ?? lvm.failedCount ?? 0,
+      ) || 0;
+      liveVerifySummary.totalPendingCases += Number(
+        lvm.pendingCaseCount ?? lvm.pendingCount ?? 0,
+      ) || 0;
+      liveVerifySummary.callCount += lvCallCount;
+      liveVerifySummary.durationSec += Number(lvm.durationSec || 0) || 0;
+      addUsage(liveVerifySummary.usage, lvm.usage || zeroUsage());
+    }
   }
 
   const modelRows = [...modelMap.values()].sort(
@@ -819,6 +1088,8 @@ export function collectArchiveStats(cwd) {
       protectedAiRestoredTotal,
       diffTruncatedTotal,
     },
+    liveVerifySummary,
+    liveVerify: liveVerifySummary,
     totals: {
       runCount: runs.length,
       callCount: totalCallCount,
@@ -892,22 +1163,55 @@ export function renderHistoricalStats(hist) {
     aligns: ['left', 'left', 'right', 'right', 'right', 'right', 'right', 'right', 'right'],
   });
 
-  const rs = hist.reviewSummary;
-  if (!rs || (rs.auditedRuns === 0 && rs.selfReviewMeasured === 0 && rs.sourceGuardTotal === 0 && rs.protectedAiRestoredTotal === 0 && rs.diffTruncatedTotal === 0)) {
-    return `${modelTable}\n\n${runTable}`;
-  }
   const pct = (v) => (v == null ? '-' : `${Math.round(v * 100)}%`);
-  const reviewTable = renderBoxTable({
-    title: 'Review 效能汇总 (Review Metrics)',
-    headers: ['指标', '数值'],
-    rows: [
-      ['一审通过率 (Audit 1 APPROVE)', `${rs.audit1Approved}/${rs.auditedRuns} (${pct(rs.audit1ApproveRate)})`],
-      ['多轮 Blocking 收敛', rs.multiRoundRuns > 0 ? `${rs.multiRoundStartBlocking} -> ${rs.multiRoundEndBlocking} (${pct(rs.blockingReductionRate)})` : '-'],
-      ['Self-Review 实际改动率', rs.selfReviewMeasured > 0 ? `${rs.selfReviewChanged}/${rs.selfReviewMeasured} (${pct(rs.selfReviewEffectiveRate)})` : '-'],
-      ['护栏触发 (越界 / 还原 / Diff截断)', `${rs.sourceGuardTotal} / ${rs.protectedAiRestoredTotal} / ${rs.diffTruncatedTotal}`],
-    ],
-    aligns: ['left', 'right'],
-  });
+  const parts = [modelTable, runTable];
+  const rs = hist.reviewSummary;
+  if (
+    rs &&
+    !(
+      rs.auditedRuns === 0 &&
+      rs.selfReviewMeasured === 0 &&
+      rs.sourceGuardTotal === 0 &&
+      rs.protectedAiRestoredTotal === 0 &&
+      rs.diffTruncatedTotal === 0
+    )
+  ) {
+    const reviewTable = renderBoxTable({
+      title: 'Review 效能汇总 (Review Metrics)',
+      headers: ['指标', '数值'],
+      rows: [
+        ['一审通过率 (Audit 1 APPROVE)', `${rs.audit1Approved}/${rs.auditedRuns} (${pct(rs.audit1ApproveRate)})`],
+        ['多轮 Blocking 收敛', rs.multiRoundRuns > 0 ? `${rs.multiRoundStartBlocking} -> ${rs.multiRoundEndBlocking} (${pct(rs.blockingReductionRate)})` : '-'],
+        ['Self-Review 实际改动率', rs.selfReviewMeasured > 0 ? `${rs.selfReviewChanged}/${rs.selfReviewMeasured} (${pct(rs.selfReviewEffectiveRate)})` : '-'],
+        ['护栏触发 (越界 / 还原 / Diff截断)', `${rs.sourceGuardTotal} / ${rs.protectedAiRestoredTotal} / ${rs.diffTruncatedTotal}`],
+      ],
+      aligns: ['left', 'right'],
+    });
+    parts.push(reviewTable);
+  }
 
-  return `${modelTable}\n\n${runTable}\n\n${reviewTable}`;
+  const lvs = hist.liveVerifySummary;
+  if (lvs && lvs.measuredRuns > 0) {
+    const lvUsage = lvs.usage || zeroUsage();
+    const passRate = lvs.executedRuns > 0 ? lvs.passedRuns / lvs.executedRuns : null;
+    const avgAttempts = lvs.executedRuns > 0 ? (lvs.totalAttempts / lvs.executedRuns).toFixed(1) : '-';
+    const liveVerifyTable = renderBoxTable({
+      title: 'Live Verify 效能汇总 (Live Verify Metrics)',
+      headers: ['指标', '数值'],
+      rows: [
+        ['阶段 7 运行 (执行 / 跳过)', `${lvs.measuredRuns} (${lvs.executedRuns} / ${lvs.skippedRuns})`],
+        ['Live Verify 通过率', `${lvs.passedRuns}/${lvs.executedRuns} (${pct(passRate)})`],
+        ['平均尝试 / 修复轮次 / Triage', `${avgAttempts} / ${lvs.totalFixRounds} / ${lvs.totalTriageCount}`],
+        ['用例通过 / 失败 / 待处理', `${lvs.totalPassedCases} / ${lvs.totalFailedCases} / ${lvs.totalPendingCases}`],
+        ['修复后增量审计 (APPROVE)', `${lvs.postLiveAuditRuns} (${lvs.postLiveAuditApproved})`],
+        ['fix_post_live / DeskDive 降级', `${lvs.fixPostLiveRuns} / ${lvs.fallbackRuns}`],
+        ['阶段 7 耗时 / 调用', `${formatDuration(lvs.durationSec)} / ${lvs.callCount}`],
+        ['阶段 7 Token (新输入/缓存/输出/思考)', `${formatTokens(lvUsage.input_tokens)} / ${formatTokens(lvUsage.cache_read_tokens)} / ${formatTokens(lvUsage.output_tokens)} / ${formatTokens(lvUsage.thinking_tokens)}`],
+      ],
+      aligns: ['left', 'right'],
+    });
+    parts.push(liveVerifyTable);
+  }
+
+  return parts.join('\n\n');
 }

@@ -17,6 +17,10 @@ const ARCHIVE_FILES = [
   'replan-handoff.md',
   'summary.md',
   'report.md',
+  'e2e-report.md',
+  'live-fix-response.md',
+  'review-post-live.md',
+  'fix-post-live-response.md',
   'state.json',
   'run.log',
 ];
@@ -128,6 +132,11 @@ export function cleanStaleRunArtifacts(cwd) {
     'review-1.diff',
     'review-2.diff',
     'review-3.diff',
+    'review-post-live.md',
+    'review-post-live.diff',
+    'e2e-report.md',
+    'live-fix-response.md',
+    'fix-post-live-response.md',
     'final-stat.txt',
   ];
   for (const name of staleFiles) {
@@ -138,6 +147,14 @@ export function cleanStaleRunArtifacts(cwd) {
       } catch {
         // ignore
       }
+    }
+  }
+  const artifactsDir = path.join(aiDir, 'e2e-artifacts');
+  if (fs.existsSync(artifactsDir)) {
+    try {
+      fs.rmSync(artifactsDir, { recursive: true, force: true });
+    } catch {
+      // ignore
     }
   }
 }

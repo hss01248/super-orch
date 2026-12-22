@@ -69,12 +69,14 @@ export function createInitialState(
       cp2: null,
       cp3: null,
       cp4: null,
+      cp5: null,
+      cp6: null,
     },
     // Full effective config snapshot so --resume restores the original run's flags (verify, models,
     // audit rounds, strict/force flags, timeouts, report/archive options, ...).
     config: pickSavedConfig({
       ...config,
-      maxAuditRounds: config.maxAuditRounds ?? 2,
+      maxAuditRounds: config.maxAuditRounds ?? 3,
       strictAudit: Boolean(config.strictAudit),
       neoEffort: config.neoEffort ?? null,
       coderEffort: config.coderEffort ?? null,
@@ -109,7 +111,30 @@ export function createInitialState(
       coderFix1: null,
       coderFix2: null,
       coderFix3: null,
+      coderLiveVerify: null,
+      coderLiveFix: null,
+      coderFixPostLive: null,
     },
+    liveVerifyStatus: null,
+    liveVerifyNeedsHuman: null,
+    liveVerifyGateApproved: false,
+    liveVerifyProgress: {
+      phase: 'verify',
+      preLiveCp: null,
+      latestLiveCp: null,
+      attempts: 0,
+      passedCases: [],
+      pendingCases: [],
+      failedCases: [],
+      fixRoundsRun: 0,
+      totalFixRoundsRun: 0,
+      triageCount: 0,
+      liveFixMadeChanges: false,
+      fallbackToDeskdive: false,
+      lastStatus: null,
+      driversUsed: [],
+    },
+    liveVerifyMetrics: null,
     steps: {},
     calls: [],
     error: null,
@@ -241,11 +266,21 @@ export function createLogger(cwd, { silent = false } = {}) {
   };
 
   return {
+    silent: Boolean(silent),
     step: (msg) => writeLine('STEP', msg),
     info: (msg) => writeLine('INFO', msg),
     ok: (msg) => writeLine('OK', msg),
     warn: (msg) => writeLine('WARN', msg),
     err: (msg) => writeLine('ERR', msg),
+    bell: () => {
+      if (silent) return false;
+      try {
+        process.stdout.write('\x07');
+        return true;
+      } catch {
+        return false;
+      }
+    },
     raw: (chunk) => {
       try {
         fs.appendFileSync(logFile, chunk, 'utf8');
