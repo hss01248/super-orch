@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const STATS_APPENDIX_MARKER = '<!-- duoflow-stats-appendix -->';
+export const STATS_APPENDIX_MARKER = '<!-- superorch-stats-appendix -->';
 
 const EMPTY_USAGE_KEYS = [
   'input_tokens',
@@ -830,7 +830,7 @@ export function collectArchiveStats(cwd) {
 
 export function renderHistoricalStats(hist) {
   if (!hist || !hist.runs || hist.runs.length === 0) {
-    return 'No archived DuoFlow runs found under .ai/archive/.';
+    return 'No archived SuperOrch runs found under .ai/archive/.';
   }
   const u = hist.totals.usage;
   const modelHeaders = ['模型', '调用', '总耗时 & 占比', '输入(新)', '缓存命中', '输出', '思考'];

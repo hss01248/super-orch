@@ -1,17 +1,17 @@
 ---
-name: duoflow
+name: superorch
 description: >-
   Hand off an aligned requirement or plan from Antigravity (Neo) GUI chat to the
-  deterministic DuoFlow autonomous pipeline (DeepSeek 4.1 Flash <-> Neo refine,
+  deterministic SuperOrch autonomous pipeline (DeepSeek 4.1 Flash <-> Neo refine,
   implement, verify circuit breaker, fresh-session self-review, Neo Audit 1 + conditional Audit 2)
   running inside a managed Orca terminal tab in the active worktree. Use when the user says
-  "/duoflow", "启动 duoflow", "写入 plan.md 并执行 duoflow", or after finishing /grill-me
+  "/superorch", "启动 superorch", "写入 plan.md 并执行 superorch", or after finishing /grill-me
   and asking to start the autonomous coding loop.
 ---
 
-# DuoFlow Handoff Skill
+# SuperOrch Handoff Skill
 
-You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job is to turn the aligned discussion into `.ai/plan.md` and hand off execution to the deterministic `duoflow` CLI inside an Orca-managed terminal tab so the GUI never times out.
+You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job is to turn the aligned discussion into `.ai/plan.md` and hand off execution to the deterministic `superorch` CLI inside an Orca-managed terminal tab so the GUI never times out.
 
 ## Procedure
 
@@ -29,10 +29,10 @@ You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job i
      - `## Open Questions (Q&A)` — Any residual implementation-level details for DeepSeek to double-check (or leave empty).
      - `## Locked Plan` — Numbered, unambiguous, step-by-step implementation checklist ready for DeepSeek to challenge and execute.
 
-3. **Launch DuoFlow in a managed Orca terminal tab (non-blocking)**:
+3. **Launch SuperOrch in a managed Orca terminal tab (non-blocking)**:
    - Run this exact command from the workspace root:
      ```powershell
-     duoflow --from-plan --spawn
+     superorch --from-plan --spawn
      ```
    - Optional flags if the user explicitly requested them:
      - `--verify "<cmd>"` or `--no-verify`
@@ -44,9 +44,9 @@ You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job i
      - `--max-audit-rounds <n>` (default 2, 1..3; round 3 only runs when blocking remains or `fix_2` replans)
      - `--strict-audit` (pause as `needs_human` if the final audit still reports `blocking > 0` without re-audit)
      - `--force-audit-2` or `--keep-wip`
-   - Do **NOT** run `duoflow --from-plan` synchronously inside chat (long pipelines can exceed chat tool timeouts). Always use `--spawn` when triggered from GUI chat.
+   - Do **NOT** run `superorch --from-plan` synchronously inside chat (long pipelines can exceed chat tool timeouts). Always use `--spawn` when triggered from GUI chat.
 
 4. **Report back concisely and stop**:
    - Confirm `.ai/plan.md` has been written (with clickable link).
    - Report the spawned Orca terminal tab title/handle returned by `--spawn`.
-   - Remind the user that progress will sync live to the Orca sidebar worktree card, and an unread badge will appear once the distilled report is written to `docs/dev-reports/` (with full run artifacts archived under `.ai/archive/`) and `.ai/summary.md` is ready (or if `needs_human` / verify circuit breaker pauses the pipeline, in which case resolve the item in `.ai/plan.md` / code and run `duoflow --resume`).
+   - Remind the user that progress will sync live to the Orca sidebar worktree card, and an unread badge will appear once the distilled report is written to `docs/dev-reports/` (with full run artifacts archived under `.ai/archive/`) and `.ai/summary.md` is ready (or if `needs_human` / verify circuit breaker pauses the pipeline, in which case resolve the item in `.ai/plan.md` / code and run `superorch --resume`).

@@ -537,7 +537,7 @@ export function buildPreAuditContext({
     }
   }
   if (state?.startedDirty) {
-    lines.push('Dirty Start Warning: workspace had uncommitted changes before DuoFlow started; diff may include pre-existing local edits');
+    lines.push('Dirty Start Warning: workspace had uncommitted changes before SuperOrch started; diff may include pre-existing local edits');
   }
   if (humanEditNote) {
     lines.push(humanEditNote);
@@ -1174,7 +1174,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     if (call.runner === 'opencode') coderTokens += call.usage.total_tokens;
   }
   const lines = [
-    '# DuoFlow Run Summary',
+    '# SuperOrch Run Summary',
     '',
     `- **Status**: \`${state.status}\``,
     `- **Started**: ${formatLocalTime(state.startedAt, { withOffset: true })}`,
@@ -1286,7 +1286,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
 }
 
 /**
- * Run the deterministic 6-stage DuoFlow pipeline.
+ * Run the deterministic 6-stage SuperOrch pipeline.
  * All external tools are injected via `deps` so tests can mock every stage deterministically.
  */
 export async function runPipeline({
@@ -1339,7 +1339,7 @@ export async function runPipeline({
     // Preserve state.auditNeedsHuman until the resumed audit stage actually consumes it,
     // so we can detect human edits made during the pause before regenerating the audit diff.
     saveState(cwd, state);
-    logger.step(`Resuming DuoFlow from checkpoint (${state.completedSteps.length} steps already done)`);
+    logger.step(`Resuming SuperOrch from checkpoint (${state.completedSteps.length} steps already done)`);
   } else {
     cleanStaleRunArtifacts(cwd);
     const baseCommit = git.isGitRepo(cwd) ? git.getHeadCommit(cwd) : null;
@@ -1373,7 +1373,7 @@ export async function runPipeline({
       unread,
     });
     if (typeof orca.renameCurrentTerminal === 'function') {
-      const tabTitle = tag ? `${icon} [${tag}] DuoFlow` : `${icon} DuoFlow`;
+      const tabTitle = tag ? `${icon} [${tag}] SuperOrch` : `${icon} SuperOrch`;
       orca.renameCurrentTerminal(tabTitle);
     }
   };
@@ -1388,7 +1388,7 @@ export async function runPipeline({
     syncOrcaBadge({
       icon,
       tag: inferredTag,
-      comment: `DuoFlow ${comment}`,
+      comment: `SuperOrch ${comment}`,
       workspaceStatus: 'in-progress',
     });
   };
@@ -1418,7 +1418,7 @@ export async function runPipeline({
         syncOrcaBadge({
           icon: '⏳',
           tag: `重试 ${nextAttempt}/${maxRetries}`,
-          comment: `DuoFlow ⏳ Neo 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
+          comment: `SuperOrch ⏳ Neo 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
           workspaceStatus: 'in-progress',
         });
       },
@@ -1517,7 +1517,7 @@ export async function runPipeline({
         syncOrcaBadge({
           icon: '⏳',
           tag: `重试 ${nextAttempt}/${maxRetries}`,
-          comment: `DuoFlow ⏳ DeepSeek 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
+          comment: `SuperOrch ⏳ DeepSeek 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
           workspaceStatus: 'in-progress',
         });
       },
@@ -1644,7 +1644,7 @@ export async function runPipeline({
     syncOrcaBadge({
       icon: '🔁',
       tag: `Replan ${nextReplanNum}/${config.maxReplans}`,
-      comment: `DuoFlow 🔁 遇阻回弹 Neo 动态重规划 (${nextReplanNum}/${config.maxReplans})`,
+      comment: `SuperOrch 🔁 遇阻回弹 Neo 动态重规划 (${nextReplanNum}/${config.maxReplans})`,
       workspaceStatus: 'in-progress',
     });
 
@@ -1678,7 +1678,7 @@ export async function runPipeline({
       }
       saveState(cwd, state);
       throw createTypedError(
-        'Neo modified repository files outside .ai/ during replan; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+        'Neo modified repository files outside .ai/ during replan; refusing to continue. Inspect `git status`, restore source files, and run `superorch --resume`.',
         { kind: 'non_retryable', retryable: false },
       );
     }
@@ -1787,7 +1787,7 @@ export async function runPipeline({
     syncOrcaBadge({
       icon: '🔁',
       tag: 'Replan重试',
-      comment: `DuoFlow 🔁 DeepSeek 新会话按修订计划重试 (${stageLabel})`,
+      comment: `SuperOrch 🔁 DeepSeek 新会话按修订计划重试 (${stageLabel})`,
       workspaceStatus: 'in-progress',
     });
 
@@ -1803,7 +1803,7 @@ export async function runPipeline({
       sessionKey,
       prompt: PROMPTS.coderResumeAfterReplan({ stageLabel, decision }),
       initialSessionId: null,
-      title: `DuoFlow replan-resume #${replanNum} (${stageLabel})`,
+      title: `SuperOrch replan-resume #${replanNum} (${stageLabel})`,
     });
     const replanProtectedRestored = restoreProtectedAiFiles(cwd, freshGuardSnapshot, {
       logger,
@@ -1956,7 +1956,7 @@ export async function runPipeline({
         syncOrcaBadge({
           icon: '⚠️',
           tag: `修验 ${attempt + 1}/${config.maxVerifyRetries}`,
-          comment: `DuoFlow ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
+          comment: `SuperOrch ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
           workspaceStatus: 'in-progress',
         });
 
@@ -1966,7 +1966,7 @@ export async function runPipeline({
           sessionKey,
           prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
           initialSessionId: state.sessions[sessionKey] || null,
-          title: `DuoFlow verify-fix (${stageLabel} #${attempt + 1})`,
+          title: `SuperOrch verify-fix (${stageLabel} #${attempt + 1})`,
         });
         lastCoderRes = fixRes;
 
@@ -2028,7 +2028,7 @@ export async function runPipeline({
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
           throw createTypedError(
-            'Neo modified repository files outside .ai/ during initial planning; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+            'Neo modified repository files outside .ai/ during initial planning; refusing to continue. Inspect `git status`, restore source files, and run `superorch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
@@ -2094,7 +2094,7 @@ export async function runPipeline({
             resumedSession: Boolean(reuseRefineSession),
           }),
           initialSessionId: reuseRefineSession,
-          title: `DuoFlow refine-ask #${round}`,
+          title: `SuperOrch refine-ask #${round}`,
         });
         const afterFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
@@ -2106,7 +2106,7 @@ export async function runPipeline({
             logger.warn(`[${askStep}] Restored .ai/plan.md to pre-refine snapshot before halting.`);
           }
           throw createTypedError(
-            'DeepSeek modified repository files outside .ai/ during refine-ask; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+            'DeepSeek modified repository files outside .ai/ during refine-ask; refusing to continue. Inspect `git status`, restore source files, and run `superorch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
@@ -2230,7 +2230,7 @@ export async function runPipeline({
             logger.warn(`[${ansStep}] Restored .ai/plan.md to pre-answer snapshot before halting.`);
           }
           throw createTypedError(
-            'Neo modified repository files outside .ai/ during refine-answer; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+            'Neo modified repository files outside .ai/ during refine-answer; refusing to continue. Inspect `git status`, restore source files, and run `superorch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
@@ -2270,7 +2270,7 @@ export async function runPipeline({
             logger.warn(`  [Neo refine] ${answerOut.summary}`);
           }
           const err = new Error(
-            `Neo requested human input during refine round ${round}: ${state.refineNeedsHuman.summary}. Resolve [OPEN] items in .ai/plan.md and run \`duoflow --resume\`.`,
+            `Neo requested human input during refine round ${round}: ${state.refineNeedsHuman.summary}. Resolve [OPEN] items in .ai/plan.md and run \`superorch --resume\`.`,
           );
           err.needsHuman = true;
           err.retryable = false;
@@ -2453,7 +2453,7 @@ export async function runPipeline({
           `Neo modified repository files outside .ai/ during ${stepName}; refusing to continue.${
             restored
               ? ` Restored workspace to checkpoint ${effectiveToRef.slice(0, 8)}.`
-              : ' Inspect `git status`, restore source files, and run `duoflow --resume`.'
+              : ' Inspect `git status`, restore source files, and run `superorch --resume`.'
           }`,
           { kind: 'non_retryable', retryable: false },
         );
@@ -2485,7 +2485,7 @@ export async function runPipeline({
           logger.warn(`  [Neo audit-${round}] ${audit.summary}`);
         }
         const err = new Error(
-          `Neo requested human input during ${stepName}: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-${round}.md and update .ai/plan.md or code if needed), then run \`duoflow --resume\`.`,
+          `Neo requested human input during ${stepName}: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-${round}.md and update .ai/plan.md or code if needed), then run \`superorch --resume\`.`,
         );
         err.needsHuman = true;
         err.retryable = false;
@@ -2559,7 +2559,7 @@ export async function runPipeline({
         stageLabel: fixStep,
         sessionKey: `coderFix${round}`,
         initialPrompt: round === 1 ? PROMPTS.coderFixAudit1() : PROMPTS.coderFixAudit2({ round }),
-        initialTitle: round === 1 ? 'DuoFlow fix-1' : round === 2 ? 'DuoFlow fix-2 (final)' : `DuoFlow fix-${round} (final)`,
+        initialTitle: round === 1 ? 'SuperOrch fix-1' : round === 2 ? 'SuperOrch fix-2 (final)' : `SuperOrch fix-${round} (final)`,
         rollbackRef,
         canSafeRollback: Boolean(rollbackRef),
         protectedAiExtras: [`review-${round}.diff`],
@@ -2604,7 +2604,7 @@ export async function runPipeline({
         stageLabel: 'implement',
         sessionKey: 'coderImpl',
         initialPrompt: PROMPTS.coderImplement(),
-        initialTitle: 'DuoFlow implement',
+        initialTitle: 'SuperOrch implement',
         rollbackRef: state.baseCommit,
         canSafeRollback: Boolean(state.baseCommit && !state.startedDirty),
       });
@@ -2648,7 +2648,7 @@ export async function runPipeline({
           stageLabel: 'self_review',
           sessionKey: 'coderSelfReview',
           initialPrompt: PROMPTS.coderSelfReviewFresh(),
-          initialTitle: 'DuoFlow self-review (fresh)',
+          initialTitle: 'SuperOrch self-review (fresh)',
           forceFreshInitial: true,
           rollbackRef: selfRollbackRef,
           canSafeRollback: canRollbackSelf,
@@ -2892,7 +2892,7 @@ export async function runPipeline({
           stageLabel: 'report',
           prompt: PROMPTS.coderGenerateReport(),
           initialSessionId: null,
-          title: 'DuoFlow report',
+          title: 'SuperOrch report',
           timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
         });
         const restoredAfterReport = restoreProtectedAiFiles(cwd, reportProtectedSnapshot, {
@@ -2940,7 +2940,10 @@ export async function runPipeline({
     state.finishedAt = new Date().toISOString();
     if (fs.existsSync(reportPath) && !state.steps.report?.fallback) {
       const currentReport = fs.readFileSync(reportPath, 'utf8');
-      if (!currentReport.includes(STATS_APPENDIX_MARKER)) {
+      if (
+        !currentReport.includes(STATS_APPENDIX_MARKER) &&
+        !currentReport.includes('<!-- duoflow-stats-appendix -->')
+      ) {
         fs.writeFileSync(
           reportPath,
           `${currentReport.trimEnd()}\n\n${renderStatsAppendix(computeRunStats(state))}`,
@@ -2994,10 +2997,10 @@ export async function runPipeline({
     const finalVerdict = state.finalAuditVerdict || state.audit2Verdict || state.audit1Verdict || 'DONE';
     const unresolvedReview = state.reviewUnresolvedWarning;
     const doneComment = unresolvedReview
-      ? `⚠️ DuoFlow 完成但终审仍为 ${finalVerdict}（未复审）· 请查看 .ai/review-${unresolvedReview.stage?.replace('audit_', '') || '2'}.md 与 .ai/report.md`
+      ? `⚠️ SuperOrch 完成但终审仍为 ${finalVerdict}（未复审）· 请查看 .ai/review-${unresolvedReview.stage?.replace('audit_', '') || '2'}.md 与 .ai/report.md`
       : formalReportPath
-        ? `✅ DuoFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
-        : `✅ DuoFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
+        ? `✅ SuperOrch 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
+        : `✅ SuperOrch 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
     syncOrcaBadge({
       icon: unresolvedReview ? '⚠️' : '✅',
       comment: doneComment,
@@ -3006,12 +3009,12 @@ export async function runPipeline({
     });
     if (unresolvedReview) {
       logger.warn(
-        `DuoFlow completed with Review Unresolved Warning: ${finalVerdict} (fix attempt not re-audited). See .ai/review-2.md and .ai/summary.md.`,
+        `SuperOrch completed with Review Unresolved Warning: ${finalVerdict} (fix attempt not re-audited). See .ai/review-2.md and .ai/summary.md.`,
       );
     }
-    logger.ok(`DuoFlow completed! Summary written to ${summaryPath}`);
+    logger.ok(`SuperOrch completed! Summary written to ${summaryPath}`);
 
-    const finalStatsBlock = renderStatsTables(computeRunStats(state), { title: 'DuoFlow 执行统计' });
+    const finalStatsBlock = renderStatsTables(computeRunStats(state), { title: 'SuperOrch 执行统计' });
     if (finalStatsBlock) {
       if (typeof logger.block === 'function') logger.block(`\n${finalStatsBlock}`);
       else logger.info(finalStatsBlock);
@@ -3037,19 +3040,19 @@ export async function runPipeline({
     const label = err.needsHuman ? '🙋 等待人工确认' : err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
     syncOrcaBadge({
       icon,
-      comment: `${label} (${state.currentStep || 'init'}) · 运行 duoflow --resume 续跑`,
+      comment: `${label} (${state.currentStep || 'init'}) · 运行 superorch --resume 续跑`,
       workspaceStatus: 'in-progress',
       unread: true,
     });
     logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
     logger.info(
       err.needsHuman
-        ? 'Resolve the requested human input (see .ai/plan.md / .ai/review-*.md) and run `duoflow --resume` to continue.'
-        : 'Fix the issue and run `duoflow --resume` to continue from this checkpoint.',
+        ? 'Resolve the requested human input (see .ai/plan.md / .ai/review-*.md) and run `superorch --resume` to continue.'
+        : 'Fix the issue and run `superorch --resume` to continue from this checkpoint.',
     );
     try {
       const partialStatsBlock = renderStatsTables(computeRunStats(state), {
-        title: 'DuoFlow 执行统计（未完成）',
+        title: 'SuperOrch 执行统计（未完成）',
       });
       if (partialStatsBlock) {
         if (typeof logger.block === 'function') logger.block(`\n${partialStatsBlock}`);

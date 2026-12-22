@@ -1,5 +1,5 @@
 {
-  "name": "duoflow",
+  "name": "superorch",
   "version": "0.1.0",
   "description": "Cross-provider deterministic dual-model AI coding orchestrator for Orca (frontier planner/auditor + fast coder)",
   "license": "MIT",
@@ -16,7 +16,7 @@
   ],
   "type": "module",
   "bin": {
-    "duoflow": "./bin/duoflow.mjs"
+    "superorch": "./bin/superorch.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",

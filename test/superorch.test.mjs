@@ -61,7 +61,7 @@ import {
 } from '../src/stats.mjs';
 
 function makeTempGitRepo() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'superorch-test-'));
   execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
@@ -213,7 +213,7 @@ test('extractVerifyCommandsFromPlan and detectProjectVerifyCommands work by prio
   const skipPlan = '## Verify Commands\n```sh\nnone\n```\n';
   assert.deepEqual(extractVerifyCommandsFromPlan(skipPlan), []);
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-detect-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'superorch-detect-'));
   try {
     fs.writeFileSync(
       path.join(dir, 'package.json'),
@@ -278,18 +278,18 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
         opencodeCalls.push(opts);
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 'ses_ref1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 100 } };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const mul = (a, b) => a * b;\n', 'utf8');
           return { sessionId: 'ses_impl', text: 'implemented', durationSec: 2, usage: { total_tokens: 200 } };
         }
-        if (opts.title.startsWith('DuoFlow self-review')) {
+        if (opts.title.startsWith('SuperOrch self-review')) {
           assert.equal(opts.sessionId, null, 'self-review MUST use a fresh session');
           return { sessionId: 'ses_self', text: 'looks clean', durationSec: 1, usage: { total_tokens: 150 } };
         }
-        if (opts.title === 'DuoFlow report') {
+        if (opts.title === 'SuperOrch report') {
           fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# 开发报告\n\n## 1. 背景与目标\nAdd multiply\n', 'utf8');
           return { sessionId: 'ses_report', text: 'report written', durationSec: 1, usage: { total_tokens: 90 } };
         }
@@ -348,7 +348,7 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
     assert.equal(stripStatusPrefix('✅ ⏳ [5/6] gallery-notes'), 'gallery-notes');
     assert.ok(orca.calls.some((c) => c.displayName === '⏳ [3/6] demo-wt'));
     assert.ok(orca.calls.some((c) => c.displayName === '🔍 [5/6] demo-wt'));
-    assert.ok(orca.renames.some((t) => t === '⏳ [3/6] DuoFlow'));
+    assert.ok(orca.renames.some((t) => t === '⏳ [3/6] SuperOrch'));
     const lastOrca = orca.calls.at(-1);
     assert.equal(lastOrca.displayName, '✅ demo-wt');
     assert.equal(lastOrca.workspaceStatus, 'in-review');
@@ -445,19 +445,19 @@ test('pipeline: verify retry + RE_REVIEW triggers incremental Audit 2 and Fix 2'
       },
       opencode: async (opts) => {
         seenSessionIds.push({ title: opts.title, sessionId: opts.sessionId });
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const div = (a, b) => a / b;\n', 'utf8');
           return { sessionId: 'ses_impl_1', text: 'impl', durationSec: 1, usage: { total_tokens: 100 } };
         }
-        if (opts.title.startsWith('DuoFlow verify-fix')) {
+        if (opts.title.startsWith('SuperOrch verify-fix')) {
           assert.equal(opts.sessionId, 'ses_impl_1', 'verify-fix should reuse implementation session');
           return { sessionId: 'ses_impl_1', text: 'fixed verify', durationSec: 1, usage: { total_tokens: 80 } };
         }
-        if (opts.title === 'DuoFlow fix-1') {
+        if (opts.title === 'SuperOrch fix-1') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// guard zero\n', 'utf8');
           return { sessionId: 'ses_fix1', text: 'fixed audit 1', durationSec: 1, usage: { total_tokens: 120 } };
         }
-        if (opts.title === 'DuoFlow fix-2 (final)') {
+        if (opts.title === 'SuperOrch fix-2 (final)') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// final polish\n', 'utf8');
           return { sessionId: 'ses_fix2', text: 'polished', durationSec: 1, usage: { total_tokens: 90 } };
         }
@@ -512,11 +512,11 @@ test('pipeline: circuit breaker pauses cleanly and --resume skips completed step
           ? { ok: true, skipped: false, results: [] }
           : { ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] },
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           refineCalls += 1;
           return { sessionId: 'ses_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 50 } };
         }
-        if (opts.title === 'DuoFlow report') {
+        if (opts.title === 'SuperOrch report') {
           fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# Report\n', 'utf8');
           return { sessionId: 'ses_rep', text: 'report done', durationSec: 1, usage: { total_tokens: 50 } };
         }
@@ -626,10 +626,10 @@ test('pipeline: reportDir publishes formal report and non-fatal report error fal
       logger,
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow report')) {
+        if (opts.title.startsWith('SuperOrch report')) {
           throw new Error('simulated transient network error during report');
         }
         fs.appendFileSync(path.join(dir, 'app.js'), `// ${opts.title}\n`, 'utf8');
@@ -698,18 +698,18 @@ test('pipeline: passive verify exhaustion escalates to Neo PATCH_PLAN and resume
           ? { ok: true, skipped: false, results: [] }
           : { ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] },
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 'ses_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// initial attempt\n', 'utf8');
           return { sessionId: 'ses_stuck', text: 'implemented', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow verify-fix')) {
+        if (opts.title.startsWith('SuperOrch verify-fix')) {
           assert.equal(opts.sessionId, 'ses_stuck');
           return { sessionId: 'ses_stuck', text: 'still failing', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow replan-resume')) {
+        if (opts.title.startsWith('SuperOrch replan-resume')) {
           resumeSessionPassed = opts.sessionId;
           fs.appendFileSync(path.join(dir, 'app.js'), '// fixed after replan\n', 'utf8');
           return { sessionId: 'ses_fresh_after_replan', text: 'fixed cleanly', durationSec: 1, usage: { total_tokens: 10 } };
@@ -783,17 +783,17 @@ test('pipeline: active NEED_REPLAN + ROLLBACK_AND_REPLAN cleanly resets broken e
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           // Simulate DeepSeek writing broken code + stray untracked file, then realizing assumption is wrong
           fs.appendFileSync(path.join(dir, 'app.js'), '// BROKEN_ARCHITECTURE\n', 'utf8');
           fs.writeFileSync(path.join(dir, 'stray-bad-file.js'), 'broken\n', 'utf8');
           fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Target interface is immutable.\n', 'utf8');
           return { sessionId: 's_bad', text: 'Hit conflict\nNEED_REPLAN', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow replan-resume')) {
+        if (opts.title.startsWith('SuperOrch replan-resume')) {
           // Verify rollback happened BEFORE fresh coder ran, while .ai/plan.md survived!
           assert.ok(!fs.existsSync(path.join(dir, 'stray-bad-file.js')), 'stray file must be removed by rollback');
           assert.ok(
@@ -872,7 +872,7 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
       logger,
       verify: async () => ({ ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
         fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Missing STRIPE_TEST_KEY\n', 'utf8');
@@ -886,7 +886,7 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
               decision: 'ABORT_TO_HUMAN',
               root_cause: 'Missing required STRIPE_TEST_KEY environment variable',
               scope_changed: false,
-              handoff_note: 'Configure STRIPE_TEST_KEY and run duoflow --resume',
+              handoff_note: 'Configure STRIPE_TEST_KEY and run superorch --resume',
             },
             conversationId: 'c_abort',
             durationSec: 1,
@@ -966,10 +966,10 @@ test('pipeline: hard timeout resumes same opencode session instead of aborting o
       sleep: async () => {},
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow implement')) {
+        if (opts.title.startsWith('SuperOrch implement')) {
           implCalls += 1;
           if (implCalls === 1) {
             if (opts.onSessionId) opts.onSessionId('ses_big_gallery');
@@ -1035,10 +1035,10 @@ test('pipeline: repeated idle stall retries same session first, then switches to
       sleep: async () => {},
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow implement')) {
+        if (opts.title.startsWith('SuperOrch implement')) {
           seenSessions.push(opts.sessionId);
           if (seenSessions.length === 1) {
             if (opts.onSessionId) opts.onSessionId('ses_stalled');
@@ -1108,10 +1108,10 @@ test('pipeline: non-retryable auth/quota error fails fast with zero retries', as
       sleep: async () => {},
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow implement')) {
+        if (opts.title.startsWith('SuperOrch implement')) {
           implCalls += 1;
           throw new Error('opencode exited with code 1: 401 Unauthorized - invalid api key');
         }
@@ -1358,7 +1358,7 @@ test('stats: legacy state without calls[] migrates cleanly and never double-coun
 });
 
 test('stats: collectArchiveStats aggregates per-model totals across archived runs', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-archivestats-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'superorch-archivestats-'));
   try {
     const writeState = (name, state) => {
       const archiveDir = path.join(dir, '.ai', 'archive', name);
@@ -1458,7 +1458,7 @@ test('pipeline: records per-call ledger, summary tables, and deterministic forma
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return {
             sessionId: 's_ref',
             text: 'NO_QUESTIONS',
@@ -1466,7 +1466,7 @@ test('pipeline: records per-call ledger, summary tables, and deterministic forma
             usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 300 },
           };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const mul = (a, b) => a * b;\n', 'utf8');
           return {
             sessionId: 's_impl',
@@ -1475,7 +1475,7 @@ test('pipeline: records per-call ledger, summary tables, and deterministic forma
             usage: { input_tokens: 1000, output_tokens: 200, thinking_tokens: 50, cache_read_tokens: 4000 },
           };
         }
-        if (opts.title.startsWith('DuoFlow self-review')) {
+        if (opts.title.startsWith('SuperOrch self-review')) {
           return {
             sessionId: 's_self',
             text: 'clean',
@@ -1483,7 +1483,7 @@ test('pipeline: records per-call ledger, summary tables, and deterministic forma
             usage: { input_tokens: 300, output_tokens: 60, thinking_tokens: 10, cache_read_tokens: 900 },
           };
         }
-        if (opts.title === 'DuoFlow report') {
+        if (opts.title === 'SuperOrch report') {
           fs.writeFileSync(
             path.join(dir, '.ai', 'report.md'),
             '# 开发报告\n\n## 摘要\n完成统计功能。\n',
@@ -1670,7 +1670,7 @@ test('pipeline: refine early-lock is denied when Q&A still has open items and no
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           const current = fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8');
           fs.writeFileSync(
             path.join(dir, '.ai', 'plan.md'),
@@ -1684,14 +1684,14 @@ test('pipeline: refine early-lock is denied when Q&A still has open items and no
             usage: { total_tokens: 10 },
           };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const ok = 1;\n', 'utf8');
           return { sessionId: 's_i', text: 'done', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow self-review')) {
+        if (opts.title.startsWith('SuperOrch self-review')) {
           return { sessionId: 's_sr', text: 'clean', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DuoFlow report') {
+        if (opts.title === 'SuperOrch report') {
           fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# R\n\n## 1. 背景与目标\nx\n', 'utf8');
           return { sessionId: 's_r', text: 'report', durationSec: 1, usage: { total_tokens: 10 } };
         }
@@ -2003,7 +2003,7 @@ test('pipeline: non-blocking-only refine auto-defaults and locks early without c
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return {
             sessionId: 'ses_ref_nb',
             text: '```json\n{"no_questions":false,"question_count":1,"blocking_count":0,"questions":[{"id":"Q1","title":"Add JSDoc comment to exported helper?","blocking":false,"evidence":"app.js:1","proposed_default":"Keep JSDoc concise"}]}\n```',
@@ -2011,14 +2011,14 @@ test('pipeline: non-blocking-only refine auto-defaults and locks early without c
             usage: { total_tokens: 10 },
           };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const ok = 1;\n', 'utf8');
           return { sessionId: 's_i', text: 'done', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow self-review')) {
+        if (opts.title.startsWith('SuperOrch self-review')) {
           return { sessionId: 's_sr', text: 'clean', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DuoFlow report') {
+        if (opts.title === 'SuperOrch report') {
           fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# R\n', 'utf8');
           return { sessionId: 's_r', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
         }
@@ -2100,7 +2100,7 @@ test('pipeline: refine round 2 reuses coderRefine session, feeds plan diff, and 
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title === 'DuoFlow refine-ask #1') {
+        if (opts.title === 'SuperOrch refine-ask #1') {
           refineSeen.push({ round: 1, sessionId: opts.sessionId, prompt: opts.prompt });
           return {
             sessionId: 'ses_refine_shared',
@@ -2109,7 +2109,7 @@ test('pipeline: refine round 2 reuses coderRefine session, feeds plan diff, and 
             usage: { total_tokens: 10 },
           };
         }
-        if (opts.title === 'DuoFlow refine-ask #2') {
+        if (opts.title === 'SuperOrch refine-ask #2') {
           refineSeen.push({ round: 2, sessionId: opts.sessionId, prompt: opts.prompt });
           return {
             sessionId: 'ses_refine_shared',
@@ -2118,14 +2118,14 @@ test('pipeline: refine round 2 reuses coderRefine session, feeds plan diff, and 
             usage: { total_tokens: 10 },
           };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const done = true;\n', 'utf8');
           return { sessionId: 's_i', text: 'done', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DuoFlow self-review')) {
+        if (opts.title.startsWith('SuperOrch self-review')) {
           return { sessionId: 's_sr', text: 'clean', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DuoFlow report') {
+        if (opts.title === 'SuperOrch report') {
           fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# R\n', 'utf8');
           return { sessionId: 's_r', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
         }
@@ -2325,7 +2325,7 @@ test('pipeline: refine-ask restores plan.md on code-edit fail-fast and refine-an
         logger,
         verify: async () => ({ ok: true, skipped: false, results: [] }),
         opencode: async (opts) => {
-          if (opts.title.startsWith('DuoFlow refine-ask')) {
+          if (opts.title.startsWith('SuperOrch refine-ask')) {
             return {
               sessionId: 's_r',
               text: '```json\n{"no_questions":true,"question_count":0,"blocking_count":0,"questions":[]}\n```',
@@ -2333,11 +2333,11 @@ test('pipeline: refine-ask restores plan.md on code-edit fail-fast and refine-an
               usage: { total_tokens: 1 },
             };
           }
-          if (opts.title === 'DuoFlow implement') {
+          if (opts.title === 'SuperOrch implement') {
             fs.appendFileSync(path.join(dir, 'app.js'), 'export const z = 1;\n', 'utf8');
             return { sessionId: 's_i', text: 'done', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title.startsWith('DuoFlow self-review')) {
+          if (opts.title.startsWith('SuperOrch self-review')) {
             return { sessionId: 's_sr', text: 'clean', durationSec: 1, usage: { total_tokens: 1 } };
           }
           fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# R\n', 'utf8');
@@ -2379,7 +2379,7 @@ test('pipeline: refine-ask restores plan.md on code-edit fail-fast and refine-an
 });
 
 test('audit verdict parser: strict counts, review-file fallback, mismatch warnings, and fail-closed default', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-audit-parse-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'superorch-audit-parse-'));
   try {
     const reviewPath = path.join(dir, 'review-2.md');
     fs.writeFileSync(reviewPath, '# Audit 2\n\n## Verdict\n\nRE_REVIEW\n', 'utf8');
@@ -2460,22 +2460,22 @@ test('pipeline: self-review fresh verify-fix resumes self-review session and kee
         },
         opencode: async (opts) => {
           seen.push({ title: opts.title, sessionId: opts.sessionId });
-          if (opts.title.startsWith('DuoFlow refine-ask')) {
+          if (opts.title.startsWith('SuperOrch refine-ask')) {
             return { sessionId: 'ses_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow implement') {
+          if (opts.title === 'SuperOrch implement') {
             fs.appendFileSync(path.join(dir, 'app.js'), 'export const sub = (a, b) => a - b;\n', 'utf8');
             return { sessionId: 'ses_impl', text: 'implemented', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow self-review (fresh)') {
+          if (opts.title === 'SuperOrch self-review (fresh)') {
             assert.equal(opts.sessionId, null);
             fs.appendFileSync(path.join(dir, 'app.js'), '// self-review tweak\n', 'utf8');
             return { sessionId: 'ses_self', text: 'reviewed', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title.startsWith('DuoFlow verify-fix (self_review')) {
+          if (opts.title.startsWith('SuperOrch verify-fix (self_review')) {
             return { sessionId: opts.sessionId, text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow report') {
+          if (opts.title === 'SuperOrch report') {
             return { sessionId: 'ses_report', text: '# Report\n', durationSec: 1, usage: { total_tokens: 1 } };
           }
           throw new Error(`Unexpected opencode call: ${opts.title}`);
@@ -2502,7 +2502,7 @@ test('pipeline: self-review fresh verify-fix resumes self-review session and kee
       },
     });
 
-    const selfReviewFix = seen.find((c) => c.title.startsWith('DuoFlow verify-fix (self_review'));
+    const selfReviewFix = seen.find((c) => c.title.startsWith('SuperOrch verify-fix (self_review'));
     assert.ok(selfReviewFix, 'self-review verify-fix should run');
     assert.equal(selfReviewFix.sessionId, 'ses_self', 'verify-fix must resume the fresh self-review session');
     assert.equal(state.sessions.coderSelfReview, 'ses_self');
@@ -2533,14 +2533,14 @@ test('pipeline: Neo audit source edits fail fast and restore workspace to checkp
             logger,
             verify: async () => ({ ok: true, skipped: false, results: [] }),
             opencode: async (opts) => {
-              if (opts.title.startsWith('DuoFlow refine-ask')) {
+              if (opts.title.startsWith('SuperOrch refine-ask')) {
                 return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
               }
-              if (opts.title === 'DuoFlow implement') {
+              if (opts.title === 'SuperOrch implement') {
                 fs.appendFileSync(path.join(dir, 'app.js'), 'export const impl = 1;\n', 'utf8');
                 return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
               }
-              if (opts.title.startsWith('DuoFlow self-review')) {
+              if (opts.title.startsWith('SuperOrch self-review')) {
                 return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
               }
               throw new Error(`Unexpected opencode call: ${opts.title}`);
@@ -2599,10 +2599,10 @@ test('pipeline: Neo replan source edits fail fast without auto-resetting coder w
             logger,
             verify: async () => ({ ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] }),
             opencode: async (opts) => {
-              if (opts.title.startsWith('DuoFlow refine-ask')) {
+              if (opts.title.startsWith('SuperOrch refine-ask')) {
                 return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
               }
-              if (opts.title === 'DuoFlow implement') {
+              if (opts.title === 'SuperOrch implement') {
                 fs.appendFileSync(path.join(dir, 'app.js'), '// CODER_EDIT\n', 'utf8');
                 return { sessionId: 's_impl', text: 'Hit blocker\nNEED_REPLAN', durationSec: 1, usage: { total_tokens: 1 } };
               }
@@ -2661,14 +2661,14 @@ test('pipeline: audit fail-closed verdict, stale review cleanup, and protected .
         logger,
         verify: async () => ({ ok: true, skipped: false, results: [] }),
         opencode: async (opts) => {
-          if (opts.title.startsWith('DuoFlow refine-ask')) {
+          if (opts.title.startsWith('SuperOrch refine-ask')) {
             return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow implement') {
+          if (opts.title === 'SuperOrch implement') {
             fs.appendFileSync(path.join(dir, 'app.js'), 'export const impl = 1;\n', 'utf8');
             return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow self-review (fresh)') {
+          if (opts.title === 'SuperOrch self-review (fresh)') {
             // Leave a stale review file right before audit_1 starts.
             fs.writeFileSync(
               path.join(dir, '.ai', 'review-1.md'),
@@ -2677,7 +2677,7 @@ test('pipeline: audit fail-closed verdict, stale review cleanup, and protected .
             );
             return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow fix-1') {
+          if (opts.title === 'SuperOrch fix-1') {
             fs.appendFileSync(path.join(dir, 'app.js'), '// fix1\n', 'utf8');
             fs.writeFileSync(
               path.join(dir, '.ai', 'review-1.md'),
@@ -2687,11 +2687,11 @@ test('pipeline: audit fail-closed verdict, stale review cleanup, and protected .
             fs.appendFileSync(path.join(dir, '.ai', 'plan.md'), '\nTAMPERED_PLAN\n', 'utf8');
             return { sessionId: 's_fix1', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow fix-2 (final)') {
+          if (opts.title === 'SuperOrch fix-2 (final)') {
             fs.appendFileSync(path.join(dir, 'app.js'), '// fix2\n', 'utf8');
             return { sessionId: 's_fix2', text: 'fixed final', durationSec: 1, usage: { total_tokens: 1 } };
           }
-          if (opts.title === 'DuoFlow report') {
+          if (opts.title === 'SuperOrch report') {
             return { sessionId: 's_report', text: '# Report\n', durationSec: 1, usage: { total_tokens: 1 } };
           }
           throw new Error(`Unexpected opencode call: ${opts.title}`);
@@ -2778,7 +2778,7 @@ test('audit/review prompts declare output contract, evidence format, and protect
 });
 
 test('verify suite clears stale verify-error.log on a passing run', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-verify-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'superorch-verify-'));
   try {
     fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
     const errLog = path.join(dir, '.ai', 'verify-error.log');
@@ -2851,17 +2851,17 @@ test('pipeline: audit needs_human pauses cleanly and --resume re-runs audit afte
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const impl = 1;\n', 'utf8');
           return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow self-review (fresh)') {
+        if (opts.title === 'SuperOrch self-review (fresh)') {
           return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow report') {
+        if (opts.title === 'SuperOrch report') {
           return { sessionId: 's_report', text: '# Report\n', durationSec: 1, usage: { total_tokens: 1 } };
         }
         throw new Error(`Unexpected opencode call: ${opts.title}`);
@@ -2945,7 +2945,7 @@ test('pipeline: audit needs_human pauses cleanly and --resume re-runs audit afte
 });
 
 test('review loop P0/P1: contradictory APPROVE upgrades fail-closed, fenced VERDICT ignored, and finding IDs validated', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-review-p0-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'superorch-review-p0-'));
   try {
     const reviewPath = path.join(dir, 'review-1.md');
     const reviewMd = [
@@ -3079,14 +3079,14 @@ test('pipeline: audit needs_human captures manual user edits on --resume and pre
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const v = 1;\n', 'utf8');
           return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow self-review (fresh)') {
+        if (opts.title === 'SuperOrch self-review (fresh)') {
           return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
         }
         return { sessionId: 's_rep', text: '# Report\n', durationSec: 1, usage: { total_tokens: 1 } };
@@ -3170,30 +3170,30 @@ test('pipeline: fix_1 replan forces audit_2 and maxAuditRounds=3 + strictAudit g
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DuoFlow refine-ask')) {
+        if (opts.title.startsWith('SuperOrch refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow implement') {
+        if (opts.title === 'SuperOrch implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const x = 1;\n', 'utf8');
           return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow self-review (fresh)') {
+        if (opts.title === 'SuperOrch self-review (fresh)') {
           return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow fix-1') {
+        if (opts.title === 'SuperOrch fix-1') {
           fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Conflict with plan\n', 'utf8');
           return { sessionId: 's_fix1', text: 'NEED_REPLAN', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title.startsWith('DuoFlow replan-resume #1 (fix_1)')) {
+        if (opts.title.startsWith('SuperOrch replan-resume #1 (fix_1)')) {
           sawFix1ContractInResume = opts.prompt.includes('fix-1-response.md') && opts.prompt.includes('review-1.md');
           fs.appendFileSync(path.join(dir, 'app.js'), '// fix1 after replan\n', 'utf8');
           return { sessionId: 's_fix1b', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow fix-2 (final)') {
+        if (opts.title === 'SuperOrch fix-2 (final)') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// fix2\n', 'utf8');
           return { sessionId: 's_fix2', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
         }
-        if (opts.title === 'DuoFlow fix-3 (final)') {
+        if (opts.title === 'SuperOrch fix-3 (final)') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// fix3\n', 'utf8');
           return { sessionId: 's_fix3', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
         }
@@ -3289,12 +3289,12 @@ test('pipeline: report source-edit guard fails fast and replan does not burn bud
             logger,
             verify: async () => ({ ok: true, skipped: false, results: [] }),
             opencode: async (opts) => {
-              if (opts.title.startsWith('DuoFlow refine-ask')) return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
-              if (opts.title === 'DuoFlow implement') {
+              if (opts.title.startsWith('SuperOrch refine-ask')) return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+              if (opts.title === 'SuperOrch implement') {
                 fs.appendFileSync(path.join(dir1, 'app.js'), 'export const a = 1;\n', 'utf8');
                 return { sessionId: 's_i', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
               }
-              if (opts.title === 'DuoFlow self-review (fresh)') return { sessionId: 's_s', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+              if (opts.title === 'SuperOrch self-review (fresh)') return { sessionId: 's_s', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
               fs.appendFileSync(path.join(dir1, 'app.js'), '// BAD REPORT EDIT\n', 'utf8');
               return { sessionId: 's_rp', text: '# R\n', durationSec: 1, usage: { total_tokens: 1 } };
             },
@@ -3333,7 +3333,7 @@ test('pipeline: report source-edit guard fails fast and replan does not burn bud
             logger,
             verify: async () => ({ ok: true, skipped: false, results: [] }),
             opencode: async (opts) => {
-              if (opts.title.startsWith('DuoFlow refine-ask')) return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+              if (opts.title.startsWith('SuperOrch refine-ask')) return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
               return { sessionId: 's_i', text: 'NEED_REPLAN', durationSec: 1, usage: { total_tokens: 1 } };
             },
             agy: async () => {

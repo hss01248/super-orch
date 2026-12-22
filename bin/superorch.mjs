@@ -46,7 +46,7 @@ function parseArgs(argv) {
     reportDir: undefined,
     slug: undefined,
     verbose: undefined,
-    title: 'DuoFlow',
+    title: 'SuperOrch',
   };
 
   const positionals = [];
@@ -97,17 +97,17 @@ function parseArgs(argv) {
 
 function printHelp() {
   console.log(`
-DuoFlow - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for Orca
+SuperOrch - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for Orca
 
 USAGE
-  duoflow                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
-  duoflow --from-plan            Run full autonomous loop starting from existing .ai/plan.md
-  duoflow --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
-  duoflow --resume               Resume from last .ai/state.json checkpoint
-  duoflow --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
-  duoflow --init-plan            Scaffold a standard .ai/plan.md state-machine template
-  duoflow --status               Show current .ai/state.json progress and live step/token stats
-  duoflow --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
+  superorch                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
+  superorch --from-plan            Run full autonomous loop starting from existing .ai/plan.md
+  superorch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
+  superorch --resume               Resume from last .ai/state.json checkpoint
+  superorch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
+  superorch --init-plan            Scaffold a standard .ai/plan.md state-machine template
+  superorch --status               Show current .ai/state.json progress and live step/token stats
+  superorch --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
@@ -121,7 +121,7 @@ OPTIONS
   --max-retries <n>               Max automatic retries on retryable transient/timeout errors (default: 2)
   --step-timeout <seconds>        Hard max duration per model step in seconds (default: 2700)
   --idle-timeout <seconds>        Stall timeout with zero output in seconds (default: 300)
-  --keep-wip                      Keep temporary duoflow-wip commits instead of soft-resetting
+  --keep-wip                      Keep temporary superorch-wip commits instead of soft-resetting
   --max-audit-rounds <n>          Max Neo audit rounds, 1..3 (default: 2; round 3 only when blocking remains)
   --strict-audit                  Pause as needs_human if final audit still has blocking > 0 without re-audit
   --force-audit-2                 Always run Neo Audit 2 even when Audit 1 returns APPROVE
@@ -152,7 +152,7 @@ function buildSpawnCommand(argv) {
     }
     filtered.push(argv[i]);
   }
-  return ['duoflow', ...filtered.map(quoteForShell)].join(' ');
+  return ['superorch', ...filtered.map(quoteForShell)].join(' ');
 }
 
 async function main() {
@@ -180,7 +180,7 @@ async function main() {
   if (opts.stats) {
     const historical = collectArchiveStats(cwd);
     if (historical.runs.length === 0) {
-      console.log('No archived DuoFlow runs found under .ai/archive/.');
+      console.log('No archived SuperOrch runs found under .ai/archive/.');
       return;
     }
     console.log(renderHistoricalStats(historical));
@@ -218,7 +218,7 @@ async function main() {
     const stats = computeRunStats(state);
     if (stats.calls.length > 0) {
       console.log('');
-      console.log(renderStatsTables(stats, { title: 'DuoFlow 当前进度统计' }));
+      console.log(renderStatsTables(stats, { title: 'SuperOrch 当前进度统计' }));
     }
     return;
   }
@@ -252,7 +252,7 @@ async function main() {
     const command = buildSpawnCommand(argv);
     const res = orca.spawnManagedTerminal({ title: opts.title, command });
     orca.setWorktreeStatus({
-      comment: 'DuoFlow 已在托管终端启动...',
+      comment: 'SuperOrch 已在托管终端启动...',
       workspaceStatus: 'in-progress',
     });
     console.log(JSON.stringify({ spawned: true, command, terminal: res?.result || res }, null, 2));
@@ -268,34 +268,34 @@ async function main() {
     const baseName = st?.originalDisplayName ? stripStatusPrefix(st.originalDisplayName) : '';
     orca.setWorktreeStatus({
       displayName: baseName ? `⏸️ ${baseName}` : undefined,
-      comment: '⏸️ DuoFlow 已手动暂停 · 运行 duoflow --resume 续跑',
+      comment: '⏸️ SuperOrch 已手动暂停 · 运行 superorch --resume 续跑',
       workspaceStatus: 'in-progress',
     });
-    orca.renameCurrentTerminal('⏸️ DuoFlow');
+    orca.renameCurrentTerminal('⏸️ SuperOrch');
     process.exit(130);
   };
   process.once('SIGINT', handleManualInterrupt);
 
-  // Interactive grill-me -> auto-handoff mode (when invoked as bare `duoflow`)
+  // Interactive grill-me -> auto-handoff mode (when invoked as bare `superorch`)
   let mode = 'from-plan';
   if (opts.resume) {
     mode = 'resume';
   } else if (opts.fromPlan) {
     const planPath = path.join(cwd, '.ai', 'plan.md');
     if (!fs.existsSync(planPath)) {
-      throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `duoflow --init-plan` or align in chat first.');
+      throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `superorch --init-plan` or align in chat first.');
     }
     mode = 'from-plan';
   } else if (opts.task) {
     mode = 'task';
   } else {
-    // Bare `duoflow`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
+    // Bare `superorch`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
     ensureAiDir(cwd);
     const planPath = path.join(cwd, '.ai', 'plan.md');
     const prevMtime = fs.existsSync(planPath) ? fs.statSync(planPath).mtimeMs : 0;
-    logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start DuoFlow.');
+    logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start SuperOrch.');
     orca.setWorktreeStatus({
-      comment: 'DuoFlow [阶段A] agy grill-me 需求对齐中...',
+      comment: 'SuperOrch [阶段A] agy grill-me 需求对齐中...',
       workspaceStatus: 'in-progress',
     });
 
@@ -332,6 +332,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`\n[DuoFlow Error] ${err.message}`);
+  console.error(`\n[SuperOrch Error] ${err.message}`);
   process.exitCode = 1;
 });
