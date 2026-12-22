@@ -222,11 +222,21 @@ duoflow --init-plan
 - **严格早锁与非阻塞自动默认**：早锁须满足真实 `Locked Plan`、就绪的 `Verify Commands`（兼容 `--no-verify` / `--verify` 与显式 `none`）、Q&A 无未解决顶层条目；若本轮仅含非阻塞建议（`blocking_count === 0`）且计划已就绪，自动标 `[AUTO-DEFAULT]` 并提前锁定跳过 Neo。
 - **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `duoflow --resume` 续跑。
 
+### Review 阶段护栏
+
+- **`cp0` 基线与 `self_review` 零改动快跳过**：`implement` 通过校验后先打临时基线 `cp0`；独立新会话 `self_review` 若相对 `cp0` 无业务代码变动，自动跳过重复 `verify` 并直接复用 `cp0` 作为 `cp1`；若有改动则复跑校验且可安全回滚至 `cp0`。
+- **0ms Pre-Audit 确定性体检**：导出 `review-N.diff` 时自动在 `# Diff Context` 中注入 Verify 实况、Scope Drift（对比 `## Scope & Files`）、`startedDirty` 提醒、新增行坏味提示（`TODO/FIXME/debugger/console.log`）以及上轮漏答的 blocking ID。
+- **分文件优先级预算 Diff 与二进制安全**：未跟踪二进制文件仅输出字节大小摘要；超 `maxDiffChars` 时按 **核心源码 > 测试 > 文档/配置/Fixture** 排序并做单文件软上限截断，避免大 fixture/测试文件饿死核心源码 diff（支持 `.ai/flow.json` 的 `diffExcludes` 扩展排除列表）。
+- **稳定 Finding ID 与强一致性 Fail-Closed**：`review-1.md` 使用 `B1/R1`、`review-2/3.md` 使用 `B2-1/R2-1`；`extractVerdictFromReviewText` 忽略代码块内伪指令；`blocking_count > 0` 或报告正文含 `[blocking]` 时一律强制升级为 `RE_REVIEW`；`fix_N` 完成后校验 `.ai/fix-N-response.md` 是否覆盖全部 `B*` ID。
+- **全链路护栏与人工续跑**：`audit`、`replan`、`report` 均校验业务源码指纹，`self_review`/`fix_N`/`report` 均按阶段保护 `.ai/` 输入文件；`audit` 触发 `needs_human` 后用户可直接手改代码或改 `plan.md` 再 `duoflow --resume`（自动捕获新检查点防误回滚）；`replan` 失败或越界不消耗 `maxReplans` 额度并还原 `plan.md`。
+- **可选 3 轮审修与严格终态门控**：`--max-audit-rounds 3` 仅在二审仍留 `blocking > 0` 或 `fix_2` 触发 `replan` 时追加增量 `audit_3` + `fix_3`；`--strict-audit` 在末轮仍留 `blocking > 0` 且终修后无复审时暂停为 `needs_human` 亮红点。
+
 ### 耗时与 Token 统计口径
 
 - **按实际调用记账**：`state.calls[]` 明细记录每次模型调用（含 `verify-fix`、瞬态重试、Replan 恢复）与本地校验耗时，按实际模型 ID 分账；
 - **四类 Token 分开列**：新输入 `input_tokens`、缓存命中 `cache_read_tokens`、输出 `output_tokens`、思考 `thinking_tokens`，避免把缓存命中混入新输入误判成本；
 - **三处呈现**：终端每步收尾单行 + 结束时 Unicode 看板表；`.ai/summary.md` 与 `docs/dev-reports/` 正式报告附录的确定性 Markdown 表格；`duoflow --status` / `duoflow --stats` 随时回查（旧版 `state.json` 无 `calls[]` 时自动从 `steps` 兼容折算）。
+- **Review 效能度量**：`state.reviewMetrics` 与 `duoflow --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 还原 / Diff 截断）；`duoflow --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning` 与 `reviewMetrics`。
 
 ---
 
@@ -248,6 +258,9 @@ duoflow --init-plan
   "maxRefineRounds": 2,
   "maxVerifyRetries": 2,
   "maxReplans": 1,
+  "maxAuditRounds": 2,
+  "strictAudit": false,
+  "diffExcludes": [],
   "verify": ["npm run typecheck", "npm test"],
   "reportDir": "docs/dev-reports",
   "report": true,
