@@ -1,4 +1,4 @@
-# SuperOrch
+# Super-Orch
 
 > **Cross-provider deterministic dual-model AI coding orchestrator for Orca** — pair a frontier planner/auditor (e.g. Antigravity Neo) with a fast coder (e.g. OpenCode DeepSeek 4.1 Flash) via verify circuit breakers, bounded git-rollback replans, independent fresh-session reviews, and automatic dev reports.
 
@@ -16,11 +16,11 @@
 [阶段 A：人机交互对齐 — Orca GUI Chat (Antigravity Neo)]
   1. 在目标 Worktree 中打开 Antigravity (Neo) 对话
   2. 运行 `/grill-me`（强制调用 Orca 交互式点选卡片，推荐项置顶）把需求、边界与验证标准聊透
-  3. 输入 `/superorch`：
+  3. 输入 `/super-orch`：
      - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers` 与 `## Verify Commands`）
-     - 执行 `superorch --from-plan --spawn`
-     - 通过 `orca terminal create` 在当前 Worktree 内新建托管终端 Tab "SuperOrch" 异步启动
-     - Chat 瞬间返回（零超时），你可立刻切走干别的，或开多个 Worktree 并行跑别的 `/superorch`
+     - 执行 `super-orch --from-plan --spawn`
+     - 通过 `orca terminal create` 在当前 Worktree 内新建托管终端 Tab "Super-Orch" 异步启动
+     - Chat 瞬间返回（零超时），你可立刻切走干别的，或开多个 Worktree 并行跑别的 `/super-orch`
         │
         ▼
 [阶段 B：全自动确定性状态机 — Orca 托管终端 (Node.js Harness)]
@@ -54,7 +54,7 @@
                           写入 `.ai/review-1.md`（稳定 Finding ID `B1/R1` + `[blocking]`/`[recommended]` + `path:line`）并输出强一致性裁决：
                               `{ verdict: "APPROVE" | "RE_REVIEW", blocking_count, action_items_count, needs_human }`
                           ├─ 强一致性 fail-closed：忽略代码块内伪指令；`blocking_count > 0` 或报告内含 `[blocking]` 必升级为 `RE_REVIEW`
-                          ├─ needs_human: true → 暂停亮红点，兼容用户直接手改代码或改 `plan.md` 后 `superorch --resume`（自动捕获新检查点防误回滚）
+                          ├─ needs_human: true → 暂停亮红点，兼容用户直接手改代码或改 `plan.md` 后 `super-orch --resume`（自动捕获新检查点防误回滚）
                           ├─ 零待修项：直接跳过 `fix_1` 与后续审计
                           └─ 有待修项：DeepSeek 按 ID 修复（产出 `.ai/fix-1-response.md`；校验缺失 `B*` ID 提醒二审）→ 校验 → 打 `checkpoint-2`
         │
@@ -66,7 +66,7 @@
         │
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]
-  - 默认执行 `git reset --soft <baseCommit>`，合并临时 `superorch-wip` commits 留下干净工作区 diff
+  - 默认执行 `git reset --soft <baseCommit>`，合并临时 `super-orch-wip` commits 留下干净工作区 diff
   - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`
   - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git）
   - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录），并在正式报告末尾自动追加确定性统计附录
@@ -80,7 +80,7 @@
 
 早期固定状态机最大的短板是**偏刚性**：如果 `Locked Plan` 的某个前提与真实代码矛盾，执行模型连修 2 次编译失败后就只能直接熔断停机喊人。
 
-参考 Google Antigravity Orchestrator 的回弹机制，SuperOrch 实现了**带硬护栏的受控动态重规划**：
+参考 Google Antigravity Orchestrator 的回弹机制，Super-Orch 实现了**带硬护栏的受控动态重规划**：
 
 1. **双通道触发**：
    - **被动触发**：本地校验连续失败耗尽同会话自修次数（默认 2 次）；
@@ -98,7 +98,7 @@
 
 ## 三、文档与过程产物的三层管理
 
-为了做到**既不污染业务仓库、又不丢失决策上下文、还能沉淀高质量工程资产**，SuperOrch 将产出分为三层：
+为了做到**既不污染业务仓库、又不丢失决策上下文、还能沉淀高质量工程资产**，Super-Orch 将产出分为三层：
 
 | 层级 | 内容 | 位置 | 是否进 Git | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -115,13 +115,13 @@
 
 ---
 
-## 四、深度对比：SuperOrch vs. Orca 原生编排 vs. Antigravity Orchestrator
+## 四、深度对比：Super-Orch vs. Orca 原生编排 vs. Antigravity Orchestrator
 
-### 1. SuperOrch vs. Orca 原生 `orchestration`（Coordinator + Workers）
+### 1. Super-Orch vs. Orca 原生 `orchestration`（Coordinator + Workers）
 
 Orca 原生支持由当前 Antigravity (Neo) Chat 当 Coordinator，通过 `orca orchestration worker-start --agent opencode2` 拉起 OpenCode Worker 并用事件唤醒驱动多轮交互。两者定位对比如下：
 
-| 维度 | SuperOrch（确定性 Harness + Orca 托管终端） | Orca 原生 `orchestration`（纯多 Agent 编排） |
+| 维度 | Super-Orch（确定性 Harness + Orca 托管终端） | Orca 原生 `orchestration`（纯多 Agent 编排） |
 | :--- | :--- | :--- |
 | **流程确定性** | **100%**（代码硬控制循环次数、熔断、重规划上限、断点续跑） | 中（依赖 Skill/Prompt 约束，长对话偶发跳步） |
 | **Token 成本** | **最低**（Neo 每步都是独立短上下文，只读 `plan.md` + 增量 `diff`） | 偏高（Coordinator 带着全流程历史上下文持续膨胀） |
@@ -129,17 +129,17 @@ Orca 原生支持由当前 Antigravity (Neo) Chat 当 Coordinator，通过 `orca
 | **多 Worktree 并行** | **极稳**（每个 Worktree 独立黑盒 + 独立终端 Tab，互不干扰） | 良好（多套 Coordinator 长对话并行较吃上下文） |
 | **适用场景** | **标准化高频全自动流水线（主力推荐）** | 高度探索性任务、需要人中途频繁插手微调 |
 
-### 2. SuperOrch vs. Google Antigravity 原生 Orchestrator
+### 2. Super-Orch vs. Google Antigravity 原生 Orchestrator
 
 根据 Google Antigravity 官方文档（已核对原文：[Models & Orchestrator](https://antigravity.google/docs/models.md)、[Choosing an Agent Pattern](https://antigravity.google/docs/learn/choosing-an-agent-pattern.md)），Antigravity 的 **Orchestrator** 是在**单个对话内**配对 Planner（如 Gemini 4 Neon / Carbon / Claude Opus 5.5）与 Executor（如 Gemini 4 Hydrogen / Neon / Claude Sonnet 5.5），共享热上下文，在单次回复内动态交接并在 Executor 遇阻或校验失败 2 次时自动切回 Planner 修订计划。
 
-| 对比维度 | SuperOrch（自建 Harness） | Antigravity Orchestrator（官方原生） |
+| 对比维度 | Super-Orch（自建 Harness） | Antigravity Orchestrator（官方原生） |
 | :--- | :--- | :--- |
 | **模型组合与成本结构** | **跨厂商/跨额度池套利 + 异构互补**：70%~80% 高吞吐编码/修复/自审卸载给 OpenCode DeepSeek 4.1 Flash，极少量架构定稿与审计才花 Neo 额度；且**不同模型家族互审**盲区更少 | **全吃 Antigravity 同一套套餐额度**：仅限内置模型配对（Enterprise 锁死 Carbon + Hydrogen），无法接入外部 OpenCode Go / DeepSeek 额度 |
 | **执行速度与冷启动** | **偏慢**：每步独立拉进程（`opencode --standalone` 冷启动加载插件与 MCP 约 5~6s），小任务也需 3~4 分钟 | **极快且丝滑**：共享同一运行时热上下文、高 Prompt Cache 命中率、零进程冷启动 |
 | **遇阻自适应能力** | **受控动态重规划（Bounded Replan）**：支持被动校验失败升级与主动 `NEED_REPLAN` 举手，Neo 三路裁决（`PATCH_PLAN` / Git 零残渣 `ROLLBACK_AND_REPLAN` / `ABORT_TO_HUMAN`）；默认上限 1 次，超限果断熔断 | **极强**：单会话内遇阻或校验失败 2 次原地无缝切回 Planner 审视现场并动态修改计划，适合多轮试探 |
 | **独立审查与防幻觉** | **极强**：Step 4 强制零历史新会话审 `self.diff`，Step 5/6 让 Neo 脱离编码过程、基于纯 Git 增量 Diff + `--json-schema` 强制裁决，彻底消除上下文惯性 | **偏弱**：Planner 与 Executor 共享同一长对话记忆，自带确认偏差；官方也建议若需多轮对抗挑刺复验，应改用 `/boost` |
-| **确定性与断点续跑** | **100% 确定性**：硬编码校验熔断、Git Checkpoint、`.ai/state.json` 断点续跑（`superorch --resume`） | 概率性；无外部状态机级断点与标准化过程归档 |
+| **确定性与断点续跑** | **100% 确定性**：硬编码校验熔断、Git Checkpoint、`.ai/state.json` 断点续跑（`super-orch --resume`） | 概率性；无外部状态机级断点与标准化过程归档 |
 | **工程交付物沉淀** | **自动沉淀**：默认输出去噪版 `docs/dev-reports/` 正式报告、`.ai/archive/` 过程快照、Token 账单与 Orca 侧边栏状态同步 | 无标准报告/归档，需自行从聊天记录整理 |
 | **中途人机插话** | 偏向“前半段 `/grill-me` 聊透，后半段全自动挂机”，适合多 Worktree 并行 | 偏向“边做边聊”，Executor 干活时随时插话即可回传 Planner 调向 |
 | **维护成本** | 需轻度维护（上游 `agy` / `opencode` 若变更 CLI 参数或 JSON 结构需微调 `src/runners/`） | **零维护**（官方原生升级） |
@@ -150,7 +150,7 @@ Orca 原生支持由当前 Antigravity (Neo) Chat 当 Coordinator，通过 `orca
 | :--- | :--- | :--- |
 | 改文档、小修补、单文件小改动 | **Antigravity 单模型（Hydrogen / Neon）** | 最快、最省事 |
 | 常规跨文件开发、探索性改动、需要中途频繁插话微调 | **Antigravity Orchestrator（Neon + Hydrogen）** | 热上下文切换极快、丝滑、零维护 |
-| 复杂需求、深层 Bug、性能优化、想省 Neo 额度、需要严格异构双审 + 自动沉淀 `docs/dev-reports/`、或在 Orca 开多 Worktree 挂机并行 | **`/grill-me` + `/superorch`** | 异构独立审计 + 校验熔断 + 受控重规划 + 断点续跑 + 自动报告归档 + 侧边栏红点提醒 |
+| 复杂需求、深层 Bug、性能优化、想省 Neo 额度、需要严格异构双审 + 自动沉淀 `docs/dev-reports/`、或在 Orca 开多 Worktree 挂机并行 | **`/grill-me` + `/super-orch`** | 异构独立审计 + 校验熔断 + 受控重规划 + 断点续跑 + 自动报告归档 + 侧边栏红点提醒 |
 | 极难定位的偶发疑难 Bug（且不计 Antigravity 额度消耗） | **Antigravity `/boost`** | 官方原生多轮挑战-验证专精模式 |
 
 ---
@@ -161,10 +161,10 @@ Orca 原生支持由当前 Antigravity (Neo) Chat 当 Coordinator，通过 `orca
 - **一键安装**：
 
 ```powershell
-# 1. 注册全局 superorch 命令
+# 1. 注册全局 super-orch 命令
 npm link
 
-# 2. 安装全局 /superorch Skill（自动同步至 ~/.agents/skills/ 与 ~/.gemini/config/skills/）
+# 2. 安装全局 /super-orch Skill（自动同步至 ~/.agents/skills/ 与 ~/.gemini/config/skills/）
 npm run install-skill
 
 # 3. 运行单元测试验证环境
@@ -181,37 +181,37 @@ npm test
 
 1. 在 Orca 里新建或切到目标 Worktree，打开 **Antigravity (Neo)** 对话；
 2. 输入 `/grill-me`（通过交互选择卡片把需求、边界条件和验证命令聊透）；
-3. 聊完直接输入 `/superorch` —— Neo 会自动写入 `.ai/plan.md` 并执行 `superorch --from-plan --spawn`，在当前 Worktree 自动打开名为 `SuperOrch` 的托管终端 Tab 异步跑完全程；
+3. 聊完直接输入 `/super-orch` —— Neo 会自动写入 `.ai/plan.md` 并执行 `super-orch --from-plan --spawn`，在当前 Worktree 自动打开名为 `Super-Orch` 的托管终端 Tab 异步跑完全程；
 4. 你可以立刻切去别的 Worktree 并行启动下一个任务，盯左侧边栏进度条，亮未读红点时回来验 `docs/dev-reports/` 与 `git diff` 即可。
 
-> 也可以直接一步输入 `/superorch 你的需求`：如果需求还不清晰，Skill 会让 Neo 先弹卡片把关键点问清，再自动写 `.ai/plan.md` 并启动后半段。
+> 也可以直接一步输入 `/super-orch 你的需求`：如果需求还不清晰，Skill 会让 Neo 先弹卡片把关键点问清，再自动写 `.ai/plan.md` 并启动后半段。
 
 ### 方式 2：Orca 终端命令行
 
 ```powershell
 # 交互一条龙：自动拉起 agy -i 做 grill-me，写入 .ai/plan.md 后退出 agy 自动接管后半段
-superorch
+super-orch
 
 # 已有 .ai/plan.md，直接跑全自动闭环
-superorch --from-plan
+super-orch --from-plan
 
 # 在当前 Orca Worktree 新开托管终端 Tab 异步运行（不阻塞当前终端/Chat）
-superorch --from-plan --spawn
+super-orch --from-plan --spawn
 
 # 一句话需求全自动（跳过人工对齐，由 Neo 先写 .ai/plan.md）
-superorch --task "优化图片列表滚动时的内存抖动问题并补充单测"
+super-orch --task "优化图片列表滚动时的内存抖动问题并补充单测"
 
 # 中途因网络中断或校验熔断停机后，从 .ai/state.json 断点原位续跑（已完成步骤自动跳过）
-superorch --resume
+super-orch --resume
 
 # 查看当前 Worktree 进度、断点状态与当前步骤/分模型 Token 统计
-superorch --status
+super-orch --status
 
 # 汇总当前仓库 .ai/archive/*/state.json 中历次任务的分模型耗时与 Token 总量
-superorch --stats
+super-orch --stats
 
 # 生成标准 .ai/plan.md 空白模板
-superorch --init-plan
+super-orch --init-plan
 ```
 
 ### 断点续跑与恢复语义（`--resume`）
@@ -231,7 +231,7 @@ superorch --init-plan
 - **单数据源（DeepSeek 只读 JSON → Harness 写入）**：DeepSeek 在 `refine-ask` 阶段完全只读，只返回结构化 JSON（`no_questions / question_count / blocking_count / questions[]`），由 Harness 确定性地分配不冲突 `Q<n>` ID、去重并写入 `## Open Questions (Q&A)`；同时保留旧版 `NO_QUESTIONS` 文本回退与 Q&A-only 越界恢复兜底。
 - **按 `mode` 区分力度 + Round 2 续接**：`--from-plan` 聚焦可执行性核验（路径/签名/调用方/校验命令），`--task` 做更全面的方案挑战；Round 2 优先续接 Round 1 的 `coderRefine` 会话并附带 `.ai/refine-plan.diff`。
 - **严格早锁与非阻塞自动默认**：早锁须满足真实 `Locked Plan`、就绪的 `Verify Commands`（兼容 `--no-verify` / `--verify` 与显式 `none`）、Q&A 无未解决顶层条目；若本轮仅含非阻塞建议（`blocking_count === 0`）且计划已就绪，自动标 `[AUTO-DEFAULT]` 并提前锁定跳过 Neo。
-- **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `superorch --resume` 续跑。
+- **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `super-orch --resume` 续跑。
 
 ### Review 阶段护栏
 
@@ -239,15 +239,15 @@ superorch --init-plan
 - **0ms Pre-Audit 确定性体检**：导出 `review-N.diff` 时自动在 `# Diff Context` 中注入 Verify 实况、Scope Drift（对比 `## Scope & Files`）、`startedDirty` 提醒、新增行坏味提示（`TODO/FIXME/debugger/console.log`）以及上轮漏答的 blocking ID。
 - **分文件优先级预算 Diff 与二进制安全**：未跟踪二进制文件仅输出字节大小摘要；超 `maxDiffChars` 时按 **核心源码 > 测试 > 文档/配置/Fixture** 排序并做单文件软上限截断，避免大 fixture/测试文件饿死核心源码 diff（支持 `.ai/flow.json` 的 `diffExcludes` 扩展排除列表）。
 - **稳定 Finding ID 与强一致性 Fail-Closed**：`review-1.md` 使用 `B1/R1`、`review-2/3.md` 使用 `B2-1/R2-1`；`extractVerdictFromReviewText` 忽略代码块内伪指令；`blocking_count > 0` 或报告正文含 `[blocking]` 时一律强制升级为 `RE_REVIEW`；`fix_N` 完成后校验 `.ai/fix-N-response.md` 是否覆盖全部 `B*` ID。
-- **全链路护栏与人工续跑**：`audit`、`replan`、`report` 均校验业务源码指纹，`self_review`/`fix_N`/`report` 均按阶段保护 `.ai/` 输入文件；`audit` 触发 `needs_human` 后用户可直接手改代码或改 `plan.md` 再 `superorch --resume`（自动捕获新检查点防误回滚）；`replan` 失败或越界不消耗 `maxReplans` 额度并还原 `plan.md`。
+- **全链路护栏与人工续跑**：`audit`、`replan`、`report` 均校验业务源码指纹，`self_review`/`fix_N`/`report` 均按阶段保护 `.ai/` 输入文件；`audit` 触发 `needs_human` 后用户可直接手改代码或改 `plan.md` 再 `super-orch --resume`（自动捕获新检查点防误回滚）；`replan` 失败或越界不消耗 `maxReplans` 额度并还原 `plan.md`。
 - **可选 3 轮审修与严格终态门控**：`--max-audit-rounds 3` 仅在二审仍留 `blocking > 0` 或 `fix_2` 触发 `replan` 时追加增量 `audit_3` + `fix_3`；`--strict-audit` 在末轮仍留 `blocking > 0` 且终修后无复审时暂停为 `needs_human` 亮红点，人工修复后 `--resume` 会重新打开该轮审计 + 修复步骤重审（`auditNeedsHuman.kind = strict_audit_gate`）。
 
 ### 耗时与 Token 统计口径
 
 - **按实际调用记账**：`state.calls[]` 明细记录每次模型调用（含 `verify-fix`、瞬态重试、Replan 恢复）与本地校验耗时，按实际模型 ID 分账；
 - **四类 Token 分开列**：新输入 `input_tokens`、缓存命中 `cache_read_tokens`、输出 `output_tokens`、思考 `thinking_tokens`，避免把缓存命中混入新输入误判成本；
-- **三处呈现**：终端每步收尾单行 + 结束时 Unicode 看板表；`.ai/summary.md` 与 `docs/dev-reports/` 正式报告附录的确定性 Markdown 表格；`superorch --status` / `superorch --stats` 随时回查（旧版 `state.json` 无 `calls[]` 时自动从 `steps` 兼容折算）。
-- **Review 效能度量**：`state.reviewMetrics` 与 `superorch --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 还原 / Diff 截断）；`superorch --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning` 与 `reviewMetrics`。
+- **三处呈现**：终端每步收尾单行 + 结束时 Unicode 看板表；`.ai/summary.md` 与 `docs/dev-reports/` 正式报告附录的确定性 Markdown 表格；`super-orch --status` / `super-orch --stats` 随时回查（旧版 `state.json` 无 `calls[]` 时自动从 `steps` 兼容折算）。
+- **Review 效能度量**：`state.reviewMetrics` 与 `super-orch --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 还原 / Diff 截断）；`super-orch --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning` 与 `reviewMetrics`。
 
 ---
 
@@ -328,7 +328,7 @@ superorch --init-plan
 | `--no-strict-audit` | - | 显式关闭 `strictAudit`（覆盖保存快照 / flow.json） |
 | `--force-audit-2` | `false` | 即使 Audit 1 为 `APPROVE` 也强制执行 Neo Audit 2 |
 | `--no-force-audit-2` | - | 显式关闭 `forceAudit2`（覆盖保存快照 / flow.json） |
-| `--keep-wip` | `false` | 保留临时 `superorch-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
+| `--keep-wip` | `false` | 保留临时 `super-orch-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
 
 ---
@@ -336,8 +336,8 @@ superorch --init-plan
 ## 八、仓库结构与 Windows 工程细节
 
 ```text
-superorch/
-├── bin/superorch.mjs           # 全局 CLI 入口与参数解析
+super-orch/
+├── bin/super-orch.mjs           # 全局 CLI 入口与参数解析
 ├── src/
 │   ├── pipeline.mjs          # 6 阶段确定性状态机 + Bounded Replan + 收尾归档
 │   ├── config.mjs            # 默认值 + .ai/flow.json + CLI 合并
@@ -353,9 +353,9 @@ superorch/
 │       ├── agy.mjs           # 封装 agy.exe（stream-json 实时流式输出、无 BOM --json-schema、-p、-i）
 │       ├── opencode.mjs      # 直调原生 opencode.exe（关 stdin 防挂起、NDJSON 实时解析）
 │       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
-├── skill/superorch/SKILL.md    # Orca GUI /superorch 交接技能
+├── skill/super-orch/SKILL.md    # Orca GUI /super-orch 交接技能
 ├── scripts/install-skill.mjs # 安装全局技能脚本
-├── test/superorch.test.mjs     # 51 项全路径单元测试（node:test，零外部依赖）
+├── test/super-orch.test.mjs     # 51 项全路径单元测试（node:test，零外部依赖）
 └── LICENSE                   # MIT License
 ```
 
@@ -364,4 +364,4 @@ superorch/
 - **绕过 `opencode.ps1` 管道挂起**：Windows 下直接解析并 `spawn` 原生 `opencode.exe` 且关闭 `stdin`（`stdio: ['ignore', 'pipe', 'pipe']`），彻底避免 PowerShell shim 的 stdin 死等与引号转义问题。
 - **隔离 `.ai/` 避免 `git add` 冲突**：自动写入仓库 `.git/info/exclude`，打 WIP checkpoint 时显式排除 `.ai/`，收尾默认 `git reset --soft`，且在 `ROLLBACK_AND_REPLAN` 时使用 `git clean -fd -e .ai`（绝不传 `-x`），确保 `.ai/` 过程文件与归档永不误删。
 - **双超时 + 进程树清理 + 会话续接**：用 `idleTimeoutMs`（默认 5m）抓真卡死、用 `stepTimeoutMs`（默认 45m）防误杀大任务；超时时及收到 `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK` 时在 Windows 用 `taskkill /pid <pid> /T /F` 彻底清子进程树（verify 命令超时同样清理整棵进程树）；首条 NDJSON 即落盘 `sessionID`，瞬态中断或超时后最多自动重试 2 次并优先续聊原会话（连续静默卡死第 2 次切换全新会话脱困；保存的会话失效/过期时自动降级全新会话重试），认证/额度/参数类不可重试错误立刻 Fail-Fast。
-- **并发锁与中断落盘**：每个 Worktree 的运行持有 `.ai/run.lock`（PID + 模式），活动进程存活时拒绝第二个 SuperOrch 并发写入；异常/硬退出残留的死 PID 锁会被下次启动自动接管。收到终止信号时先把 `state.status = "paused"` 与 `errorHistory` 原子落盘再退出，之后可直接 `--resume`。
+- **并发锁与中断落盘**：每个 Worktree 的运行持有 `.ai/run.lock`（PID + 模式），活动进程存活时拒绝第二个 Super-Orch 并发写入；异常/硬退出残留的死 PID 锁会被下次启动自动接管。收到终止信号时先把 `state.status = "paused"` 与 `errorHistory` 原子落盘再退出，之后可直接 `--resume`。

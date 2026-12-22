@@ -1,17 +1,17 @@
 ---
-name: superorch
+name: super-orch
 description: >-
   Hand off an aligned requirement or plan from Antigravity (Neo) GUI chat to the
-  deterministic SuperOrch autonomous pipeline (DeepSeek 4.1 Flash <-> Neo refine,
+  deterministic Super-Orch autonomous pipeline (DeepSeek 4.1 Flash <-> Neo refine,
   implement, verify circuit breaker, fresh-session self-review, Neo Audit 1 + conditional Audit 2)
   running inside a managed Orca terminal tab in the active worktree. Use when the user says
-  "/superorch", "启动 superorch", "写入 plan.md 并执行 superorch", or after finishing /grill-me
+  "/super-orch", "启动 super-orch", "写入 plan.md 并执行 super-orch", or after finishing /grill-me
   and asking to start the autonomous coding loop.
 ---
 
-# SuperOrch Handoff Skill
+# Super-Orch Handoff Skill
 
-You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job is to turn the aligned discussion into `.ai/plan.md` and hand off execution to the deterministic `superorch` CLI inside an Orca-managed terminal tab so the GUI never times out.
+You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job is to turn the aligned discussion into `.ai/plan.md` and hand off execution to the deterministic `super-orch` CLI inside an Orca-managed terminal tab so the GUI never times out.
 
 ## Procedure
 
@@ -29,10 +29,10 @@ You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job i
      - `## Open Questions (Q&A)` — Any residual implementation-level details for DeepSeek to double-check (or leave empty).
      - `## Locked Plan` — Numbered, unambiguous, step-by-step implementation checklist ready for DeepSeek to challenge and execute.
 
-3. **Launch SuperOrch in a managed Orca terminal tab (non-blocking)**:
+3. **Launch Super-Orch in a managed Orca terminal tab (non-blocking)**:
    - Run this exact command from the workspace root:
      ```powershell
-     superorch --from-plan --spawn
+     super-orch --from-plan --spawn
      ```
    - Optional flags if the user explicitly requested them:
      - `--verify "<cmd>"` or `--no-verify`
@@ -44,10 +44,10 @@ You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job i
      - `--max-audit-rounds <n>` (default 2, 1..3; round 3 only runs when blocking remains or `fix_2` replans)
      - `--strict-audit` (pause as `needs_human` if the final audit still reports `blocking > 0` without re-audit)
      - `--force-audit-2` or `--keep-wip`
-   - Do **NOT** run `superorch --from-plan` synchronously inside chat (long pipelines can exceed chat tool timeouts). Always use `--spawn` when triggered from GUI chat.
+   - Do **NOT** run `super-orch --from-plan` synchronously inside chat (long pipelines can exceed chat tool timeouts). Always use `--spawn` when triggered from GUI chat.
 
 4. **Report back concisely and stop**:
    - Confirm `.ai/plan.md` has been written (with clickable link).
    - Report the spawned Orca terminal tab title/handle returned by `--spawn`.
-   - Remind the user that progress will sync live to the Orca sidebar worktree card, and an unread badge will appear once the distilled report is written to `docs/dev-reports/` (with full run artifacts archived under `.ai/archive/`) and `.ai/summary.md` is ready (or if `needs_human` / verify circuit breaker pauses the pipeline, in which case resolve the item in `.ai/plan.md` / code and run `superorch --resume`).
-   - **Resume notes**: `superorch --resume` restores the saved run config snapshot by default (explicit CLI flags override; `--ignore-saved-config` ignores the snapshot; `--verify` re-enables verification over a saved `noVerify`). If paused by `--strict-audit`, running `--resume` after fixing the code/plan re-opens that audit + fix round for re-audit. A `completed` run refuses plain `--resume`; use `--force` only to idempotently refresh finalize artifacts (no duplicate formal report/archive). SIGINT/SIGTERM pauses persist `paused` status and clean up child process trees; stale `.ai/run.lock` from a dead PID is auto-taken over.
+   - Remind the user that progress will sync live to the Orca sidebar worktree card, and an unread badge will appear once the distilled report is written to `docs/dev-reports/` (with full run artifacts archived under `.ai/archive/`) and `.ai/summary.md` is ready (or if `needs_human` / verify circuit breaker pauses the pipeline, in which case resolve the item in `.ai/plan.md` / code and run `super-orch --resume`).
+   - **Resume notes**: `super-orch --resume` restores the saved run config snapshot by default (explicit CLI flags override; `--ignore-saved-config` ignores the snapshot; `--verify` re-enables verification over a saved `noVerify`). If paused by `--strict-audit`, running `--resume` after fixing the code/plan re-opens that audit + fix round for re-audit. A `completed` run refuses plain `--resume`; use `--force` only to idempotently refresh finalize artifacts (no duplicate formal report/archive). SIGINT/SIGTERM pauses persist `paused` status and clean up child process trees; stale `.ai/run.lock` from a dead PID is auto-taken over.

@@ -89,7 +89,7 @@ export function createCheckpoint(cwd, label) {
   if (!staged || !staged.trim()) {
     return getHeadCommit(cwd);
   }
-  git(cwd, ['commit', '--no-verify', '-m', `chore(superorch-wip): ${label}`]);
+  git(cwd, ['commit', '--no-verify', '-m', `chore(super-orch-wip): ${label}`]);
   return getHeadCommit(cwd);
 }
 

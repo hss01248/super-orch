@@ -58,7 +58,7 @@ function parseArgs(argv) {
     reportDir: undefined,
     slug: undefined,
     verbose: undefined,
-    title: 'SuperOrch',
+    title: 'Super-Orch',
   };
 
   const positionals = [];
@@ -115,17 +115,17 @@ function parseArgs(argv) {
 
 function printHelp() {
   console.log(`
-SuperOrch - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for Orca
+Super-Orch - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for Orca
 
 USAGE
-  superorch                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
-  superorch --from-plan            Run full autonomous loop starting from existing .ai/plan.md
-  superorch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
-  superorch --resume               Resume from last .ai/state.json checkpoint (restores saved run config)
-  superorch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
-  superorch --init-plan            Scaffold a standard .ai/plan.md state-machine template
-  superorch --status               Show current .ai/state.json progress and live step/token stats
-  superorch --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
+  super-orch                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
+  super-orch --from-plan            Run full autonomous loop starting from existing .ai/plan.md
+  super-orch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
+  super-orch --resume               Resume from last .ai/state.json checkpoint (restores saved run config)
+  super-orch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
+  super-orch --init-plan            Scaffold a standard .ai/plan.md state-machine template
+  super-orch --status               Show current .ai/state.json progress and live step/token stats
+  super-orch --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
@@ -141,7 +141,7 @@ OPTIONS
   --max-retries <n>               Max automatic retries on retryable transient/timeout errors (default: 2)
   --step-timeout <seconds>        Hard max duration per model step in seconds (default: 2700)
   --idle-timeout <seconds>        Stall timeout with zero output in seconds (default: 300)
-  --keep-wip                      Keep temporary superorch-wip commits instead of soft-resetting
+  --keep-wip                      Keep temporary super-orch-wip commits instead of soft-resetting
   --max-audit-rounds <n>          Max Neo audit rounds, 1..3 (default: 2; round 3 only when blocking remains)
   --strict-audit                  Pause as needs_human if final audit still has blocking > 0 without re-audit
   --no-strict-audit               Explicitly disable --strict-audit (overrides saved/flow config)
@@ -176,7 +176,7 @@ function buildSpawnCommand(argv) {
     }
     filtered.push(argv[i]);
   }
-  return ['superorch', ...filtered.map(quoteForShell)].join(' ');
+  return ['super-orch', ...filtered.map(quoteForShell)].join(' ');
 }
 
 async function main() {
@@ -204,7 +204,7 @@ async function main() {
   if (opts.stats) {
     const historical = collectArchiveStats(cwd);
     if (historical.runs.length === 0) {
-      console.log('No archived SuperOrch runs found under .ai/archive/.');
+      console.log('No archived Super-Orch runs found under .ai/archive/.');
       return;
     }
     console.log(renderHistoricalStats(historical));
@@ -243,7 +243,7 @@ async function main() {
     const stats = computeRunStats(state);
     if (stats.calls.length > 0) {
       console.log('');
-      console.log(renderStatsTables(stats, { title: 'SuperOrch 当前进度统计' }));
+      console.log(renderStatsTables(stats, { title: 'Super-Orch 当前进度统计' }));
     }
     return;
   }
@@ -293,7 +293,7 @@ async function main() {
     const command = buildSpawnCommand(argv);
     const res = orca.spawnManagedTerminal({ title: opts.title, command });
     orca.setWorktreeStatus({
-      comment: 'SuperOrch 已在托管终端启动...',
+      comment: 'Super-Orch 已在托管终端启动...',
       workspaceStatus: 'in-progress',
     });
     console.log(JSON.stringify({ spawned: true, command, terminal: res?.result || res }, null, 2));
@@ -327,7 +327,7 @@ async function main() {
         st.status = 'paused';
         st.error = {
           step: st.currentStep,
-          message: `Interrupted by ${signal} — run \`superorch --resume\` to continue.`,
+          message: `Interrupted by ${signal} — run \`super-orch --resume\` to continue.`,
           at,
         };
         st.errorHistory = Array.isArray(st.errorHistory) ? st.errorHistory : [];
@@ -343,14 +343,14 @@ async function main() {
       const baseName = st?.originalDisplayName ? stripStatusPrefix(st.originalDisplayName) : '';
       orca.setWorktreeStatus({
         displayName: baseName ? `⏸️ ${baseName}` : undefined,
-        comment: `⏸️ SuperOrch 已暂停 (${signal}) · 运行 superorch --resume 续跑`,
+        comment: `⏸️ Super-Orch 已暂停 (${signal}) · 运行 super-orch --resume 续跑`,
         workspaceStatus: 'in-progress',
       });
-      orca.renameCurrentTerminal('⏸️ SuperOrch');
+      orca.renameCurrentTerminal('⏸️ Super-Orch');
     } catch {
       // ignore badge failures
     }
-    logger.warn(`SuperOrch paused by ${signal}. Run \`superorch --resume\` to continue.`);
+    logger.warn(`Super-Orch paused by ${signal}. Run \`super-orch --resume\` to continue.`);
     releaseLock();
     process.exit(signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 129);
   };
@@ -372,26 +372,26 @@ async function main() {
   }
 
   try {
-    // Interactive grill-me -> auto-handoff mode (when invoked as bare `superorch`)
+    // Interactive grill-me -> auto-handoff mode (when invoked as bare `super-orch`)
     let mode = 'from-plan';
     if (opts.resume) {
       mode = 'resume';
     } else if (opts.fromPlan) {
       const planPath = path.join(cwd, '.ai', 'plan.md');
       if (!fs.existsSync(planPath)) {
-        throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `superorch --init-plan` or align in chat first.');
+        throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `super-orch --init-plan` or align in chat first.');
       }
       mode = 'from-plan';
     } else if (opts.task) {
       mode = 'task';
     } else {
-      // Bare `superorch`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
+      // Bare `super-orch`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
       ensureAiDir(cwd);
       const planPath = path.join(cwd, '.ai', 'plan.md');
       const prevMtime = fs.existsSync(planPath) ? fs.statSync(planPath).mtimeMs : 0;
-      logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start SuperOrch.');
+      logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start Super-Orch.');
       orca.setWorktreeStatus({
-        comment: 'SuperOrch [阶段A] agy grill-me 需求对齐中...',
+        comment: 'Super-Orch [阶段A] agy grill-me 需求对齐中...',
         workspaceStatus: 'in-progress',
       });
 
@@ -432,6 +432,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`\n[SuperOrch Error] ${err.message}`);
+  console.error(`\n[Super-Orch Error] ${err.message}`);
   process.exitCode = 1;
 });

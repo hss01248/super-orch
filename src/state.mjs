@@ -132,7 +132,7 @@ function isPidAlive(pid) {
 }
 
 /**
- * Acquire a per-workspace run lock so two SuperOrch processes cannot mutate the same worktree concurrently.
+ * Acquire a per-workspace run lock so two Super-Orch processes cannot mutate the same worktree concurrently.
  * A lock owned by a dead PID is treated as stale and safely taken over.
  */
 export function acquireRunLock(cwd, { mode = null } = {}) {
@@ -148,7 +148,7 @@ export function acquireRunLock(cwd, { mode = null } = {}) {
     }
     if (info && Number.isInteger(info.pid) && info.pid !== process.pid && isPidAlive(info.pid)) {
       const err = new Error(
-        `Another SuperOrch run is already active in this workspace (pid ${info.pid}${info.mode ? `, mode ${info.mode}` : ''}). Wait for it to finish, or remove ${path.relative(cwd, lockPath) || '.ai/run.lock'} if it is stale.`,
+        `Another Super-Orch run is already active in this workspace (pid ${info.pid}${info.mode ? `, mode ${info.mode}` : ''}). Wait for it to finish, or remove ${path.relative(cwd, lockPath) || '.ai/run.lock'} if it is stale.`,
       );
       err.code = 'ERUNLOCKED';
       throw err;

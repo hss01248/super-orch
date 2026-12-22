@@ -1,5 +1,5 @@
 {
-  "name": "superorch",
+  "name": "super-orch",
   "version": "0.1.0",
   "description": "Cross-provider deterministic dual-model AI coding orchestrator for Orca (frontier planner/auditor + fast coder)",
   "license": "MIT",
@@ -16,7 +16,7 @@
   ],
   "type": "module",
   "bin": {
-    "superorch": "./bin/superorch.mjs"
+    "super-orch": "./bin/super-orch.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
