@@ -12,7 +12,7 @@
 
 日常使用时，整套流程拆为 **阶段 A（人机交互对齐）→ 阶段 B（全自动 7 阶段确定性闭环）→ 阶段 C（报告沉淀、归档与红点提醒）**：
 
-![Gemini_Generated_Image_7f7e9c6ea65f8e5a](https://oss.timefly.art/imgs/2026/12/1022d4dbfcf105f2a2ec19a1d74fb1b7.jpg)
+![Gemini_Generated_Image_bb7bdecec58f4555](https://oss.timefly.art/imgs/2026/12/b620d7af951eb9b9eb91ec9f4ca7a684.jpg)
 
 ```text
 [阶段 A：人机交互对齐 — Orca GUI Chat (Antigravity Neo)]
