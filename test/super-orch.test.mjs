@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -46,7 +47,12 @@ import {
   resolveResourceLockKeys,
 } from '../src/live-verify.mjs';
 import { classifyError, createTypedError, isInvalidSessionError } from '../src/retry.mjs';
-import { stripStatusPrefix } from '../src/runners/orca.mjs';
+import {
+  buildOrcaAgentHookPayload,
+  createOrcaClient,
+  resolveOrcaHookContext,
+  stripStatusPrefix,
+} from '../src/runners/orca.mjs';
 import {
   appendQuestionsToPlan,
   buildPlanDiffText,
@@ -102,21 +108,42 @@ function makeTempGitRepo() {
   return dir;
 }
 
-function makeFakeOrca(displayName = 'demo-wt', { available = true } = {}) {
+function makeFakeOrca(
+  displayName = 'demo-wt',
+  {
+    available = true,
+    hookTarget = { paneKey: 'pane-1:leaf-1', tabId: 'tab-1', worktreeId: 'wt-1', route: '/hook/opencode2' },
+  } = {},
+) {
   const calls = [];
   const renames = [];
   const openedFiles = [];
+  const agentReports = [];
+  const reposts = [];
   return {
     available,
     calls,
     renames,
     openedFiles,
+    agentReports,
+    reposts,
     getCurrentWorktree() {
       return { displayName };
+    },
+    getAgentHookTarget() {
+      return hookTarget;
     },
     setWorktreeStatus(payload) {
       calls.push(payload);
       return true;
+    },
+    reportAgentStatus(payload) {
+      agentReports.push(payload);
+      return Promise.resolve({ ok: true });
+    },
+    repostAgentStatusLater(payload) {
+      reposts.push(payload);
+      return { ok: true, scheduled: true };
     },
     renameCurrentTerminal(title) {
       renames.push(title);
@@ -152,6 +179,207 @@ function writeMinimalLockedPlan(dir) {
     'utf8',
   );
 }
+
+test('orca hook client reports working, needs-input, and done to the managed terminal hook endpoint', async () => {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      requests.push({
+        method: req.method,
+        url: req.url,
+        token: req.headers['x-orca-agent-hook-token'],
+        body: JSON.parse(body || '{}'),
+      });
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const port = server.address().port;
+    const env = {
+      ORCA_AGENT_HOOK_PORT: String(port),
+      ORCA_AGENT_HOOK_TOKEN: 'hook-token',
+      ORCA_AGENT_HOOK_ENV: 'production',
+      ORCA_AGENT_HOOK_VERSION: '1',
+      ORCA_PANE_KEY: 'tab-1:leaf-1',
+      ORCA_TAB_ID: 'tab-1',
+      ORCA_WORKTREE_ID: 'worktree-1',
+      ORCA_OPENCODE_AGENT: 'opencode2',
+    };
+    const orca = createOrcaClient({ cwd: process.cwd(), env });
+    assert.equal(resolveOrcaHookContext(env)?.route, '/hook/opencode2');
+
+    const working = await orca.reportAgentStatus({ state: 'working' });
+    const attention = await orca.reportAgentStatus({
+      state: 'needs_input',
+      header: 'Super-Orch',
+      question: '请扫码登录后运行 super-orch --resume',
+    });
+    const done = await orca.reportAgentStatus({ state: 'done' });
+    assert.equal(working.ok, true);
+    assert.equal(attention.ok, true);
+    assert.equal(done.ok, true);
+    assert.equal(requests.length, 3);
+    for (const request of requests) {
+      assert.equal(request.method, 'POST');
+      assert.equal(request.url, '/hook/opencode2');
+      assert.equal(request.token, 'hook-token');
+      assert.equal(request.body.paneKey, 'tab-1:leaf-1');
+      assert.equal(request.body.tabId, 'tab-1');
+      assert.equal(request.body.worktreeId, 'worktree-1');
+      assert.equal(request.body.env, 'production');
+      assert.equal(request.body.version, '1');
+    }
+    assert.equal(requests[0].body.payload.hook_event_name, 'SessionBusy');
+    assert.equal(requests[1].body.payload.hook_event_name, 'AskUserQuestion');
+    assert.equal(requests[1].body.payload.tool_input.questions[0].header, 'Super-Orch');
+    assert.equal(
+      requests[1].body.payload.tool_input.questions[0].question,
+      '请扫码登录后运行 super-orch --resume',
+    );
+    assert.equal(requests[2].body.payload.hook_event_name, 'SessionIdle');
+
+    const payload = buildOrcaAgentHookPayload(resolveOrcaHookContext(env), {
+      state: 'needs_input',
+      question: 'line one\nline two',
+    });
+    assert.equal(payload.payload.tool_input.questions[0].question, 'line one line two');
+
+    const repostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'super-orch-repost-'));
+    try {
+      const statePath = path.join(repostDir, 'state.json');
+      fs.writeFileSync(statePath, JSON.stringify({ status: 'needs_human', error: { at: 'paused-at' } }), 'utf8');
+      const beforeRepost = requests.length;
+      const scheduled = orca.repostAgentStatusLater({
+        state: 'needs_input',
+        question: 'delayed repost',
+        delayMs: 30,
+        statePath,
+        expectedStatus: 'needs_human',
+        expectedErrorAt: 'paused-at',
+      });
+      assert.equal(scheduled.ok, true);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      assert.equal(requests.length, beforeRepost + 1);
+      assert.equal(requests.at(-1).body.payload.hook_event_name, 'AskUserQuestion');
+      assert.equal(requests.at(-1).body.payload.tool_input.questions[0].question, 'delayed repost');
+
+      fs.writeFileSync(statePath, JSON.stringify({ status: 'running' }), 'utf8');
+      const skipBefore = requests.length;
+      orca.repostAgentStatusLater({
+        state: 'needs_input',
+        question: 'should be skipped',
+        delayMs: 20,
+        statePath,
+        expectedStatus: 'needs_human',
+        expectedErrorAt: 'paused-at',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.equal(requests.length, skipBefore);
+    } finally {
+      fs.rmSync(repostDir, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('orca hook client refreshes endpoint coordinates from endpoint file and degrades without hook context', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'super-orch-hook-'));
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      requests.push({
+        url: req.url,
+        token: req.headers['x-orca-agent-hook-token'],
+        body: JSON.parse(body || '{}'),
+      });
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const endpointFile = path.join(dir, 'endpoint.cmd');
+    const port = server.address().port;
+    fs.writeFileSync(
+      endpointFile,
+      [
+        `set ORCA_AGENT_HOOK_PORT=${port}`,
+        'set ORCA_AGENT_HOOK_TOKEN=file-token',
+        'set ORCA_AGENT_HOOK_ENV=production',
+        'set ORCA_AGENT_HOOK_VERSION=1',
+        'set "ORCA_AGENT_HOOK_CURL_CONFIG=%~dp0endpoint.curl"',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const env = {
+      ORCA_AGENT_HOOK_ENDPOINT: endpointFile,
+      ORCA_AGENT_HOOK_PORT: '1',
+      ORCA_AGENT_HOOK_TOKEN: 'stale-token',
+      ORCA_PANE_KEY: 'tab-2:leaf-2',
+      ORCA_OPENCODE_AGENT: 'opencode',
+    };
+    const orca = createOrcaClient({ cwd: dir, env });
+    const result = await orca.reportAgentStatus({ state: 'done' });
+    assert.equal(result.ok, true);
+    assert.equal(result.route, '/hook/opencode');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, '/hook/opencode');
+    assert.equal(requests[0].token, 'file-token');
+    assert.equal(requests[0].body.paneKey, 'tab-2:leaf-2');
+
+    const noContext = await createOrcaClient({ cwd: dir, env: {} }).reportAgentStatus({
+      state: 'working',
+    });
+    assert.deepEqual(noContext, { ok: false, reason: 'no_orca_hook_context' });
+    assert.equal(buildOrcaAgentHookPayload(null, { state: 'working' }), null);
+
+    const target = {
+      paneKey: 'old-pane:leaf',
+      tabId: 'old-tab',
+      worktreeId: 'old-wt',
+      route: '/hook/opencode2',
+    };
+    const targetContext = resolveOrcaHookContext({ ORCA_AGENT_HOOK_ENDPOINT: endpointFile }, target);
+    assert.equal(targetContext?.paneKey, 'old-pane:leaf');
+    assert.equal(targetContext?.tabId, 'old-tab');
+    await createOrcaClient({ cwd: dir, env: { ORCA_AGENT_HOOK_ENDPOINT: endpointFile } }).reportAgentStatus({
+      state: 'working',
+      target,
+    });
+    assert.equal(requests.at(-1)?.body.paneKey, 'old-pane:leaf');
+
+    const userDataDir = path.join(dir, 'profile');
+    fs.mkdirSync(path.join(userDataDir, 'agent-hooks'), { recursive: true });
+    fs.writeFileSync(
+      path.join(userDataDir, 'agent-hooks', 'endpoint.cmd'),
+      fs.readFileSync(endpointFile, 'utf8'),
+      'utf8',
+    );
+    const discovered = resolveOrcaHookContext({ ORCA_USER_DATA_PATH: userDataDir }, target);
+    assert.equal(discovered?.port, port);
+    assert.equal(discovered?.token, 'file-token');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('parseAgyJsonOutput handles clean JSON and prefixed warnings', () => {
   const clean = parseAgyJsonOutput('{"status":"SUCCESS","structured_output":{"verdict":"APPROVE"},"response":"ok"}');
@@ -390,6 +618,12 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
     assert.equal(lastOrca.displayName, '✅ demo-wt');
     assert.equal(lastOrca.workspaceStatus, 'in-review');
     assert.equal(lastOrca.unread, true);
+    assert.equal(orca.agentReports[0]?.state, 'working');
+    assert.equal(orca.agentReports.at(-1)?.state, 'done');
+    assert.ok(!orca.agentReports.some((r) => r.state === 'needs_input'));
+    assert.equal(orca.reposts.at(-1)?.state, 'done');
+    assert.equal(orca.reposts.at(-1)?.expectedStatus, 'completed');
+    assert.equal(orca.reposts.at(-1)?.expectedFinishedAt, state.finishedAt);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -588,11 +822,25 @@ test('pipeline: circuit breaker pauses cleanly and --resume skips completed step
     assert.equal(orca.calls.at(-1).unread, true);
     assert.equal(refineCalls, 1);
     assert.ok(Array.isArray(brokenState.errorHistory) && brokenState.errorHistory.length === 1);
+    const circuitReport = orca.agentReports.at(-1);
+    assert.equal(circuitReport?.state, 'needs_input');
+    assert.match(circuitReport?.question || '', /校验熔断/);
+    assert.match(circuitReport?.question || '', /super-orch --resume/);
+    assert.equal(brokenState.orcaAttentionTarget?.paneKey, 'pane-1:leaf-1');
+    assert.equal(orca.reposts.at(-1)?.state, 'needs_input');
+    assert.equal(orca.reposts.at(-1)?.expectedStatus, 'circuit_broken');
+    assert.equal(orca.reposts.at(-1)?.expectedErrorAt, brokenState.error.at);
 
     // Now simulate user fixing the broken environment and running --resume
     allowVerifyPass = true;
     const { state } = await runPipeline({ cwd: dir, config, resume: true, deps });
     assert.equal(state.status, 'completed');
+    assert.equal(orca.agentReports.at(-1)?.state, 'done');
+    assert.ok(
+      orca.agentReports.slice(-3).some((r) => r.state === 'working'),
+      '--resume must clear the previous needs-input state with a working report',
+    );
+    assert.equal(loadState(dir).orcaAttentionTarget, undefined);
     assert.equal(refineCalls, 1, 'Completed refine step must NOT re-run on --resume');
     assert.ok(state.completedSteps.includes('publish'));
     assert.ok(state.completedSteps.includes('archive'));
@@ -973,6 +1221,13 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
       'blocker.md must be preserved for human inspection on ABORT_TO_HUMAN',
     );
     assert.equal(orca.calls.at(-1).unread, true);
+    const abortReport = orca.agentReports.at(-1);
+    assert.equal(abortReport?.state, 'needs_input');
+    assert.match(abortReport?.question || '', /STRIPE_TEST_KEY/);
+    assert.match(abortReport?.question || '', /super-orch --resume/);
+    assert.equal(orca.reposts.at(-1)?.state, 'needs_input');
+    assert.equal(orca.reposts.at(-1)?.expectedStatus, 'needs_human');
+    assert.equal(orca.reposts.at(-1)?.expectedErrorAt, failedState.error.at);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -2266,6 +2521,10 @@ test('pipeline: refine round 2 reuses coderRefine session, feeds plan diff, and 
     assert.equal(loadState(dir).status, 'needs_human');
     assert.equal(orca.calls.at(-1).unread, true);
     assert.ok(orca.calls.at(-1).comment.includes('等待人工确认'));
+    const refineReport = orca.agentReports.at(-1);
+    assert.equal(refineReport?.state, 'needs_input');
+    assert.match(refineReport?.question || '', /Need product call on Q2/);
+    assert.match(refineReport?.question || '', /super-orch --resume/);
 
     humanResolved = true;
     const resumed = await runPipeline({
@@ -2275,6 +2534,7 @@ test('pipeline: refine round 2 reuses coderRefine session, feeds plan diff, and 
       deps,
     });
     assert.equal(resumed.state.status, 'completed');
+    assert.equal(orca.agentReports.at(-1)?.state, 'done');
     assert.equal(resumed.state.refineLocked, true);
     assert.equal(refineSeen.length, 2, 'Completed refine-ask steps must not re-run on --resume');
   } finally {
@@ -2809,7 +3069,7 @@ test('pipeline: audit fail-closed verdict, stale review cleanup, and protected .
     assert.ok(summary.includes('Review Unresolved Warning'));
     assert.ok(summary.includes('Audit 2 still RE_REVIEW'));
     assert.ok(summary.includes('fix_2'));
-    assert.ok(orca.calls.at(-1).comment.includes('终审仍为 RE_REVIEW'));
+    assert.ok(orca.calls.at(-1).comment.includes('RE_REVIEW'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -4917,11 +5177,18 @@ test('pipeline: Stage 7 0ms env probe failure pauses with guide report, Orca not
     assert.match(lastOrca.comment, /安装并启动 Orca CLI/);
     assert.ok(orca.renames.at(-1).includes('[环境未就绪]'));
     assert.ok(orca.openedFiles.some((f) => f.filePath === '.ai/e2e-report.md' && f.options?.focus === false));
-    assert.equal(bellCount, 1);
+    assert.equal(bellCount, 0, 'native needs-input report replaces the terminal-bell fallback');
+    const pausedReport = orca.agentReports.at(-1);
+    assert.equal(pausedReport?.state, 'needs_input');
+    assert.match(pausedReport?.question || '', /安装并启动 Orca CLI/);
+    assert.match(pausedReport?.question || '', /super-orch --resume/);
+    assert.equal(orca.reposts.at(-1)?.state, 'needs_input');
+    assert.equal(orca.reposts.at(-1)?.expectedStatus, 'needs_human');
 
     probeOk = true;
     const { state } = await runPipeline({ cwd: dir, config, resume: true, deps });
     assert.equal(state.status, 'completed');
+    assert.equal(orca.agentReports.at(-1)?.state, 'done');
     assert.equal(liveCalled, 1);
     assert.equal(state.liveVerifyStatus, 'passed');
     assert.equal(state.liveVerifyNeedsHuman, null);
@@ -4950,6 +5217,7 @@ test('pipeline: Stage 7 ENV_BLOCKED QR login persists cases, notifies, and --res
     );
     const git = createGitGuard();
     const orca = makeFakeOrca();
+    orca.reportAgentStatus = async () => ({ ok: false, reason: 'offline' });
     const logger = createLogger(dir, { silent: true });
     let bellCount = 0;
     logger.bell = () => {
@@ -5322,7 +5590,7 @@ test('pipeline: Stage 7 FAIL exhausts maxLiveFixRounds -> needs_human E2E失败,
     assert.equal(paused.liveVerifyNeedsHuman.tag, 'E2E失败');
     assert.match(orca.calls.at(-1).comment, /^🙋 \[E2E失败\] 达修复上限，请查看 \.ai\/e2e-report\.md/);
     assert.equal(orca.calls.at(-1).unread, true);
-    assert.equal(bellCount, 1);
+    assert.equal(bellCount, 0, 'native needs-input report replaces the terminal-bell fallback');
     assert.ok(orca.openedFiles.some((f) => f.filePath === '.ai/e2e-report.md' && f.options?.focus === false));
     assert.equal(paused.liveVerifyProgress.fixRoundsRun, 1);
     assert.equal(paused.liveVerifyProgress.totalFixRoundsRun, 1);

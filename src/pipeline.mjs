@@ -1567,6 +1567,68 @@ export async function runPipeline({
     }
   }
 
+  let activeOrcaHookTarget = null;
+  const reportOrcaAgentStatus = async (payload) => {
+    if (!orca || typeof orca.reportAgentStatus !== 'function') return null;
+    const request = { ...payload };
+    if (!request.target && activeOrcaHookTarget) request.target = activeOrcaHookTarget;
+    try {
+      return await orca.reportAgentStatus(request);
+    } catch {
+      return null;
+    }
+  };
+
+  const queueOrcaWorking = () => {
+    if (!orca || typeof orca.reportAgentStatus !== 'function') return;
+    try {
+      const request = { state: 'working' };
+      if (activeOrcaHookTarget) request.target = activeOrcaHookTarget;
+      const pending = orca.reportAgentStatus(request);
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {
+      // Orca hook sync is best-effort and must never break the pipeline.
+    }
+  };
+
+  const ringOrcaBellFallback = (reportResult) => {
+    if (reportResult && reportResult.ok === true) return;
+    if (typeof logger.bell === 'function') {
+      try {
+        logger.bell();
+      } catch {
+        // ignore bell failures
+      }
+    }
+  };
+
+  const scheduleOrcaStatusRepost = ({
+    state: statusState,
+    question = null,
+    header = 'Super-Orch',
+    delayMs = 1500,
+    expectedStatus = null,
+    expectedErrorAt = null,
+    expectedFinishedAt = null,
+  } = {}) => {
+    if (!orca || typeof orca.repostAgentStatusLater !== 'function') return null;
+    try {
+      return orca.repostAgentStatusLater({
+        state: statusState,
+        question,
+        header,
+        target: activeOrcaHookTarget || null,
+        delayMs,
+        statePath: path.join(cwd, '.ai', 'state.json'),
+        expectedStatus,
+        expectedErrorAt,
+        expectedFinishedAt,
+      });
+    } catch {
+      return null;
+    }
+  };
+
   const syncOrcaBadge = ({ icon, tag = null, comment, workspaceStatus = 'in-progress', unread } = {}) => {
     const baseName = state.originalDisplayName ? stripStatusPrefix(state.originalDisplayName) : '';
     const displayName = baseName
@@ -1583,6 +1645,9 @@ export async function runPipeline({
     if (typeof orca.renameCurrentTerminal === 'function') {
       const tabTitle = tag ? `${icon} [${tag}] Super-Orch` : `${icon} Super-Orch`;
       orca.renameCurrentTerminal(tabTitle);
+    }
+    if (workspaceStatus === 'in-progress' && unread !== true) {
+      queueOrcaWorking();
     }
   };
 
@@ -1656,13 +1721,6 @@ export async function runPipeline({
         orca.openFile('.ai/e2e-report.md', { focus: false });
       } catch {
         // ignore Orca open failures
-      }
-    }
-    if (typeof logger.bell === 'function') {
-      try {
-        logger.bell();
-      } catch {
-        // ignore bell failures
       }
     }
     return info;
@@ -2344,6 +2402,26 @@ export async function runPipeline({
       rememberRestored(lastCoderRes.protectedAiRestored);
     }
   };
+
+  // Clear any previous needs-input state (including a saved pane when resuming from chat/another terminal).
+  const currentHookTarget =
+    orca && typeof orca.getAgentHookTarget === 'function' ? orca.getAgentHookTarget() : null;
+  const savedHookTarget =
+    resume && state.orcaAttentionTarget && typeof state.orcaAttentionTarget === 'object'
+      ? state.orcaAttentionTarget
+      : null;
+  if (
+    savedHookTarget &&
+    (!currentHookTarget || savedHookTarget.paneKey !== currentHookTarget.paneKey)
+  ) {
+    await reportOrcaAgentStatus({ state: 'working', target: savedHookTarget });
+  }
+  activeOrcaHookTarget = currentHookTarget || savedHookTarget || null;
+  if (currentHookTarget && state.orcaAttentionTarget) {
+    delete state.orcaAttentionTarget;
+    saveState(cwd, state);
+  }
+  await reportOrcaAgentStatus({ state: 'working' });
 
   try {
     // =========================================================================
@@ -4558,6 +4636,7 @@ export async function runPipeline({
     state.status = 'completed';
     state.currentStep = null;
     state.finishedAt = new Date().toISOString();
+    delete state.orcaAttentionTarget;
     saveState(cwd, state);
     summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
 
@@ -4599,6 +4678,13 @@ export async function runPipeline({
       );
     }
     logger.ok(`Super-Orch completed! Summary written to ${summaryPath}`);
+    await reportOrcaAgentStatus({ state: 'done' });
+    scheduleOrcaStatusRepost({
+      state: 'done',
+      delayMs: 1500,
+      expectedStatus: 'completed',
+      expectedFinishedAt: state.finishedAt,
+    });
 
     const finalStatsBlock = renderStatsTables(computeRunStats(state), { title: 'Super-Orch 执行统计' });
     if (finalStatsBlock) {
@@ -4636,12 +4722,34 @@ export async function runPipeline({
     if (stage7Human) {
       state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
     }
+    if (activeOrcaHookTarget) {
+      state.orcaAttentionTarget = activeOrcaHookTarget;
+    }
     saveState(cwd, state);
 
     const icon = err.needsHuman ? '🙋' : err.circuitBroken ? '⛔' : '❌';
     const label = err.needsHuman ? '🙋 等待人工确认' : err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
+    const ensureResumeHint = (text) => {
+      const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+      return /--resume/.test(cleaned) ? cleaned : `${cleaned} · 处理后运行 super-orch --resume 续跑`;
+    };
     if (stage7Human) {
       const info = notifyLiveVerifyHuman(state.liveVerifyNeedsHuman);
+      const question = ensureResumeHint(info.comment);
+      const reportResult = await reportOrcaAgentStatus({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question,
+      });
+      ringOrcaBellFallback(reportResult);
+      scheduleOrcaStatusRepost({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question,
+        delayMs: 1500,
+        expectedStatus: state.status,
+        expectedErrorAt: state.error?.at || null,
+      });
       logger.err(`${info.comment}`);
       logger.info(
         `Stage 7 paused (${info.kind}) — resolve "${info.humanAction}" (see .ai/e2e-report.md) and run \`super-orch --resume\` to continue.`,
@@ -4652,6 +4760,24 @@ export async function runPipeline({
         comment: `${label} (${state.currentStep || 'init'}) · 运行 super-orch --resume 续跑`,
         workspaceStatus: 'in-progress',
         unread: true,
+      });
+      const attentionLabel = err.needsHuman ? '等待人工确认' : err.circuitBroken ? '校验熔断' : '流程中断';
+      const question = ensureResumeHint(
+        `${attentionLabel}（${state.currentStep || 'init'}）：${err.message}`,
+      );
+      const reportResult = await reportOrcaAgentStatus({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question,
+      });
+      ringOrcaBellFallback(reportResult);
+      scheduleOrcaStatusRepost({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question,
+        delayMs: 1500,
+        expectedStatus: state.status,
+        expectedErrorAt: state.error?.at || null,
       });
       logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
       logger.info(

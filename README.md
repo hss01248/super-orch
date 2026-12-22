@@ -229,6 +229,17 @@ super-orch --stats
 super-orch --init-plan
 ```
 
+### Orca 原生 needs-input / 任务完成状态对接
+
+在 Orca 托管终端中运行时，Super-Orch 会自动通过 Orca 注入的 agent hook endpoint（`ORCA_AGENT_HOOK_*` / `ORCA_PANE_KEY`）上报原生 agent 状态（无需额外配置；非 Orca 终端或旧版 Orca 自动降级）：
+
+- 运行 / 续跑 / 步骤推进：`working`（`SessionBusy`）；
+- `needs_human`、`circuit_broken` 或流程中断：`waiting`（`AskUserQuestion`，通知正文携带具体 `humanAction` / 错误与 `super-orch --resume` 提示），桌面端与手机端可显示 `?` / Needs You；
+- 成功完成：`done`（`SessionIdle`）；
+- 进程退出后由短生命周期 detached helper 在 shell 空闲时补发一次状态，避免 Orca 在 shell 恢复提示符的瞬间清掉等待 / 完成状态；`.ai/state.json` 的 `orcaAttentionTarget` 会记住等待中的 pane，之后从 Orca Chat 或其它终端 `--resume` 也能清除旧 pane 的等待状态。
+
+Orca Mobile 推荐通知配置：**启用通知** 开、**仅在智能体需要我时** 开（只过滤“任务完成”推送，保留 needs-input 推送）、**仅在我离开时** 按需；桌面端 Settings → Notifications 的 **Agent needs input** 保持开启（默认开启）。hook 请求失败、不在托管终端或使用旧版 Orca 时自动降级为 unread 红点 + terminal BEL 回退，不影响主流程。
+
 ### 断点续跑与恢复语义（`--resume`）
 
 - **步骤边界断点**：每个流程步骤完成即原子落盘 `.ai/state.json`（`completedSteps` / `steps` / `checkpoints` / `sessions` / `calls` / `status` / `error` / `errorHistory`）；中断发生在步骤中途时，该步骤会整步重跑，已完成步骤不会重复执行。
