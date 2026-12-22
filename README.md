@@ -45,21 +45,25 @@
                                 • ABORT_TO_HUMAN：环境/凭据/产品级阻塞 → 立即停机 + 亮红点喊人
         │
   Step 4  self_review     导出 `.ai/self.diff` → 强制新开零历史 DeepSeek 会话（独立 `coderSelfReview` 会话）独立自审与修复
-                          ──► 后续修验继续自审会话，不串回 implement 会话；复跑校验熔断 → 打临时 Git 检查点 `checkpoint-1`
+                          ──► 产出 `.ai/self-review.md`（Findings / Fixes Applied / Not Changed）；后续修验继续自审会话，不串回 implement 会话
+                          复跑校验熔断 → 打临时 Git 检查点 `checkpoint-1`
         │
-  Step 5  audit_1         导出 `baseCommit..cp1` 到 `.ai/review-1.diff`
+  Step 5  audit_1         导出 `baseCommit..cp1` 到 `.ai/review-1.diff`（带 Range/截断保护）
           + fix_1         ──► 清除旧 `.ai/review-1.md` → Neo (`--json-schema`) 深度审计并校验源码指纹（禁止改业务文件）
-                          写入 `.ai/review-1.md` 并输出确定性裁决：
-                              `{ verdict: "APPROVE" | "RE_REVIEW", blocking_count, action_items_count }`
+                          写入 `.ai/review-1.md`（每条发现带 `[blocking]`/`[recommended]` + `path:line`）并输出确定性裁决：
+                              `{ verdict: "APPROVE" | "RE_REVIEW", blocking_count, action_items_count, needs_human }`
+                          ├─ needs_human: true → 暂停为 `needs_human` 亮红点，人工处理 `.ai/plan.md` 后 `duoflow --resume` 重跑审计
                           ├─ 零待修项：直接跳过 `fix_1` 与 `audit_2`
-                          └─ 有待修项：DeepSeek 按 `.ai/review-1.md` 修复（受保护 `.ai/plan.md`、`review-*.md` 被改动会自动还原）
+                          └─ 有待修项：DeepSeek 按 `.ai/review-1.md` 修复（产出 `.ai/fix-1-response.md`；受保护 `.ai/plan.md`、`review-*.md` 被改动会自动还原）
                              → 复跑校验 → 打 `checkpoint-2`
         │
   Step 6  audit_2 (条件)  ├─ Audit 1 == APPROVE   → 自动跳过二审（省额度、省时间）
-          + fix_2         └─ Audit 1 == RE_REVIEW → Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`）+ 源码指纹护栏
-                                                    → 写入 `.ai/review-2.md` → 必要时 DeepSeek 终修 + 校验
+          + fix_2         └─ Audit 1 == RE_REVIEW → Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`，首部标注 Range/Note；若 cp1==cp2 回退全量并明确标注）
+                                                    读取 `.ai/fix-1-response.md`、`## Replan Log` 与 `.ai/replan-handoff.md`（如存在）+ 源码指纹护栏
+                                                    → 写入 `.ai/review-2.md` → 必要时 DeepSeek 终修（产出 `.ai/fix-2-response.md`）+ 校验
           裁决解析 fail-closed：结构化输出/文本 JSON/`review-N.md` 的 `VERDICT` 均缺失时按 `RE_REVIEW` 处理，绝不默认 `APPROVE`；
-          review 文件与裁决不一致时追加 `## Harness Verdict` 段。
+          review 文件与裁决不一致时追加 `## Harness Verdict` 段；Audit 2 仍为 `RE_REVIEW` 时 summary/报告/Orca 卡片标出
+          `Review Unresolved Warning`（已终修但未复审，⚠️ 提醒）。
         │
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]

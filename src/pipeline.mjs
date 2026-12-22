@@ -483,6 +483,7 @@ export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
   const keyIssues = Array.isArray(dataObj?.key_issues)
     ? dataObj.key_issues.map((item) => String(item).trim()).filter(Boolean)
     : [];
+  const needsHuman = dataObj?.needs_human === true || dataObj?.needsHuman === true;
 
   return {
     parsed: Boolean(dataObj) || verdictSource === 'review-file',
@@ -490,6 +491,7 @@ export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
     verdictSource,
     blockingCount,
     actionItemsCount,
+    needsHuman,
     summary,
     keyIssues,
     warnings,
@@ -944,6 +946,11 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     `- **Replans Triggered**: ${state.replanCount || 0}/${state.config.maxReplans ?? 1}`,
     `- **Audit 1 Verdict**: \`${state.audit1Verdict || 'N/A'}\` (blocking: ${state.audit1BlockingCount})`,
     `- **Audit 2 Verdict**: \`${state.audit2Verdict || 'SKIPPED'}\``,
+    `- **Review Unresolved Warning**: ${
+      state.reviewUnresolvedWarning
+        ? `Audit 2 still ${state.reviewUnresolvedWarning.verdict || 'RE_REVIEW'} after final fix (not re-audited; blocking=${state.reviewUnresolvedWarning.blockingCount ?? 0}, actionItems=${state.reviewUnresolvedWarning.actionItemsCount ?? 0})${state.reviewUnresolvedWarning.summary ? ` — ${state.reviewUnresolvedWarning.summary}` : ''}`
+        : 'none'
+    }`,
     `- **Refine Unresolved Warning**: ${
       state.refineUnresolvedWarning
         ? [
@@ -972,6 +979,9 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
       if (Array.isArray(info.protectedAiRestored) && info.protectedAiRestored.length > 0) {
         extra.push(`protectedAiRestored=${info.protectedAiRestored.join('+')}`);
       }
+      if (info.verifyRetries) extra.push(`verifyRetries=${info.verifyRetries}`);
+      if (info.replans) extra.push(`replans=${info.replans}`);
+      if (info.checkpoint) extra.push(`checkpoint=${String(info.checkpoint).slice(0, 8)}`);
       if (info.questionCount != null) {
         extra.push(
           `questions=${info.questionCount}${info.blockingCount != null ? ` (blocking=${info.blockingCount})` : ''}`,
@@ -1012,6 +1022,13 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     ...(state.archiveDir ? [`- Run Archive: \`${state.archiveDir}\``] : []),
     '- Audit 1: `.ai/review-1.md`',
     ...(state.audit2Verdict ? ['- Audit 2: `.ai/review-2.md`'] : []),
+    ...(fs.existsSync(path.join(cwd, '.ai', 'self-review.md')) ? ['- Self Review: `.ai/self-review.md`'] : []),
+    ...(fs.existsSync(path.join(cwd, '.ai', 'fix-1-response.md'))
+      ? ['- Fix 1 Response: `.ai/fix-1-response.md`']
+      : []),
+    ...(fs.existsSync(path.join(cwd, '.ai', 'fix-2-response.md'))
+      ? ['- Fix 2 Response: `.ai/fix-2-response.md`']
+      : []),
     '- Logs: `.ai/run.log`',
   ];
 
@@ -1059,6 +1076,7 @@ export async function runPipeline({
     state.replans = state.replans || [];
     state.sessions = { coderRefine: null, ...state.sessions };
     state.refineNeedsHuman = null;
+    state.auditNeedsHuman = null;
     saveState(cwd, state);
     logger.step(`Resuming DuoFlow from checkpoint (${state.completedSteps.length} steps already done)`);
   } else {
@@ -1405,16 +1423,6 @@ export async function runPipeline({
       'utf8',
     );
 
-    // Clear stale blocker.md so the next fresh coder turn does not re-trigger falsely
-    const blockerPath = path.join(cwd, '.ai', 'blocker.md');
-    if (fs.existsSync(blockerPath)) {
-      try {
-        fs.unlinkSync(blockerPath);
-      } catch {
-        // ignore
-      }
-    }
-
     const record = {
       at: new Date().toISOString(),
       stage: stageLabel,
@@ -1452,6 +1460,16 @@ export async function runPipeline({
         logger.warn(
           'ROLLBACK_AND_REPLAN requested but safe git rollback is unavailable (dirty initial tree or no ref); continuing with PATCH_PLAN semantics.',
         );
+      }
+    }
+
+    // Clear stale blocker.md only when continuing with a fresh coder turn; keep it for human inspection on ABORT_TO_HUMAN.
+    const blockerPath = path.join(cwd, '.ai', 'blocker.md');
+    if (fs.existsSync(blockerPath)) {
+      try {
+        fs.unlinkSync(blockerPath);
+      } catch {
+        // ignore
       }
     }
 
@@ -2083,6 +2101,27 @@ export async function runPipeline({
       });
       const { verdict, blockingCount, actionItemsCount } = audit;
 
+      if (audit.needsHuman) {
+        state.auditNeedsHuman = {
+          stage: 'audit_1',
+          verdict,
+          blockingCount,
+          actionItemsCount,
+          summary: audit.summary || 'Human decision required (see .ai/review-1.md)',
+          at: new Date().toISOString(),
+        };
+        saveState(cwd, state);
+        if (audit.summary) {
+          logger.warn(`  [Neo audit-1] ${audit.summary}`);
+        }
+        const err = new Error(
+          `Neo requested human input during audit_1: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-1.md and update .ai/plan.md if needed), then run \`duoflow --resume\`.`,
+        );
+        err.needsHuman = true;
+        err.retryable = false;
+        throw err;
+      }
+      state.auditNeedsHuman = null;
       state.audit1Verdict = verdict;
       state.audit1BlockingCount = blockingCount;
       state.audit1HasActionItems = actionItemsCount > 0 || blockingCount > 0 || verdict === 'RE_REVIEW';
@@ -2115,7 +2154,7 @@ export async function runPipeline({
     if (!isDone('fix_1')) {
       const audit1Info = state.steps.audit_1 || {};
       const hasAudit1ActionItems =
-        state.audit1HasActionItems === undefined
+        state.audit1HasActionItems == null
           ? Number(audit1Info.actionItemsCount || 0) > 0 ||
             Number(audit1Info.blockingCount || 0) > 0 ||
             audit1Info.verdict === 'RE_REVIEW'
@@ -2168,11 +2207,18 @@ export async function runPipeline({
           state.checkpoints.cp1 &&
           state.checkpoints.cp2 &&
           state.checkpoints.cp1 !== state.checkpoints.cp2;
+        const diffNote = hasIncrementalRefs
+          ? 'Incremental diff of fix_1 checkpoint (cp1..cp2) since Audit 1.'
+          : 'Full diff since base commit..cp2 because fix_1 produced no new checkpoint (NOT a small incremental diff).';
+        if (!hasIncrementalRefs) {
+          logger.info('Audit 2 is using a full diff (baseCommit..cp2) because cp1 === cp2.');
+        }
         git.writeDiffFile(cwd, {
           fromRef: hasIncrementalRefs ? state.checkpoints.cp1 : state.baseCommit,
           toRef: state.checkpoints.cp2,
           outPath: diffPath,
           maxChars: config.maxDiffChars,
+          note: diffNote,
         });
 
         const review2Path = path.join(cwd, '.ai', 'review-2.md');
@@ -2224,7 +2270,39 @@ export async function runPipeline({
         });
         const { verdict, blockingCount, actionItemsCount } = audit;
 
+        if (audit.needsHuman) {
+          state.auditNeedsHuman = {
+            stage: 'audit_2',
+            verdict,
+            blockingCount,
+            actionItemsCount,
+            summary: audit.summary || 'Human decision required (see .ai/review-2.md)',
+            at: new Date().toISOString(),
+          };
+          saveState(cwd, state);
+          if (audit.summary) {
+            logger.warn(`  [Neo audit-2] ${audit.summary}`);
+          }
+          const err = new Error(
+            `Neo requested human input during audit_2: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-2.md and update .ai/plan.md if needed), then run \`duoflow --resume\`.`,
+          );
+          err.needsHuman = true;
+          err.retryable = false;
+          throw err;
+        }
+        state.auditNeedsHuman = null;
         state.audit2Verdict = verdict;
+        state.reviewUnresolvedWarning =
+          verdict === 'RE_REVIEW'
+            ? {
+                stage: 'audit_2',
+                verdict,
+                blockingCount,
+                actionItemsCount,
+                summary: audit.summary || null,
+                at: new Date().toISOString(),
+              }
+            : null;
 
         logger.ok(
           `Audit 2 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount}${audit.verdictSource !== 'structured' ? `, source=${audit.verdictSource}` : ''})`,
@@ -2254,11 +2332,12 @@ export async function runPipeline({
 
     if (!isDone('fix_2')) {
       const audit2Info = state.steps.audit_2 || {};
+      const audit2Verdict = audit2Info.verdict || state.audit2Verdict;
       const needFix2 =
         !audit2Info.skipped &&
         (Number(audit2Info.actionItemsCount || 0) > 0 ||
           Number(audit2Info.blockingCount || 0) > 0 ||
-          audit2Info.verdict === 'RE_REVIEW');
+          audit2Verdict === 'RE_REVIEW');
 
       if (!needFix2) {
         recordStepResult(state, 'fix_2', { skipped: true, reason: 'no_audit2_fixes' });
@@ -2308,6 +2387,26 @@ export async function runPipeline({
       outPath: finalStatPath,
       maxChars: 24_000,
     });
+
+    const audit2FinalInfo = state.steps.audit_2 || {};
+    const audit2FinalVerdict = audit2FinalInfo.verdict || state.audit2Verdict;
+    if (!audit2FinalInfo.skipped && audit2FinalVerdict === 'RE_REVIEW') {
+      state.reviewUnresolvedWarning = {
+        stage: 'audit_2',
+        verdict: 'RE_REVIEW',
+        blockingCount: Number(
+          audit2FinalInfo.blockingCount ?? state.reviewUnresolvedWarning?.blockingCount ?? 0,
+        ),
+        actionItemsCount: Number(
+          audit2FinalInfo.actionItemsCount ?? state.reviewUnresolvedWarning?.actionItemsCount ?? 0,
+        ),
+        summary: audit2FinalInfo.summary || state.reviewUnresolvedWarning?.summary || null,
+        fixAttempted: Boolean(isDone('fix_2') && !state.steps.fix_2?.skipped),
+        at: state.reviewUnresolvedWarning?.at || new Date().toISOString(),
+      };
+    } else {
+      state.reviewUnresolvedWarning = null;
+    }
 
     state.finishedAt = new Date().toISOString();
     let summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
@@ -2399,15 +2498,23 @@ export async function runPipeline({
     }
 
     const finalVerdict = state.audit2Verdict || state.audit1Verdict || 'DONE';
-    const doneComment = formalReportPath
-      ? `✅ DuoFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
-      : `✅ DuoFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
+    const unresolvedReview = state.reviewUnresolvedWarning;
+    const doneComment = unresolvedReview
+      ? `⚠️ DuoFlow 完成但终审仍为 ${finalVerdict}（未复审）· 请查看 .ai/review-2.md 与 .ai/report.md`
+      : formalReportPath
+        ? `✅ DuoFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
+        : `✅ DuoFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
     syncOrcaBadge({
-      icon: '✅',
+      icon: unresolvedReview ? '⚠️' : '✅',
       comment: doneComment,
       workspaceStatus: 'in-review',
       unread: true,
     });
+    if (unresolvedReview) {
+      logger.warn(
+        `DuoFlow completed with Review Unresolved Warning: ${finalVerdict} (fix attempt not re-audited). See .ai/review-2.md and .ai/summary.md.`,
+      );
+    }
     logger.ok(`DuoFlow completed! Summary written to ${summaryPath}`);
 
     const finalStatsBlock = renderStatsTables(computeRunStats(state), { title: 'DuoFlow 执行统计' });
@@ -2443,7 +2550,7 @@ export async function runPipeline({
     logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
     logger.info(
       err.needsHuman
-        ? 'Answer the [OPEN] items in .ai/plan.md and run `duoflow --resume` to continue.'
+        ? 'Resolve the requested human input (see .ai/plan.md / .ai/review-*.md) and run `duoflow --resume` to continue.'
         : 'Fix the issue and run `duoflow --resume` to continue from this checkpoint.',
     );
     try {

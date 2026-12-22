@@ -15,6 +15,7 @@ import {
   detectProjectVerifyCommands,
   extractVerifyCommandsFromPlan,
   resolveVerifyCommands,
+  runVerifySuite,
 } from '../src/verify.mjs';
 import {
   archiveRunArtifacts,
@@ -39,7 +40,7 @@ import {
   preflightPlan,
   runPipeline,
 } from '../src/pipeline.mjs';
-import { REFINE_ANSWER_SCHEMA, REFINE_ASK_SCHEMA } from '../src/prompts.mjs';
+import { AUDIT_VERDICT_SCHEMA, PROMPTS, REFINE_ANSWER_SCHEMA, REFINE_ASK_SCHEMA } from '../src/prompts.mjs';
 import { extractMarkdownSection, inspectVerifyCommandsSection } from '../src/verify.mjs';
 import {
   STATS_APPENDIX_MARKER,
@@ -866,6 +867,7 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
         if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
+        fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Missing STRIPE_TEST_KEY\n', 'utf8');
         return { sessionId: 's_impl', text: 'Missing STRIPE_KEY\nNEED_REPLAN: missing key', durationSec: 1, usage: { total_tokens: 10 } };
       },
       agy: async (opts) => {
@@ -897,6 +899,10 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
     assert.equal(failedState.status, 'circuit_broken');
     assert.equal(failedState.replanCount, 1);
     assert.equal(failedState.replans[0].decision, 'ABORT_TO_HUMAN');
+    assert.ok(
+      fs.existsSync(path.join(dir, '.ai', 'blocker.md')),
+      'blocker.md must be preserved for human inspection on ABORT_TO_HUMAN',
+    );
     assert.equal(orca.calls.at(-1).unread, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2724,6 +2730,209 @@ test('pipeline: audit fail-closed verdict, stale review cleanup, and protected .
     assert.ok(review2.includes('## Harness Verdict'));
     assert.ok(review2.includes('VERDICT: RE_REVIEW'));
     assert.equal(state.status, 'completed');
+    assert.equal(state.reviewUnresolvedWarning.verdict, 'RE_REVIEW');
+    assert.equal(state.reviewUnresolvedWarning.fixAttempted, true);
+    const summary = fs.readFileSync(path.join(dir, '.ai', 'summary.md'), 'utf8');
+    assert.ok(summary.includes('Review Unresolved Warning'));
+    assert.ok(summary.includes('Audit 2 still RE_REVIEW'));
+    assert.ok(summary.includes('fix_2'));
+    assert.ok(orca.calls.at(-1).comment.includes('终审仍为 RE_REVIEW'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit/review prompts declare output contract, evidence format, and protected inputs', () => {
+  assert.ok(AUDIT_VERDICT_SCHEMA.required.includes('needs_human'));
+  assert.equal(AUDIT_VERDICT_SCHEMA.properties.needs_human.type, 'boolean');
+
+  const audit1 = PROMPTS.neoAudit1();
+  assert.ok(audit1.includes('needs_human'));
+  assert.ok(audit1.includes('path:line'));
+  assert.ok(audit1.includes('[TRUNCATED]'));
+  assert.ok(audit1.includes('action_items_count'));
+
+  const audit2 = PROMPTS.neoAudit2();
+  assert.ok(audit2.includes('Replan Log'));
+  assert.ok(audit2.includes('fix-1-response.md'));
+  assert.ok(audit2.includes('full diff'));
+  assert.ok(audit2.includes('needs_human'));
+
+  const fix1 = PROMPTS.coderFixAudit1();
+  assert.ok(fix1.includes('fix-1-response.md'));
+  assert.ok(fix1.includes('Do NOT edit `.ai/review-1.md` or `.ai/plan.md`'));
+
+  const fix2 = PROMPTS.coderFixAudit2();
+  assert.ok(fix2.includes('fix-2-response.md'));
+  assert.ok(fix2.includes('NEED_REPLAN'));
+
+  const selfReview = PROMPTS.coderSelfReviewFresh();
+  assert.ok(selfReview.includes('self-review.md'));
+  assert.ok(selfReview.includes('Do NOT edit `.ai/plan.md`'));
+});
+
+test('verify suite clears stale verify-error.log on a passing run', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-verify-'));
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    const errLog = path.join(dir, '.ai', 'verify-error.log');
+    fs.writeFileSync(errLog, 'STALE ERROR FROM PREVIOUS STAGE\n', 'utf8');
+    const res = await runVerifySuite(dir, ['node -e "process.exit(0)"'], { timeoutMs: 15000 });
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(errLog), false, 'stale verify-error.log must be removed before/after passing verify');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeDiffFile preserves full stat/context on truncation and emits unified diffs for untracked files', () => {
+  const dir = makeTempGitRepo();
+  try {
+    const git = createGitGuard();
+    fs.writeFileSync(path.join(dir, 'new-one.js'), 'const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'new-two.js'), 'x'.repeat(9000), 'utf8');
+
+    const out1 = path.join(dir, '.ai', 'self.diff');
+    git.writeDiffFile(dir, {
+      fromRef: git.getHeadCommit(dir),
+      toRef: null,
+      outPath: out1,
+      maxChars: 200_000,
+      note: 'self review diff',
+    });
+    const text1 = fs.readFileSync(out1, 'utf8');
+    assert.ok(text1.includes('# Diff Context'));
+    assert.ok(text1.includes('- Range: '));
+    assert.ok(text1.includes('- Note: self review diff'));
+    assert.ok(text1.includes('Untracked files (2'));
+    assert.ok(text1.includes('diff --git a/new-one.js b/new-one.js'));
+    assert.ok(text1.includes('--- /dev/null'));
+    assert.ok(text1.includes('+++ b/new-one.js'));
+    assert.ok(text1.includes('+const a = 1;'));
+    assert.ok(text1.includes('file truncated at 8000 chars'));
+
+    const out2 = path.join(dir, '.ai', 'small.diff');
+    const res = git.writeDiffFile(dir, {
+      fromRef: null,
+      toRef: null,
+      outPath: out2,
+      maxChars: 500,
+      note: 'TRUNCATION_TEST',
+    });
+    const text2 = fs.readFileSync(out2, 'utf8');
+    assert.equal(res.truncated, true);
+    assert.ok(text2.includes('TRUNCATION_TEST'));
+    assert.ok(text2.includes('# Diff Stat'));
+    assert.ok(text2.includes('... [TRUNCATED'));
+    assert.ok(text2.length <= 520, `truncated diff should stay near maxChars, got ${text2.length}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: audit needs_human pauses cleanly and --resume re-runs audit after human input', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir);
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let audit1Calls = 0;
+
+    const makeDeps = () => ({
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const impl = 1;\n', 'utf8');
+          return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow self-review (fresh)') {
+          return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow report') {
+          return { sessionId: 's_report', text: '# Report\n', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        throw new Error(`Unexpected opencode call: ${opts.title}`);
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'audit-1-verdict') {
+          audit1Calls += 1;
+          if (audit1Calls === 1) {
+            fs.writeFileSync(
+              path.join(dir, '.ai', 'review-1.md'),
+              '# Audit 1\n\nVERDICT: RE_REVIEW\n\n- [blocking] `app.js:1` Need product decision on API contract.\n',
+              'utf8',
+            );
+            return {
+              text: 'need human',
+              structuredOutput: {
+                verdict: 'RE_REVIEW',
+                blocking_count: 1,
+                action_items_count: 1,
+                needs_human: true,
+                summary: 'Need product decision on API contract',
+                key_issues: ['app.js:1 Decide API contract'],
+              },
+              conversationId: 'c_a1',
+              durationSec: 1,
+              usage: { total_tokens: 1 },
+            };
+          }
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# Audit 1\n\nVERDICT: APPROVE\n', 'utf8');
+          return {
+            text: 'ok',
+            structuredOutput: {
+              verdict: 'APPROVE',
+              blocking_count: 0,
+              action_items_count: 0,
+              needs_human: false,
+              summary: 'Resolved after human input',
+              key_issues: [],
+            },
+            conversationId: 'c_a1b',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        }
+        throw new Error(`Unexpected agy call: ${opts.schemaName}`);
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        runPipeline({
+          cwd: dir,
+          config: resolveConfig(dir, { slug: 'audit-needs-human' }),
+          mode: 'from-plan',
+          deps: makeDeps(),
+        }),
+      /requested human input during audit_1/,
+    );
+
+    let state = loadState(dir);
+    assert.equal(state.status, 'needs_human');
+    assert.equal(state.auditNeedsHuman.stage, 'audit_1');
+    assert.ok(!state.completedSteps.includes('audit_1'));
+    assert.ok(fs.existsSync(path.join(dir, '.ai', 'review-1.md')));
+    assert.ok(orca.calls.at(-1).comment.includes('等待人工确认'));
+
+    const resumed = await runPipeline({
+      cwd: dir,
+      config: resolveConfig(dir, { slug: 'audit-needs-human' }),
+      mode: 'resume',
+      resume: true,
+      deps: makeDeps(),
+    });
+    assert.equal(resumed.state.status, 'completed');
+    assert.equal(resumed.state.audit1Verdict, 'APPROVE');
+    assert.equal(resumed.state.auditNeedsHuman, null);
+    assert.equal(audit1Calls, 2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

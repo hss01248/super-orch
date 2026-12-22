@@ -264,6 +264,15 @@ export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000
 }
 
 export async function runVerifySuite(cwd, commands, { timeoutMs = 5 * 60 * 1000, logger = null } = {}) {
+  const errLogPath = path.join(cwd, '.ai', 'verify-error.log');
+  // Clear any stale failure log from an earlier stage/attempt so replan/verify-fix never read outdated errors.
+  if (fs.existsSync(errLogPath)) {
+    try {
+      fs.unlinkSync(errLogPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
   if (!commands || commands.length === 0) {
     return { ok: true, skipped: true, results: [] };
   }
@@ -274,7 +283,6 @@ export async function runVerifySuite(cwd, commands, { timeoutMs = 5 * 60 * 1000,
     const res = await runSingleCommand(cwd, command, { timeoutMs, logger });
     results.push(res);
     if (!res.ok) {
-      const errLogPath = path.join(cwd, '.ai', 'verify-error.log');
       fs.mkdirSync(path.dirname(errLogPath), { recursive: true });
       const truncated = res.output.length > 24_000 ? res.output.slice(-24_000) : res.output;
       fs.writeFileSync(

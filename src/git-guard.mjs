@@ -104,7 +104,63 @@ const NOISE_EXCLUDES = [
   ':!*.map',
 ];
 
-export function writeDiffFile(cwd, { fromRef = null, toRef = null, outPath, maxChars = 120_000 }) {
+const UNTRACKED_PATCH_FILE_LIMIT = 30;
+const UNTRACKED_FILE_CHAR_LIMIT = 8000;
+
+function collectUntrackedFiles(cwd) {
+  return (git(cwd, ['ls-files', '--others', '--exclude-standard', '--', '.', ...NOISE_EXCLUDES], { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function buildUntrackedPatch(cwd, untrackedFiles) {
+  const shown = untrackedFiles.slice(0, UNTRACKED_PATCH_FILE_LIMIT);
+  const omitted = untrackedFiles.slice(UNTRACKED_PATCH_FILE_LIMIT);
+  const patches = [];
+  for (const rel of shown) {
+    const full = path.join(cwd, rel);
+    let content = '';
+    let truncatedFile = false;
+    try {
+      content = fs.readFileSync(full, 'utf8');
+    } catch {
+      patches.push(`diff --git a/${rel} b/${rel}\nnew file (binary or unreadable): ${rel}\n`);
+      continue;
+    }
+    if (content.length > UNTRACKED_FILE_CHAR_LIMIT) {
+      truncatedFile = true;
+      content = content.slice(0, UNTRACKED_FILE_CHAR_LIMIT);
+    }
+    const lines = content.split(/\r?\n/);
+    const body = lines.map((line) => `+${line}`).join('\n');
+    patches.push(
+      [
+        `diff --git a/${rel} b/${rel}`,
+        'new file mode 100644',
+        '--- /dev/null',
+        `+++ b/${rel}`,
+        `@@ -0,0 +1,${lines.length} @@`,
+        body,
+        ...(truncatedFile
+          ? [`... [file truncated at ${UNTRACKED_FILE_CHAR_LIMIT} chars; read ${rel} directly] ...`]
+          : []),
+        '',
+      ].join('\n'),
+    );
+  }
+  if (omitted.length > 0) {
+    patches.push(
+      `# Untracked files omitted from patch (${omitted.length}): ${omitted.join(', ')}\n`,
+    );
+  }
+  return { patches, shown, omitted };
+}
+
+export function writeDiffFile(
+  cwd,
+  { fromRef = null, toRef = null, outPath, maxChars = 120_000, note = null },
+) {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   if (!isGitRepo(cwd)) {
     fs.writeFileSync(outPath, '# Not a git repository\n', 'utf8');
@@ -113,6 +169,8 @@ export function writeDiffFile(cwd, { fromRef = null, toRef = null, outPath, maxC
 
   let stat = '';
   let diff = '';
+  let untrackedFiles = [];
+  let omittedUntracked = [];
 
   if (fromRef && toRef) {
     stat = (git(cwd, ['diff', '--stat', `${fromRef}..${toRef}`, '--', '.', ...NOISE_EXCLUDES], { allowFail: true }) || '').trim();
@@ -121,37 +179,59 @@ export function writeDiffFile(cwd, { fromRef = null, toRef = null, outPath, maxC
     // Include untracked files summary + tracked diff against fromRef
     stat = (git(cwd, ['diff', '--stat', fromRef, '--', '.', ...NOISE_EXCLUDES], { allowFail: true }) || '').trim();
     diff = git(cwd, ['diff', fromRef, '--', '.', ...NOISE_EXCLUDES], { allowFail: true }) || '';
-    const untracked = (
-      git(cwd, ['ls-files', '--others', '--exclude-standard', '--', '.', ':!.ai'], { allowFail: true }) || ''
-    )
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (untracked.length > 0) {
-      const extra = [];
-      for (const rel of untracked.slice(0, 30)) {
-        const full = path.join(cwd, rel);
-        try {
-          const content = fs.readFileSync(full, 'utf8');
-          extra.push(`\n--- /dev/null\n+++ b/${rel}\n${content.slice(0, 8000)}\n`);
-        } catch {
-          extra.push(`\n# Untracked binary or unreadable file: ${rel}\n`);
-        }
-      }
-      diff += extra.join('\n');
+    untrackedFiles = collectUntrackedFiles(cwd);
+    if (untrackedFiles.length > 0) {
+      const untrackedStatLine = `# Untracked files (${untrackedFiles.length}, not in git diff --stat): ${untrackedFiles.slice(0, 20).join(', ')}${untrackedFiles.length > 20 ? ` ... (+${untrackedFiles.length - 20} more)` : ''}`;
+      stat = stat ? `${stat}\n${untrackedStatLine}` : untrackedStatLine;
+      const untrackedPatch = buildUntrackedPatch(cwd, untrackedFiles);
+      omittedUntracked = untrackedPatch.omitted;
+      diff += `\n${untrackedPatch.patches.join('\n')}`;
     }
   } else {
     stat = getStatusShort(cwd);
     diff = git(cwd, ['diff', '--', '.', ...NOISE_EXCLUDES], { allowFail: true }) || '';
+    untrackedFiles = collectUntrackedFiles(cwd);
+    if (untrackedFiles.length > 0) {
+      const untrackedPatch = buildUntrackedPatch(cwd, untrackedFiles);
+      omittedUntracked = untrackedPatch.omitted;
+      diff += `\n${untrackedPatch.patches.join('\n')}`;
+    }
   }
 
+  const shortRef = (ref) => String(ref).slice(0, 12);
+  const rangeLabel =
+    fromRef && toRef
+      ? `${shortRef(fromRef)}..${shortRef(toRef)}`
+      : fromRef
+        ? `${shortRef(fromRef)}..working-tree`
+        : 'working-tree';
+  const contextBlock = [
+    '# Diff Context',
+    `- Range: ${rangeLabel}`,
+    ...(note ? [`- Note: ${note}`] : []),
+    ...(untrackedFiles.length > 0
+      ? [`- Untracked files: ${untrackedFiles.length} (shown up to ${UNTRACKED_PATCH_FILE_LIMIT}${omittedUntracked.length > 0 ? `, omitted ${omittedUntracked.length}` : ''})`]
+      : []),
+    '',
+    '',
+  ].join('\n');
+  const statBlock = `# Diff Stat\n${stat || '(no tracked changes)'}\n\n`;
+  const patchHeader = '# Diff Patch\n';
+  const fullContent = `${contextBlock}${statBlock}${patchHeader}${diff}`;
+
   let truncated = false;
-  let content = `# Diff Stat\n${stat || '(no tracked changes)'}\n\n# Diff Patch\n${diff}`;
-  if (content.length > maxChars) {
+  let content = fullContent;
+  if (fullContent.length > maxChars) {
     truncated = true;
-    content =
-      content.slice(0, maxChars) +
-      `\n\n... [TRUNCATED: full diff exceeded ${maxChars} chars; inspect individual files directly if needed] ...\n`;
+    const truncNote = `\n\n... [TRUNCATED: full diff exceeded ${maxChars} chars. Full changed-file stat/context is preserved above; inspect omitted files directly via git diff / file reads.] ...\n`;
+    const fixedLen = contextBlock.length + statBlock.length + patchHeader.length + truncNote.length;
+    const available = maxChars - fixedLen;
+    if (available <= 0) {
+      const prefixBudget = Math.max(0, maxChars - truncNote.length);
+      content = `${`${contextBlock}${statBlock}${patchHeader}`.slice(0, prefixBudget)}${truncNote}`;
+    } else {
+      content = `${contextBlock}${statBlock}${patchHeader}${diff.slice(0, available)}${truncNote}`;
+    }
   }
 
   fs.writeFileSync(outPath, content, 'utf8');
@@ -160,6 +240,8 @@ export function writeDiffFile(cwd, { fromRef = null, toRef = null, outPath, maxC
     truncated,
     stat,
     empty: !stat && !diff.trim(),
+    untrackedCount: untrackedFiles.length,
+    omittedUntracked,
   };
 }
 

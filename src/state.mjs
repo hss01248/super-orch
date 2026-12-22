@@ -86,6 +86,8 @@ export function createInitialState(
     audit1BlockingCount: 0,
     audit1HasActionItems: true,
     audit2Verdict: null,
+    auditNeedsHuman: null,
+    reviewUnresolvedWarning: null,
     sessions: {
       coderRefine: null,
       coderImpl: null,

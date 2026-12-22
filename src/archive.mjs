@@ -6,8 +6,11 @@ import { extractMarkdownSection } from './verify.mjs';
 const ARCHIVE_FILES = [
   'task.md',
   'plan.md',
+  'self-review.md',
   'review-1.md',
   'review-2.md',
+  'fix-1-response.md',
+  'fix-2-response.md',
   'blocker.md',
   'replan-handoff.md',
   'summary.md',
@@ -104,8 +107,11 @@ export function cleanStaleRunArtifacts(cwd) {
   const aiDir = path.join(cwd, '.ai');
   if (!fs.existsSync(aiDir)) return;
   const staleFiles = [
+    'self-review.md',
     'review-1.md',
     'review-2.md',
+    'fix-1-response.md',
+    'fix-2-response.md',
     'blocker.md',
     'replan-handoff.md',
     'replan-context.diff',
