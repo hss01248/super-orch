@@ -254,7 +254,9 @@ superorch --init-plan
 ```json
 {
   "neoModel": "gemini-4-neon-high",
+  "neoEffort": "high",
   "coderModel": "opencode-go/deepseek-v4.1-flash",
+  "coderEffort": "high",
   "maxRefineRounds": 2,
   "maxVerifyRetries": 2,
   "maxReplans": 1,
@@ -280,7 +282,9 @@ superorch --init-plan
 | `--stats` | - | 扫描 `.ai/archive/*/state.json` 汇总历次任务分模型耗时与 Token |
 | `--spawn` | `false` | 通过 `orca terminal create` 在当前 Worktree 开托管终端异步运行 |
 | `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |
+| `--neo-effort <level>` | `high`（或随模型后缀推导） | 显式传给 `agy --effort`（`none\|low\|medium\|high\|xhigh\|max\|default`） |
 | `--coder-model <id>` | `opencode-go/deepseek-v4.1-flash` | 细化、编码、自审、修复与报告提炼模型 |
+| `--coder-effort <level>` | `high` | 拼接为 `opencode --model <id>#<variant>`（`low\|high\|max\|default`；模型 ID 自带 `#variant` 时跳过） |
 | `--rounds <n>` | `2` | DeepSeek ↔ Neo 最大讨论轮数（支持 `NO_QUESTIONS` 早停） |
 | `--verify "<cmd>"` / `--no-verify` | 自动解析 | 显式指定或关闭校验熔断命令 |
 | `--verify-retries <n>` | `2` | 校验失败时同会话自动修复次数 |
@@ -322,7 +326,7 @@ superorch/
 │       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
 ├── skill/superorch/SKILL.md    # Orca GUI /superorch 交接技能
 ├── scripts/install-skill.mjs # 安装全局技能脚本
-├── test/superorch.test.mjs     # 46 项全路径单元测试（node:test，零外部依赖）
+├── test/superorch.test.mjs     # 47 项全路径单元测试（node:test，零外部依赖）
 └── LICENSE                   # MIT License
 ```
 

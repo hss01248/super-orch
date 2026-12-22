@@ -3,7 +3,9 @@ import path from 'node:path';
 
 export const DEFAULT_CONFIG = {
   neoModel: 'gemini-4-neon-high',
+  neoEffort: 'high',
   coderModel: 'opencode-go/deepseek-v4.1-flash',
+  coderEffort: 'high',
   maxRefineRounds: 2,
   maxVerifyRetries: 2,
   maxReplans: 1,
@@ -41,8 +43,22 @@ export function readFlowConfig(cwd) {
   return {};
 }
 
+function normalizeEffort(value) {
+  if (value === null || value === undefined) return null;
+  const cleaned = String(value).trim().toLowerCase();
+  if (!cleaned || cleaned === 'auto' || cleaned === 'default') return null;
+  return cleaned;
+}
+
+function inferEffortFromModelSuffix(model) {
+  const match = String(model || '').trim().match(/-(none|low|medium|high|xhigh|max)$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
 export function resolveConfig(cwd, cliOverrides = {}) {
   const fileCfg = readFlowConfig(cwd);
+  const explicitNeoEffort =
+    cliOverrides.neoEffort !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'neoEffort');
   const merged = {
     ...DEFAULT_CONFIG,
     ...fileCfg,
@@ -53,6 +69,14 @@ export function resolveConfig(cwd, cliOverrides = {}) {
       merged[key] = value;
     }
   }
+
+  merged.neoEffort = explicitNeoEffort
+    ? normalizeEffort(merged.neoEffort)
+    : inferEffortFromModelSuffix(merged.neoModel) || DEFAULT_CONFIG.neoEffort;
+  merged.coderEffort =
+    typeof merged.coderModel === 'string' && merged.coderModel.includes('#')
+      ? null
+      : normalizeEffort(merged.coderEffort);
 
   if (typeof merged.verify === 'string') {
     merged.verify = merged.verify.trim() ? [merged.verify.trim()] : null;

@@ -71,7 +71,9 @@ export function createInitialState(
     },
     config: {
       neoModel: config.neoModel,
+      neoEffort: config.neoEffort ?? null,
       coderModel: config.coderModel,
+      coderEffort: config.coderEffort ?? null,
       maxRefineRounds: config.maxRefineRounds,
       maxVerifyRetries: config.maxVerifyRetries,
       maxReplans: config.maxReplans,

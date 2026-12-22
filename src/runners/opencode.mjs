@@ -197,10 +197,19 @@ export function parseOpencodeNdjson(stdout) {
   };
 }
 
+export function formatOpencodeModel(model, effort = null) {
+  const base = String(model || '').trim();
+  if (!base || base.includes('#')) return base;
+  const eff = effort ? String(effort).trim().toLowerCase() : '';
+  if (!eff || eff === 'auto' || eff === 'default') return base;
+  return `${base}#${eff}`;
+}
+
 export async function runOpencode({
   cwd,
   prompt,
   model = 'opencode-go/deepseek-v4.1-flash',
+  effort = null,
   sessionId = null,
   standalone = true,
   title = null,
@@ -211,10 +220,11 @@ export async function runOpencode({
   logger = null,
 }) {
   const bin = resolveOpencodeBin();
+  const effectiveModel = formatOpencodeModel(model, effort);
   const args = ['run'];
 
   if (standalone) args.push('--standalone');
-  args.push('--model', model, '--auto', '--archived', '--format', 'json');
+  args.push('--model', effectiveModel, '--auto', '--archived', '--format', 'json');
 
   if (sessionId) {
     args.push('--session', sessionId);
@@ -227,7 +237,7 @@ export async function runOpencode({
   const startedAt = Date.now();
   if (logger) {
     logger.info(
-      `Running opencode (${model})${sessionId ? ` [session:${sessionId.slice(0, 12)}...]` : ' [fresh session]'}...`,
+      `Running opencode (${effectiveModel})${sessionId ? ` [session:${sessionId.slice(0, 12)}...]` : ' [fresh session]'}...`,
     );
   }
 

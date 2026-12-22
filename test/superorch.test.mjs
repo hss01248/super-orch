@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { resolveConfig } from '../src/config.mjs';
 import { createLogger, formatLocalTime, loadState } from '../src/state.mjs';
 import { parseAgyJsonOutput, parseAgyStreamJson } from '../src/runners/agy.mjs';
-import { formatTextSnippet, formatToolUseSummary, parseOpencodeNdjson } from '../src/runners/opencode.mjs';
+import { formatOpencodeModel, formatTextSnippet, formatToolUseSummary, parseOpencodeNdjson } from '../src/runners/opencode.mjs';
 import { createActivityReporter, isReadOnlyShellCommand } from '../src/activity-reporter.mjs';
 import { createGitGuard, extractAddedLineHints, getChangedFiles } from '../src/git-guard.mjs';
 import {
@@ -3406,6 +3406,70 @@ test('stats and pre-audit helpers: computeReviewMetrics, collectArchiveStats rev
     assert.ok(preLines.some((l) => l.includes('Dirty Start Warning')));
     assert.ok(preLines.some((l) => l.includes('self-review.md')));
     assert.ok(preLines.some((l) => l.includes('B1')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('effort config and opencode variant formatting pass through to runners', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    const def = resolveConfig(dir);
+    assert.equal(def.neoEffort, 'high');
+    assert.equal(def.coderEffort, 'high');
+
+    const inferred = resolveConfig(dir, { neoModel: 'gemini-4-neon-xhigh' });
+    assert.equal(inferred.neoEffort, 'xhigh');
+
+    const explicit = resolveConfig(dir, { neoModel: 'gemini-4-neon-xhigh', neoEffort: 'max', coderEffort: 'low' });
+    assert.equal(explicit.neoEffort, 'max');
+    assert.equal(explicit.coderEffort, 'low');
+
+    const presetVariant = resolveConfig(dir, { coderModel: 'opencode-go/deepseek-v4.1-flash#max' });
+    assert.equal(presetVariant.coderEffort, null);
+
+    assert.equal(formatOpencodeModel('opencode-go/deepseek-v4.1-flash', 'high'), 'opencode-go/deepseek-v4.1-flash#high');
+    assert.equal(formatOpencodeModel('opencode-go/deepseek-v4.1-flash#max', 'low'), 'opencode-go/deepseek-v4.1-flash#max');
+    assert.equal(formatOpencodeModel('opencode-go/deepseek-v4.1-flash', 'default'), 'opencode-go/deepseek-v4.1-flash');
+
+    writeMinimalLockedPlan(dir);
+    const seen = { agy: [], opencode: [] };
+    const { state } = await runPipeline({
+      cwd: dir,
+      config: resolveConfig(dir, { neoEffort: 'xhigh', coderEffort: 'max', slug: 'effort-pass' }),
+      mode: 'from-plan',
+      deps: {
+        git: createGitGuard(),
+        orca: makeFakeOrca(),
+        logger: createLogger(dir, { silent: true }),
+        verify: async () => ({ ok: true, skipped: false, results: [] }),
+        opencode: async (opts) => {
+          seen.opencode.push(opts.effort);
+          if (opts.title === 'SuperOrch implement') {
+            fs.appendFileSync(path.join(dir, 'app.js'), 'export const e = 1;\n', 'utf8');
+          }
+          return { sessionId: 's1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+        },
+        agy: async (opts) => {
+          seen.agy.push(opts.effort);
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# A1\n\nVERDICT: APPROVE\n', 'utf8');
+          return {
+            text: 'ok',
+            structuredOutput: { verdict: 'APPROVE', blocking_count: 0, action_items_count: 0, needs_human: false, summary: 'ok', key_issues: [] },
+            conversationId: 'c1',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        },
+      },
+    });
+    assert.equal(state.config.neoEffort, 'xhigh');
+    assert.equal(state.config.coderEffort, 'max');
+    assert.ok(seen.agy.length > 0 && seen.agy.every((e) => e === 'xhigh'));
+    assert.ok(seen.opencode.length > 0 && seen.opencode.every((e) => e === 'max'));
+    const summary = fs.readFileSync(path.join(dir, '.ai', 'summary.md'), 'utf8');
+    assert.ok(summary.includes('(effort=`xhigh`)'));
+    assert.ok(summary.includes('(effort=`max`)'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

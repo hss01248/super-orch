@@ -97,6 +97,7 @@ export async function runAgyPrint({
   cwd,
   prompt,
   model = 'gemini-4-neon-high',
+  effort = null,
   mode = null,
   schemaName = null,
   schemaObj = null,
@@ -118,6 +119,9 @@ export async function runAgyPrint({
     '--disable-slash-commands',
   ];
 
+  if (effort) {
+    args.push('--effort', String(effort));
+  }
   if (mode) {
     args.push('--mode', mode);
   }
@@ -136,7 +140,9 @@ export async function runAgyPrint({
 
   const startedAt = Date.now();
   if (logger) {
-    logger.info(`Running agy (${model})${schemaName ? ` [schema:${schemaName}]` : ''}...`);
+    logger.info(
+      `Running agy (${model}${effort ? `, effort=${effort}` : ''})${schemaName ? ` [schema:${schemaName}]` : ''}...`,
+    );
   }
 
   const reporter = createActivityReporter({

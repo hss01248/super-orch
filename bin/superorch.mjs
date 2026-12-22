@@ -29,7 +29,9 @@ function parseArgs(argv) {
     verify: undefined,
     noVerify: undefined,
     neoModel: undefined,
+    neoEffort: undefined,
     coderModel: undefined,
+    coderEffort: undefined,
     rounds: undefined,
     verifyRetries: undefined,
     maxReplans: undefined,
@@ -72,7 +74,9 @@ function parseArgs(argv) {
     else if (arg === '--task' && argv[i + 1]) opts.task = argv[++i];
     else if (arg === '--verify' && argv[i + 1]) opts.verify = argv[++i];
     else if (arg === '--neo-model' && argv[i + 1]) opts.neoModel = argv[++i];
+    else if (arg === '--neo-effort' && argv[i + 1]) opts.neoEffort = argv[++i];
     else if (arg === '--coder-model' && argv[i + 1]) opts.coderModel = argv[++i];
+    else if (arg === '--coder-effort' && argv[i + 1]) opts.coderEffort = argv[++i];
     else if (arg === '--rounds' && argv[i + 1]) opts.rounds = Number(argv[++i]);
     else if (arg === '--verify-retries' && argv[i + 1]) opts.verifyRetries = Number(argv[++i]);
     else if (arg === '--max-replans' && argv[i + 1]) opts.maxReplans = Number(argv[++i]);
@@ -111,7 +115,9 @@ USAGE
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
+  --neo-effort <level>            Neo reasoning effort: none|low|medium|high|xhigh|max|default (default: high / inferred)
   --coder-model <id>              Coder/Refiner model (default: opencode-go/deepseek-v4.1-flash)
+  --coder-effort <level>          Coder reasoning variant: low|high|max|default (default: high; skipped if model has #variant)
   --rounds <n>                    Max DeepSeek <-> Neo refine rounds (default: 2)
   --verify "<cmd>"                Explicit verify command (overrides .ai/plan.md & auto-detect)
   --no-verify                     Disable verify circuit breaker
@@ -225,7 +231,9 @@ async function main() {
 
   const config = resolveConfig(cwd, {
     neoModel: opts.neoModel,
+    neoEffort: opts.neoEffort,
     coderModel: opts.coderModel,
+    coderEffort: opts.coderEffort,
     maxRefineRounds: opts.rounds,
     maxVerifyRetries: opts.verifyRetries,
     maxReplans: opts.maxReplans,
