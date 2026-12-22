@@ -242,6 +242,20 @@ superorch --init-plan
 
 ## 七、配置与校验熔断优先级
 
+### 默认模型与思考强度
+
+| 角色 | 默认模型 ID | 默认强度 | 实际透传方式 | 支持档位 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Planner / Auditor (Neo)** | `gemini-4-neon-high` | `high` | `agy --model <id> --effort <level>` | `none` / `low` / `medium` / `high` / `xhigh` / `max` / `default` |
+| **Coder / Refiner (DeepSeek)** | `opencode-go/deepseek-v4.1-flash` | `high` | `opencode run --model <id>#<variant>` | `low` / `high` / `max` / `default` |
+
+- **自动推导与防冲突规则**：
+  - 未显式配置 `neoEffort` 时，若 `neoModel` 自带强度后缀（如 `gemini-4-neon-xhigh`），自动推导并传递 `--effort xhigh`；显式指定 `--neo-effort` 或 `flow.json` 的 `neoEffort` 时以其为准。
+  - 若 `coderModel` 本身已包含 `#variant`（如 `opencode-go/deepseek-v4.1-flash#max`），不再重复拼接 `coderEffort`。
+  - 传入 `default` 或 `auto` 可不发送强度参数，交由服务端使用默认值。
+  - `state.config` 与 `.ai/summary.md` 的 `Models` 行会记录当前运行实际使用的模型与强度。
+- **覆盖优先级**：CLI 参数（`--neo-model` / `--neo-effort` / `--coder-model` / `--coder-effort`）> 项目级 `.ai/flow.json` > 内置默认值。
+
 ### 校验熔断命令（Verify Commands）4 层优先级
 
 1. **命令行参数**：`--verify "pnpm typecheck"`（或 `--no-verify` 关闭校验）
