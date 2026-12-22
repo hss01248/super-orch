@@ -28,10 +28,11 @@
 
   Step 1  plan            校验 `.ai/plan.md`，记录基准 `baseCommit` 与 `startedDirty` 安全护栏
         │
-  Step 2  refine          DeepSeek 读代码 + `.ai/plan.md` 提工程疑问写入 `## Open Questions (Q&A)`
-          (最多 2 轮)     │  （仅允许改 Q&A 段；结构化 JSON 输出，问题带 ID/证据/默认建议，最多 5 个阻塞问题）
-                         ├─ 若 DeepSeek `no_questions` + `Locked Plan`/校验段就绪 + Q&A 无 OPEN → 提前锁定
-                         └─ 否则 Neo (`--json-schema`) 逐条 [RESOLVED] 并同步收敛 Approach/Scope/Locked Plan/校验命令
+  Step 2  refine          0ms 本地 Pre-flight 体检（补骨架、校验 Scope 路径与 Verify 段）
+          (最多 2 轮)     ├─ DeepSeek **只读**核查代码并输出结构化 JSON（问题带 ID/证据/默认建议/是否阻塞）
+                          ├─ Harness 确定性写入 `## Open Questions (Q&A)`；仅非阻塞建议（blocking=0）且计划就绪时 `[AUTO-DEFAULT]` 提前锁定
+                          ├─ 若 DeepSeek `no_questions` + `Locked Plan`/校验段就绪 + Q&A 无 OPEN → 提前锁定
+                          └─ 否则 Neo (`--json-schema`) 逐条 `[RESOLVED]` 并同步收敛；Round 2 续接 Round 1 会话 + `.ai/refine-plan.diff`；需人工拍板时置 `needs_human: true` 暂停亮红点
         │
   Step 3  implement       DeepSeek 按 `Locked Plan` 实施代码
           + 校验熔断      ──► 自动跑本地构建/类型检查/单测（Verify Commands）
@@ -208,10 +209,11 @@ duoflow --init-plan
 
 ### Refine 阶段护栏
 
-- **结构化早停**：DeepSeek refine 需返回 JSON 摘要（`no_questions / question_count / blocking_count / questions[]`），并带 `path:line` 证据与推荐默认值；旧版纯文本 `NO_QUESTIONS` 仍兼容回退。
-- **严格早锁门槛**：必须同时满足结构化 `no_questions`、真实可执行 `Locked Plan`（拒绝 TODO/占位）、非空 `Verify Commands`、Q&A 无 `[OPEN]`/未解决条目，否则仍交给 Neo 定稿。
-- **硬边界保护**：DeepSeek refine 只能修改 `.ai/plan.md` 的 `## Open Questions (Q&A)`；越界改动会被自动还原，若动了业务源码则立即 fail-fast。
-- **收敛校验**：Neo 按稳定问题 ID 逐条 `[RESOLVED]`，同步修正 `Approach / Scope & Files / Replan Triggers / Locked Plan / Verify Commands`；最终轮仍有未解决项会告警并记录在 `summary.md`。
+- **0ms 本地 Pre-flight**：进入 Refine 前自动补齐缺失骨架节（`## Open Questions (Q&A)`、`## Replan Log`），检查 `## Scope & Files` 中引用的现有路径是否存在，并校验 `## Verify Commands` 是否为模板占位或含 `[TODO]/[TBD]`。
+- **单数据源（DeepSeek 只读 JSON → Harness 写入）**：DeepSeek 在 `refine-ask` 阶段完全只读，只返回结构化 JSON（`no_questions / question_count / blocking_count / questions[]`），由 Harness 确定性地分配不冲突 `Q<n>` ID、去重并写入 `## Open Questions (Q&A)`；同时保留旧版 `NO_QUESTIONS` 文本回退与 Q&A-only 越界恢复兜底。
+- **按 `mode` 区分力度 + Round 2 续接**：`--from-plan` 聚焦可执行性核验（路径/签名/调用方/校验命令），`--task` 做更全面的方案挑战；Round 2 优先续接 Round 1 的 `coderRefine` 会话并附带 `.ai/refine-plan.diff`。
+- **严格早锁与非阻塞自动默认**：早锁须满足真实 `Locked Plan`、就绪的 `Verify Commands`（兼容 `--no-verify` / `--verify` 与显式 `none`）、Q&A 无未解决顶层条目；若本轮仅含非阻塞建议（`blocking_count === 0`）且计划已就绪，自动标 `[AUTO-DEFAULT]` 并提前锁定跳过 Neo。
+- **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `duoflow --resume` 续跑。
 
 ### 耗时与 Token 统计口径
 
@@ -298,7 +300,7 @@ duoflow/
 │       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
 ├── skill/duoflow/SKILL.md    # Orca GUI /duoflow 交接技能
 ├── scripts/install-skill.mjs # 安装全局技能脚本
-├── test/duoflow.test.mjs     # 26 项全路径单元测试（node:test，零外部依赖）
+├── test/duoflow.test.mjs     # 31 项全路径单元测试（node:test，零外部依赖）
 └── LICENSE                   # MIT License
 ```
 

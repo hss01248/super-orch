@@ -25,15 +25,21 @@ import {
 import { classifyError, createTypedError } from '../src/retry.mjs';
 import { stripStatusPrefix } from '../src/runners/orca.mjs';
 import {
+  appendQuestionsToPlan,
+  buildPlanDiffText,
   countOpenQuestions,
   detectBlockerEscalation,
   detectNoQuestions,
   enforceOpenQuestionsOnlyEdit,
   hasRealLockedPlan,
   hasVerifyCommandsSection,
+  isVerifyReady,
   parseRefineAskResult,
+  preflightPlan,
   runPipeline,
 } from '../src/pipeline.mjs';
+import { REFINE_ANSWER_SCHEMA, REFINE_ASK_SCHEMA } from '../src/prompts.mjs';
+import { extractMarkdownSection, inspectVerifyCommandsSection } from '../src/verify.mjs';
 import {
   STATS_APPENDIX_MARKER,
   appendCall,
@@ -1750,6 +1756,585 @@ test('pipeline: refine-ask fails fast if DeepSeek edits business files', async (
     );
     assert.ok(fs.readFileSync(path.join(dir, 'app.js'), 'utf8').includes('HACKED_DURING_REFINE'));
     assert.equal(loadState(dir).status, 'failed');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('refine bugfixes: indented Q&A sub-bullets, fenced headings, verify placeholders, JSON parsing, and staged/commit fingerprints', () => {
+  // 1. Indented sub-bullets & fenced code blocks inside Q&A must not inflate open question counts
+  const qaWithSubBullets = [
+    '# Plan',
+    '## Open Questions (Q&A)',
+    '- Q1: [RESOLVED] Keep v2 response shape?',
+    '  - Evidence: `src/api.js:42`',
+    '  - Decision: Keep v2 compatibility fields',
+    '- Q2 [AUTO-DEFAULT] (non-blocking): Reuse logger helper?',
+    '  - Applied default: yes',
+    '```diff',
+    '- old line',
+    '+ new line',
+    '```',
+    '## Locked Plan',
+    '1. Implement safe helper in app.js with tests.',
+  ].join('\n');
+  assert.equal(countOpenQuestions(qaWithSubBullets), 0);
+
+  // 2. Verify Commands placeholder vs real command vs explicit none vs CLI overrides
+  const templateVerify = '# P\n## Verify Commands\n```sh\n# Replace with exact commands\n```\n';
+  const tbdVerify = '# P\n## Verify Commands\n```sh\n[TBD] npm test\n```\n';
+  const noneVerify = '# P\n## Verify Commands\n```sh\nnone\n```\n';
+  assert.equal(inspectVerifyCommandsSection(templateVerify).commands.length, 0);
+  assert.equal(hasVerifyCommandsSection(templateVerify), false);
+  assert.equal(hasVerifyCommandsSection(tbdVerify), false);
+  assert.equal(hasVerifyCommandsSection(noneVerify), true);
+  assert.equal(isVerifyReady(templateVerify, { noVerify: true }), true);
+  assert.equal(isVerifyReady(templateVerify, { verify: ['npm test'] }), true);
+  assert.equal(isVerifyReady(templateVerify, { noVerify: false, verify: null }), false);
+
+  // 3. Fenced code block containing `##` comment must not split markdown sections
+  const planWithFenceHeading = [
+    '# Plan',
+    '## Approach',
+    '```sh',
+    '## not a heading',
+    'echo hi',
+    '```',
+    'Real approach detail.',
+    '## Locked Plan',
+    '1. Update app.js cleanly with unit tests.',
+  ].join('\n');
+  const approach = extractMarkdownSection(planWithFenceHeading, /^approach$/i);
+  assert.ok(approach.includes('Real approach detail.'));
+  assert.ok(approach.includes('## not a heading'));
+
+  // 4. enforceOpenQuestionsOnlyEdit preserves newly added Q&A section when missing before
+  const noQaBefore = '# Plan\n\n## Approach\nSafe\n\n## Locked Plan\n1. Update app.js cleanly.\n';
+  const addedQaAfter =
+    '# Plan\n\n## Approach\nHacked\n\n## Open Questions (Q&A)\n- Q1 [OPEN]: Check edge case\n\n## Locked Plan\n1. Hacked.\n';
+  const mergedMissing = enforceOpenQuestionsOnlyEdit(noQaBefore, addedQaAfter);
+  assert.equal(mergedMissing.outOfScope, true);
+  assert.equal(mergedMissing.qaChanged, true);
+  assert.ok(mergedMissing.plan.includes('Safe'));
+  assert.ok(mergedMissing.plan.includes('Q1 [OPEN]: Check edge case'));
+  assert.ok(!mergedMissing.plan.includes('Hacked'));
+  assert.ok(mergedMissing.plan.indexOf('## Open Questions (Q&A)') < mergedMissing.plan.indexOf('## Locked Plan'));
+
+  // 5. parseRefineAskResult: no double-reverse, supports bare multiline JSON, rejects null counts
+  const multiSingleLine = [
+    '{"no_questions":true,"question_count":0,"blocking_count":0,"questions":[]}',
+    '{"no_questions":false,"question_count":1,"blocking_count":1,"questions":[{"id":"Q1","title":"Check timeout","blocking":true,"evidence":"a.js:1","proposed_default":"30s"}]}',
+  ].join('\n');
+  const lastSingle = parseRefineAskResult(multiSingleLine);
+  assert.equal(lastSingle.noQuestions, false);
+  assert.equal(lastSingle.questionCount, 1);
+
+  const bareMultiline = [
+    'Summary follows:',
+    '{',
+    '  "no_questions": false,',
+    '  "question_count": 1,',
+    '  "blocking_count": 0,',
+    '  "questions": [{ "id": "Q1", "title": "Rename helper?", "blocking": false, "evidence": "app.js:1", "proposed_default": "Keep name" }]',
+    '}',
+  ].join('\n');
+  const parsedBare = parseRefineAskResult(bareMultiline);
+  assert.equal(parsedBare.source, 'json');
+  assert.equal(parsedBare.blockingCount, 0);
+  assert.equal(parsedBare.questions[0].title, 'Rename helper?');
+
+  const nullCounts = parseRefineAskResult('{"question_count":null,"blocking_count":null}');
+  assert.equal(nullCounts.structured, false);
+  assert.equal(nullCounts.source, 'text');
+
+  // 6. Schema sanity check keeps REFINE_ASK_SCHEMA and REFINE_ANSWER_SCHEMA aligned
+  assert.deepEqual(REFINE_ASK_SCHEMA.required, ['no_questions', 'question_count', 'blocking_count', 'questions']);
+  assert.ok(REFINE_ANSWER_SCHEMA.required.includes('needs_human'));
+
+  // 7. getWorkingTreeFingerprint catches staged (`git add`) and committed (`git commit`) changes
+  const dir = makeTempGitRepo();
+  try {
+    const git = createGitGuard();
+    const fp0 = git.getWorkingTreeFingerprint(dir);
+    fs.appendFileSync(path.join(dir, 'app.js'), 'export const x = 1;\n', 'utf8');
+    const fpUnstaged = git.getWorkingTreeFingerprint(dir);
+    assert.notEqual(fpUnstaged, fp0);
+    execFileSync('git', ['add', 'app.js'], { cwd: dir, stdio: 'ignore' });
+    const fpStaged = git.getWorkingTreeFingerprint(dir);
+    assert.notEqual(fpStaged, fp0);
+    execFileSync('git', ['commit', '-m', 'sneaky commit'], { cwd: dir, stdio: 'ignore' });
+    const fpCommitted = git.getWorkingTreeFingerprint(dir);
+    assert.notEqual(fpCommitted, fp0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('refine helpers: preflightPlan, appendQuestionsToPlan, and buildPlanDiffText', () => {
+  const dir = makeTempGitRepo();
+  try {
+    const rawPlan = [
+      '# Plan',
+      '## Scope & Files',
+      '- Modify `app.js`',
+      '- Modify `missing-file.js`',
+      '- Create `brand-new.js`',
+      '## Verify Commands',
+      '```sh',
+      '# Replace me',
+      '```',
+      '## Locked Plan',
+      '1. Implement helper cleanly in app.js.',
+    ].join('\n');
+
+    const pre = preflightPlan(dir, rawPlan, { noVerify: false, verify: null });
+    assert.equal(pre.changed, true);
+    assert.deepEqual(pre.addedSections, ['## Open Questions (Q&A)', '## Replan Log']);
+    assert.deepEqual(pre.missingFiles, ['missing-file.js']);
+    assert.equal(pre.verifyReady, false);
+    assert.equal(pre.lockedPlanReady, true);
+
+    const appended1 = appendQuestionsToPlan(pre.plan, [
+      {
+        id: 'Q1',
+        title: 'Should add() validate finite numbers?',
+        blocking: true,
+        evidence: 'app.js:1',
+        proposedDefault: 'Yes',
+      },
+    ]);
+    assert.equal(appended1.addedCount, 1);
+    assert.equal(countOpenQuestions(appended1.plan), 1);
+
+    // Duplicate title and conflicting ID are handled safely
+    const appended2 = appendQuestionsToPlan(appended1.plan, [
+      {
+        id: 'Q1',
+        title: 'Should add() validate finite numbers?',
+        blocking: true,
+        evidence: 'app.js:1',
+        proposedDefault: 'Yes',
+      },
+      {
+        id: 'Q1',
+        title: 'Keep CommonJS export?',
+        blocking: false,
+        evidence: 'app.js:1',
+        proposedDefault: 'No, stay ESM',
+      },
+    ], { autoDefault: true });
+    assert.deepEqual(appended2.addedIds, ['Q2']);
+    assert.equal(appended2.autoDefaultedCount, 1);
+    assert.ok(appended2.plan.includes('Q2 [AUTO-DEFAULT] (non-blocking): Keep CommonJS export?'));
+    assert.equal(countOpenQuestions(appended2.plan), 1);
+
+    const diff = buildPlanDiffText(pre.plan, appended2.plan);
+    assert.ok(diff.includes('+ - Q1 [OPEN] (blocking): Should add() validate finite numbers?'));
+    assert.ok(diff.includes('+ - Q2 [AUTO-DEFAULT] (non-blocking): Keep CommonJS export?'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: non-blocking-only refine auto-defaults and locks early without calling Neo', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      [
+        '# Plan',
+        '## Goal',
+        'Auto default non-blocking refine',
+        '## Verify Commands',
+        '```sh',
+        'node -e "process.exit(0)"',
+        '```',
+        '## Locked Plan',
+        '1. Update app.js with a safe helper and tests.',
+      ].join('\n'),
+      'utf8',
+    );
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let neoRefineCalls = 0;
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
+          return {
+            sessionId: 'ses_ref_nb',
+            text: '```json\n{"no_questions":false,"question_count":1,"blocking_count":0,"questions":[{"id":"Q1","title":"Add JSDoc comment to exported helper?","blocking":false,"evidence":"app.js:1","proposed_default":"Keep JSDoc concise"}]}\n```',
+            durationSec: 1,
+            usage: { total_tokens: 10 },
+          };
+        }
+        if (opts.title === 'DuoFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const ok = 1;\n', 'utf8');
+          return { sessionId: 's_i', text: 'done', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DuoFlow self-review')) {
+          return { sessionId: 's_sr', text: 'clean', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title === 'DuoFlow report') {
+          fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# R\n', 'utf8');
+          return { sessionId: 's_r', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        throw new Error(`Unexpected opencode call: ${opts.title}`);
+      },
+      agy: async (opts) => {
+        if (opts.schemaName?.startsWith('refine-answer')) {
+          neoRefineCalls += 1;
+        }
+        fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# A1\n', 'utf8');
+        return {
+          text: 'ok',
+          structuredOutput: {
+            verdict: 'APPROVE',
+            blocking_count: 0,
+            action_items_count: 0,
+            summary: 'clean',
+            key_issues: [],
+          },
+          conversationId: 'c_a',
+          durationSec: 1,
+          usage: { total_tokens: 10 },
+        };
+      },
+    };
+
+    const { state } = await runPipeline({
+      cwd: dir,
+      config: resolveConfig(dir, { slug: 'auto-default-refine' }),
+      mode: 'from-plan',
+      deps,
+    });
+    assert.equal(state.status, 'completed');
+    assert.equal(neoRefineCalls, 0);
+    assert.equal(state.refineLocked, true);
+    assert.equal(state.steps.refine_1_coder.autoDefaultedCount, 1);
+    assert.equal(state.steps.refine_1_neo.skipped, true);
+    assert.equal(state.steps.refine_1_neo.reason, 'non_blocking_auto_default_early_lock');
+    const plan = fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8');
+    assert.ok(plan.includes('[AUTO-DEFAULT]'));
+    assert.ok(plan.includes('Applied default: Keep JSDoc concise'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: refine round 2 reuses coderRefine session, feeds plan diff, and enforces needs_human pause/resume', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      [
+        '# Plan',
+        '## Goal',
+        'Refine session reuse and needs_human',
+        '## Scope & Files',
+        '- `app.js`',
+        '## Verify Commands',
+        '```sh',
+        'node -e "process.exit(0)"',
+        '```',
+        '## Open Questions (Q&A)',
+        '',
+        '## Locked Plan',
+        '1. Update app.js with validated export.',
+      ].join('\n'),
+      'utf8',
+    );
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    const refineSeen = [];
+    let humanResolved = false;
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title === 'DuoFlow refine-ask #1') {
+          refineSeen.push({ round: 1, sessionId: opts.sessionId, prompt: opts.prompt });
+          return {
+            sessionId: 'ses_refine_shared',
+            text: '```json\n{"no_questions":false,"question_count":1,"blocking_count":1,"questions":[{"id":"Q1","title":"Should negative input throw?","blocking":true,"evidence":"app.js:1","proposed_default":"Throw RangeError"}]}\n```',
+            durationSec: 1,
+            usage: { total_tokens: 10 },
+          };
+        }
+        if (opts.title === 'DuoFlow refine-ask #2') {
+          refineSeen.push({ round: 2, sessionId: opts.sessionId, prompt: opts.prompt });
+          return {
+            sessionId: 'ses_refine_shared',
+            text: '```json\n{"no_questions":false,"question_count":1,"blocking_count":1,"questions":[{"id":"Q2","title":"Pricing rule for negative balance?","blocking":true,"evidence":"app.js:1","proposed_default":"Reject"}]}\n```',
+            durationSec: 1,
+            usage: { total_tokens: 10 },
+          };
+        }
+        if (opts.title === 'DuoFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const done = true;\n', 'utf8');
+          return { sessionId: 's_i', text: 'done', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DuoFlow self-review')) {
+          return { sessionId: 's_sr', text: 'clean', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title === 'DuoFlow report') {
+          fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# R\n', 'utf8');
+          return { sessionId: 's_r', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        throw new Error(`Unexpected opencode call: ${opts.title}`);
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'refine-answer-r1') {
+          const p = fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8');
+          fs.writeFileSync(
+            path.join(dir, '.ai', 'plan.md'),
+            p.replace('Q1 [OPEN]', 'Q1 [RESOLVED]'),
+            'utf8',
+          );
+          return {
+            text: 'need r2',
+            structuredOutput: { locked: false, open_count: 0, needs_human: false, summary: 'Wait for follow-up' },
+            conversationId: 'c_r1',
+            durationSec: 1,
+            usage: { total_tokens: 10 },
+          };
+        }
+        if (opts.schemaName === 'refine-answer-r2') {
+          if (!humanResolved) {
+            return {
+              text: 'ask human',
+              structuredOutput: { locked: false, open_count: 1, needs_human: true, summary: 'Need product call on Q2' },
+              conversationId: 'c_r2',
+              durationSec: 1,
+              usage: { total_tokens: 10 },
+            };
+          }
+          const p = fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8');
+          fs.writeFileSync(
+            path.join(dir, '.ai', 'plan.md'),
+            p.replace('Q2 [OPEN]', 'Q2 [RESOLVED]'),
+            'utf8',
+          );
+          return {
+            text: 'resolved',
+            structuredOutput: { locked: true, open_count: 0, needs_human: false, summary: 'Human resolved Q2' },
+            conversationId: 'c_r2b',
+            durationSec: 1,
+            usage: { total_tokens: 10 },
+          };
+        }
+        fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# A1\n', 'utf8');
+        return {
+          text: 'ok',
+          structuredOutput: {
+            verdict: 'APPROVE',
+            blocking_count: 0,
+            action_items_count: 0,
+            summary: 'clean',
+            key_issues: [],
+          },
+          conversationId: 'c_a',
+          durationSec: 1,
+          usage: { total_tokens: 10 },
+        };
+      },
+    };
+
+    await assert.rejects(
+      () => runPipeline({ cwd: dir, config: resolveConfig(dir, { slug: 'needs-human-test' }), mode: 'from-plan', deps }),
+      /Neo requested human input/,
+    );
+    assert.equal(refineSeen.length, 2);
+    assert.equal(refineSeen[0].sessionId, null);
+    assert.equal(refineSeen[1].sessionId, 'ses_refine_shared');
+    assert.ok(refineSeen[1].prompt.includes('refine-plan.diff'));
+    assert.equal(loadState(dir).status, 'needs_human');
+    assert.equal(orca.calls.at(-1).unread, true);
+    assert.ok(orca.calls.at(-1).comment.includes('等待人工确认'));
+
+    humanResolved = true;
+    const resumed = await runPipeline({
+      cwd: dir,
+      config: resolveConfig(dir, { slug: 'needs-human-test' }),
+      resume: true,
+      deps,
+    });
+    assert.equal(resumed.state.status, 'completed');
+    assert.equal(resumed.state.refineLocked, true);
+    assert.equal(refineSeen.length, 2, 'Completed refine-ask steps must not re-run on --resume');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: refine-ask restores plan.md on code-edit fail-fast and refine-answer enforces symmetric guard', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    const initialPlan = [
+      '# Plan',
+      '## Verify Commands',
+      '```sh',
+      'node -e "process.exit(0)"',
+      '```',
+      '## Open Questions (Q&A)',
+      '- Q1 [OPEN]: Check contract',
+      '## Locked Plan',
+      '1. Update app.js cleanly.',
+    ].join('\n');
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.ai', 'plan.md'), initialPlan, 'utf8');
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+
+    // Case 1: DeepSeek edits both source file AND plan.md -> fail-fast restores plan.md
+    await assert.rejects(
+      () =>
+        runPipeline({
+          cwd: dir,
+          config: resolveConfig(dir),
+          mode: 'from-plan',
+          deps: {
+            git,
+            orca,
+            logger,
+            verify: async () => ({ ok: true, skipped: false, results: [] }),
+            opencode: async () => {
+              fs.appendFileSync(path.join(dir, 'app.js'), '// BAD\n', 'utf8');
+              fs.writeFileSync(path.join(dir, '.ai', 'plan.md'), '# CORRUPTED PLAN\n', 'utf8');
+              return { sessionId: 's_bad', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+            },
+            agy: async () => {
+              throw new Error('must not run');
+            },
+          },
+        }),
+      /modified repository files outside \.ai\/ during refine-ask/,
+    );
+    const restoredPlan = fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8');
+    assert.ok(!restoredPlan.includes('CORRUPTED PLAN'));
+    assert.ok(restoredPlan.includes('- Q1 [OPEN]: Check contract'));
+    assert.ok(restoredPlan.includes('1. Update app.js cleanly.'));
+
+    // Restore source file and verify Neo also cannot edit source files during refine-answer
+    execFileSync('git', ['checkout', '--', 'app.js'], { cwd: dir, stdio: 'ignore' });
+    await assert.rejects(
+      () =>
+        runPipeline({
+          cwd: dir,
+          config: resolveConfig(dir),
+          mode: 'from-plan',
+          deps: {
+            git,
+            orca,
+            logger,
+            verify: async () => ({ ok: true, skipped: false, results: [] }),
+            opencode: async () => ({
+              sessionId: 's_ok',
+              text: '```json\n{"no_questions":false,"question_count":1,"blocking_count":1,"questions":[{"id":"Q1","title":"Check contract","blocking":true,"evidence":"app.js:1","proposed_default":"Keep"}]}\n```',
+              durationSec: 1,
+              usage: { total_tokens: 1 },
+            }),
+            agy: async () => {
+              fs.appendFileSync(path.join(dir, 'app.js'), '// NEO_BAD\n', 'utf8');
+              fs.writeFileSync(path.join(dir, '.ai', 'plan.md'), '# NEO CORRUPTED PLAN\n', 'utf8');
+              return {
+                text: 'bad',
+                structuredOutput: { locked: true, open_count: 0, needs_human: false, summary: 'bad' },
+                conversationId: 'c_bad',
+                durationSec: 1,
+                usage: { total_tokens: 1 },
+              };
+            },
+          },
+        }),
+      /modified repository files outside \.ai\/ during refine-answer/,
+    );
+    assert.ok(!fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8').includes('NEO CORRUPTED PLAN'));
+
+    // Also verify refine-answer refuses locked=true when Locked Plan is still a placeholder
+    execFileSync('git', ['checkout', '--', 'app.js'], { cwd: dir, stdio: 'ignore' });
+    const placeholderPlan = [
+      '# Plan',
+      '## Verify Commands',
+      '```sh',
+      'node -e "process.exit(0)"',
+      '```',
+      '## Open Questions (Q&A)',
+      '',
+      '## Locked Plan',
+      'TODO',
+    ].join('\n');
+    fs.writeFileSync(path.join(dir, '.ai', 'plan.md'), placeholderPlan, 'utf8');
+    const res = await runPipeline({
+      cwd: dir,
+      config: resolveConfig(dir, { slug: 'neo-placeholder-lock', maxRefineRounds: 1 }),
+      mode: 'from-plan',
+      deps: {
+        git,
+        orca,
+        logger,
+        verify: async () => ({ ok: true, skipped: false, results: [] }),
+        opencode: async (opts) => {
+          if (opts.title.startsWith('DuoFlow refine-ask')) {
+            return {
+              sessionId: 's_r',
+              text: '```json\n{"no_questions":true,"question_count":0,"blocking_count":0,"questions":[]}\n```',
+              durationSec: 1,
+              usage: { total_tokens: 1 },
+            };
+          }
+          if (opts.title === 'DuoFlow implement') {
+            fs.appendFileSync(path.join(dir, 'app.js'), 'export const z = 1;\n', 'utf8');
+            return { sessionId: 's_i', text: 'done', durationSec: 1, usage: { total_tokens: 1 } };
+          }
+          if (opts.title.startsWith('DuoFlow self-review')) {
+            return { sessionId: 's_sr', text: 'clean', durationSec: 1, usage: { total_tokens: 1 } };
+          }
+          fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# R\n', 'utf8');
+          return { sessionId: 's_rp', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        },
+        agy: async (opts) => {
+          if (opts.schemaName === 'refine-answer-r1') {
+            return {
+              text: 'locked prematurely',
+              structuredOutput: { locked: true, open_count: 0, needs_human: false, summary: 'fake lock' },
+              conversationId: 'c_r1',
+              durationSec: 1,
+              usage: { total_tokens: 1 },
+            };
+          }
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# A1\n', 'utf8');
+          return {
+            text: 'ok',
+            structuredOutput: {
+              verdict: 'APPROVE',
+              blocking_count: 0,
+              action_items_count: 0,
+              summary: 'clean',
+              key_issues: [],
+            },
+            conversationId: 'c_a',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        },
+      },
+    });
+    assert.equal(res.state.refineLocked, false);
+    assert.equal(res.state.steps.refine_1_neo.locked, false);
+    assert.equal(res.state.refineUnresolvedWarning.lockedPlanReady, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

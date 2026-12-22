@@ -76,12 +76,17 @@ export const REFINE_ANSWER_SCHEMA = {
       minimum: 0,
       description: 'Number of remaining unresolved questions.',
     },
+    needs_human: {
+      type: 'boolean',
+      description:
+        'True only when an unresolved blocking item requires an explicit human product/business/credential decision before implementation can safely start.',
+    },
     summary: {
       type: 'string',
       description: 'Concise summary of decisions made in this round.',
     },
   },
-  required: ['locked', 'open_count', 'summary'],
+  required: ['locked', 'open_count', 'needs_human', 'summary'],
   additionalProperties: false,
 };
 
@@ -165,22 +170,39 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderRefine(round, maxRounds) {
+  coderRefine(
+    round,
+    maxRounds,
+    { mode = 'from-plan', preflightNotes = [], hasPlanDiff = false, resumedSession = false } = {},
+  ) {
     const isFollowUp = round > 1;
+    const isFromPlan = mode === 'from-plan';
+    const focusClause = isFollowUp
+      ? hasPlanDiff
+        ? 'This is a follow-up round: read `.ai/refine-plan.diff` and the updated `.ai/plan.md`. Focus ONLY on remaining `[OPEN]` items and concrete risks introduced by the latest `[RESOLVED]` answers. Do NOT reopen `[RESOLVED]`/`[AUTO-DEFAULT]` items unless new code evidence contradicts them, and do not expand scope.'
+        : 'This is a follow-up round: focus only on unresolved `[OPEN]` questions and concrete risks introduced by the latest `[RESOLVED]` answers. Do NOT reopen `[RESOLVED]`/`[AUTO-DEFAULT]` items unless you found new code evidence, and do not expand scope.'
+      : isFromPlan
+        ? 'This plan was already aligned interactively with the user. Focus on executability verification against the actual codebase: referenced file paths, real function/API signatures, hidden callers, edge cases, missing verification steps, and concrete mismatches. Do NOT re-litigate settled architecture or scope unless real code evidence contradicts it.'
+        : 'Critically review the plan against the actual codebase: interface signatures, edge cases, error handling, concurrency/performance bottlenecks, hidden dependencies, and missing implementation details.';
+    const preflightClause =
+      Array.isArray(preflightNotes) && preflightNotes.length > 0
+        ? `Local pre-flight checks flagged: ${preflightNotes.join('; ')}. Verify these against the repository and report concrete blocking issues if needed.`
+        : '';
     return [
-      `Refine Round ${round}/${maxRounds}.`,
+      `Refine Round ${round}/${maxRounds}${resumedSession ? ' (continuing previous refine session)' : ''}.`,
       'Read `.ai/plan.md` and inspect the relevant source files in the repository BEFORE asking anything; cite concrete repository evidence.',
-      isFollowUp
-        ? 'This is a follow-up round: focus only on unresolved `[OPEN]` questions and concrete risks introduced by the latest `[RESOLVED]` answers. Do NOT reopen `[RESOLVED]` items unless you found new code evidence, and do not expand scope.'
-        : 'Critically review the plan against the actual codebase: interface signatures, edge cases, error handling, concurrency/performance bottlenecks, hidden dependencies, and missing implementation details.',
+      focusClause,
+      preflightClause,
       'Ask only concrete engineering questions that would change architecture, API/contract, scope, or verification—never ask details that can be answered by reading the repository. At most 5 blocking questions; keep non-blocking refinements minimal.',
-      'You may edit `.ai/plan.md` ONLY inside the `## Open Questions (Q&A)` section. Never edit repository source files or any other plan section.',
-      'Preserve all existing `[RESOLVED]` items. Append new items as numbered bullets using stable IDs continuing after existing IDs (`Q1`, `Q2`, ...), status `[OPEN]`, evidence `path:line`, and a proposed default.',
-      'If no open questions or blocking refinements remain, keep existing `[RESOLVED]` items, add `- NO_QUESTIONS` under `## Open Questions (Q&A)`, and set `no_questions: true` in the JSON summary below.',
-      'Finish your reply with a fenced ```json block matching this shape exactly:',
+      'This turn is STRICTLY READ-ONLY: do NOT edit `.ai/plan.md` or any repository file. The harness will deterministically append your structured questions to `## Open Questions (Q&A)`.',
+      'Set `blocking: false` for minor refinements that have a safe `proposed_default` (non-blocking-only rounds can auto-default and lock early without invoking Neo). Set `blocking: true` only for ambiguities that could break correctness, contract, or scope.',
+      'If no open questions or blocking refinements remain, return `no_questions: true`, zero counts, and an empty `questions` array.',
+      'Finish your reply with a fenced ```json block matching this exact schema:',
       '{"no_questions": boolean, "question_count": number, "blocking_count": number, "questions": [{"id": "Q1", "title": "...", "blocking": true, "evidence": "path:line", "proposed_default": "..."}]}',
-      '`question_count` and `blocking_count` describe the questions written/left open in this round; use an empty array and zero counts when `no_questions` is true.',
-    ].join(' ');
+      '`question_count` and `blocking_count` describe the questions returned in this round; use an empty array and zero counts when `no_questions` is true.',
+    ]
+      .filter(Boolean)
+      .join(' ');
   },
 
   neoRefineAnswer(round, maxRounds) {
@@ -188,11 +210,12 @@ export const PROMPTS = {
     return [
       `Plan Alignment Round ${round}/${maxRounds}.`,
       'Read `.ai/plan.md` (especially `## Open Questions (Q&A)`) and inspect ONLY repository files referenced as evidence there; avoid rescanning unrelated files.',
-      'Answer every open question inline in `## Open Questions (Q&A)` by its stable ID (e.g. `Q1: [RESOLVED] ...`). Preserve existing `[RESOLVED]` items and mark newly answered items `[RESOLVED]`.',
-      'Reconcile the plan with your answers: update `## Locked Plan` with the concrete, unambiguous step-by-step implementation checklist, remove contradictions in `## Approach` / `## Scope & Files` / `## Replan Triggers`, and ensure `## Verify Commands` has accurate local verification commands.',
-      'If any blocking ambiguity remains, keep it `[OPEN]` and set `locked: false` with an accurate `open_count`. Only set `locked: true` when `open_count` is 0 and no `[OPEN]` items remain.',
+      'Answer every open question inline in `## Open Questions (Q&A)` by its stable ID (e.g. `Q1: [RESOLVED] ...`). Preserve existing `[RESOLVED]` and `[AUTO-DEFAULT]` items and mark newly answered items `[RESOLVED]`.',
+      'Reconcile the plan with your answers: update `## Locked Plan` with the concrete, unambiguous step-by-step implementation checklist (no TODO/TBD placeholders), remove contradictions in `## Approach` / `## Scope & Files` / `## Replan Triggers`, and ensure `## Verify Commands` has accurate local verification commands (or explicit `none`).',
+      'If any blocking ambiguity remains, keep it `[OPEN]` and set `locked: false` with an accurate `open_count`. Only set `locked: true` when `open_count` is 0, no `[OPEN]` items remain, `## Locked Plan` is concrete, and `## Verify Commands` is ready.',
+      'If an unresolved blocking question requires an explicit human product/business/credential decision (cannot be resolved from the codebase), keep it `[OPEN]`, set `locked: false`, and set `needs_human: true`. Otherwise set `needs_human: false`.',
       isFinal
-        ? 'This is the final alignment round—resolve all remaining ambiguities and set `locked: true` only if no blocking questions remain.'
+        ? 'This is the final alignment round—resolve all remaining ambiguities you can from the repository, set `locked: true` only when completely ready, or set `needs_human: true` if human input is required.'
         : 'Set `locked: true` if no blocking ambiguities remain and implementation can start immediately.',
       'Do NOT modify business source code—only update `.ai/plan.md`.',
     ].join(' ');

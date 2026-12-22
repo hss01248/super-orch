@@ -14,7 +14,15 @@ import {
   REFINE_ANSWER_SCHEMA,
   REPLAN_DECISION_SCHEMA,
 } from './prompts.mjs';
-import { extractMarkdownSection, resolveVerifyCommands, runVerifySuite } from './verify.mjs';
+import {
+  extractMarkdownSection,
+  inspectVerifyCommandsSection,
+  joinMarkdownH2,
+  resolveVerifyCommands,
+  runVerifySuite,
+  splitMarkdownH2,
+  stepFenceState,
+} from './verify.mjs';
 import {
   archiveRunArtifacts,
   cleanStaleRunArtifacts,
@@ -34,7 +42,15 @@ import {
 } from './stats.mjs';
 
 const OPEN_QUESTIONS_HEADING_RE = /^##\s+open\s+questions\b/i;
+const LOCKED_PLAN_HEADING_RE = /^##\s+locked\s+plan$/i;
+const REPLAN_LOG_HEADING_RE = /^##\s+replan\s+log$/i;
 const UNRESOLVED_PLACEHOLDER_RE = /\[(?:TODO|TBD|OPEN|UNRESOLVED|PENDING)\]/i;
+const RESOLVED_TAG_RE = /\[(?:RESOLVED|AUTO-DEFAULT)\]/i;
+const NEW_FILE_HINT_RE = /\b(?:new|create|created|add|added|generate)\b|新建|新增|创建|生成/i;
+
+function isNonNegativeFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
 
 export function hasRealLockedPlan(planText) {
   const section = extractMarkdownSection(planText, /^locked\s+plan$/i);
@@ -55,10 +71,16 @@ export function hasRealLockedPlan(planText) {
 }
 
 export function hasVerifyCommandsSection(planText) {
-  const section = extractMarkdownSection(planText, /^verify\s+commands$/i);
-  if (!section) return false;
-  const cleaned = section.replace(/<!--[\s\S]*?-->/g, '').trim();
-  return cleaned.length > 0;
+  const info = inspectVerifyCommandsSection(planText);
+  if (!info.hasSection) return false;
+  if (info.hasExplicitNone) return true;
+  return info.commands.length > 0 && !info.hasPlaceholder;
+}
+
+export function isVerifyReady(planText, config = null) {
+  if (config?.noVerify) return true;
+  if (Array.isArray(config?.verify) && config.verify.length > 0) return true;
+  return hasVerifyCommandsSection(planText);
 }
 
 export function countOpenQuestions(planText) {
@@ -66,17 +88,42 @@ export function countOpenQuestions(planText) {
   if (!section) return 0;
   const cleaned = section.replace(/<!--[\s\S]*?-->/g, '');
   let count = 0;
+  let fence = null;
+  let hasTopLevelItem = false;
+
   for (const rawLine of cleaned.split(/\r?\n/)) {
+    const nextFence = stepFenceState(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
+
     const line = rawLine.trim();
     if (!line) continue;
-    if (/^(?:[-*]\s+)?NO_QUESTIONS\b/i.test(line)) continue;
-    if (/\[RESOLVED\]/i.test(line)) continue;
+
+    const isIndented = /^(?:\s{2,}|\t)/.test(rawLine);
+    if (isIndented && hasTopLevelItem) {
+      // Sub-bullets (Evidence, Decision, Proposed default, etc.) belong to the parent Q&A item.
+      continue;
+    }
+
+    if (/^(?:[-*]\s+)?NO_QUESTIONS\b/i.test(line)) {
+      hasTopLevelItem = false;
+      continue;
+    }
+    if (RESOLVED_TAG_RE.test(line)) {
+      hasTopLevelItem = true;
+      continue;
+    }
     if (/\[OPEN\]/i.test(line)) {
       count += 1;
+      hasTopLevelItem = true;
       continue;
     }
     if (/^(?:[-*]\s+|\d+[.)]\s+|Q\d+\b[.:)\-\s])/i.test(line)) {
       count += 1;
+      hasTopLevelItem = true;
     }
   }
   return count;
@@ -92,11 +139,13 @@ export function detectNoQuestions(planText, replyText = '') {
 
 function normalizeRefineAskObject(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const rawQuestionCountField = obj.question_count ?? obj.questionCount;
+  const rawBlockingCountField = obj.blocking_count ?? obj.blockingCount;
   const hasStructuredFields =
     typeof obj.no_questions === 'boolean' ||
     typeof obj.noQuestions === 'boolean' ||
-    Number.isFinite(Number(obj.question_count ?? obj.questionCount)) ||
-    Number.isFinite(Number(obj.blocking_count ?? obj.blockingCount)) ||
+    isNonNegativeFiniteNumber(rawQuestionCountField) ||
+    isNonNegativeFiniteNumber(rawBlockingCountField) ||
     Array.isArray(obj.questions);
   if (!hasStructuredFields) return null;
 
@@ -117,23 +166,18 @@ function normalizeRefineAskObject(obj) {
 
   const warnings = [];
   const rawNo = obj.no_questions ?? obj.noQuestions;
-  const rawQuestionCount = Number(obj.question_count ?? obj.questionCount);
-  const rawBlockingCount = Number(obj.blocking_count ?? obj.blockingCount);
   const questionCount = Math.max(
-    Number.isFinite(rawQuestionCount) && rawQuestionCount >= 0 ? Math.trunc(rawQuestionCount) : 0,
+    isNonNegativeFiniteNumber(rawQuestionCountField) ? Math.trunc(rawQuestionCountField) : 0,
     questions.length,
   );
   const blockingFromList = questions.filter((q) => q.blocking).length;
   const blockingCount = Math.max(
-    Number.isFinite(rawBlockingCount) && rawBlockingCount >= 0 ? Math.trunc(rawBlockingCount) : 0,
+    isNonNegativeFiniteNumber(rawBlockingCountField) ? Math.trunc(rawBlockingCountField) : 0,
     blockingFromList,
   );
   let noQuestions = rawNo === true || (rawNo === undefined && questionCount === 0 && blockingCount === 0);
   if (noQuestions && (questionCount > 0 || blockingCount > 0 || questions.length > 0)) {
     warnings.push('no_questions=true contradicted non-zero question counts; treating as unresolved');
-    noQuestions = false;
-  }
-  if (!rawNo && !Array.isArray(obj.questions) && questionCount > 0) {
     noQuestions = false;
   }
   return {
@@ -147,26 +191,76 @@ function normalizeRefineAskObject(obj) {
   };
 }
 
+function extractBalancedJsonObjects(text) {
+  const results = [];
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (depth > 0) inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        results.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return results;
+}
+
 /**
  * Extract the DeepSeek refine-ask structured JSON summary from reply text.
+ * Priority: last fenced JSON block -> whole trimmed JSON -> last single-line JSON -> last balanced JSON object.
  * Falls back to the legacy NO_QUESTIONS text convention when no valid JSON is present.
  */
 export function parseRefineAskResult(replyText = '', planText = '') {
   const raw = String(replyText || '');
   const candidates = [];
+
+  const fenced = [];
   for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
-    candidates.push(match[1].trim());
+    fenced.push(match[1].trim());
   }
+  candidates.push(...fenced.reverse());
+
   const trimmed = raw.trim();
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) candidates.push(trimmed);
-  const lines = raw
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    candidates.push(trimmed);
+  }
+
+  const singleLines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.startsWith('{') && line.endsWith('}'));
-  candidates.push(...lines.reverse());
+  candidates.push(...singleLines.reverse());
 
-  for (const candidate of candidates.reverse()) {
-    if (!candidate) continue;
+  const balanced = extractBalancedJsonObjects(raw);
+  candidates.push(...balanced.reverse());
+
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
     try {
       const parsed = normalizeRefineAskObject(JSON.parse(candidate));
       if (parsed) return parsed;
@@ -186,34 +280,6 @@ export function parseRefineAskResult(replyText = '', planText = '') {
   };
 }
 
-function splitPlanH2(text) {
-  const source = String(text ?? '');
-  const eol = source.includes('\r\n') ? '\r\n' : '\n';
-  const lines = source.split(/\r?\n/);
-  const preamble = [];
-  const sections = [];
-  let current = null;
-  for (const line of lines) {
-    if (/^##\s+/.test(line)) {
-      current = { heading: line, lines: [] };
-      sections.push(current);
-    } else if (current) {
-      current.lines.push(line);
-    } else {
-      preamble.push(line);
-    }
-  }
-  return { eol, preamble, sections };
-}
-
-function joinPlanH2(parsed) {
-  const lines = [...parsed.preamble];
-  for (const section of parsed.sections) {
-    lines.push(section.heading, ...section.lines);
-  }
-  return lines.join(parsed.eol);
-}
-
 function normalizePlanForCompare(text) {
   return String(text ?? '')
     .replace(/\r\n/g, '\n')
@@ -221,9 +287,9 @@ function normalizePlanForCompare(text) {
 }
 
 function planWithoutOpenQuestionsSection(planText) {
-  const parsed = splitPlanH2(planText);
+  const parsed = splitMarkdownH2(planText);
   return normalizePlanForCompare(
-    joinPlanH2({
+    joinMarkdownH2({
       eol: parsed.eol,
       preamble: parsed.preamble,
       sections: parsed.sections.filter((s) => !OPEN_QUESTIONS_HEADING_RE.test(s.heading)),
@@ -231,9 +297,22 @@ function planWithoutOpenQuestionsSection(planText) {
   );
 }
 
+function insertOpenQuestionsSection(sections, qaSection) {
+  const lockedIdx = sections.findIndex((s) => LOCKED_PLAN_HEADING_RE.test(s.heading));
+  const copy = [...sections];
+  if (lockedIdx >= 0) {
+    copy.splice(lockedIdx, 0, qaSection);
+  } else {
+    const replanIdx = copy.findIndex((s) => REPLAN_LOG_HEADING_RE.test(s.heading));
+    if (replanIdx >= 0) copy.splice(replanIdx, 0, qaSection);
+    else copy.push(qaSection);
+  }
+  return copy;
+}
+
 /**
- * Deterministic guard: keep DeepSeek's edits to `## Open Questions (Q&A)` but restore
- * every other plan section from the pre-refine snapshot.
+ * Deterministic guard: keep edits to `## Open Questions (Q&A)` (including adding the section if missing)
+ * while restoring every other plan section from the pre-refine snapshot.
  */
 export function enforceOpenQuestionsOnlyEdit(beforePlan, afterPlan) {
   const before = String(beforePlan ?? '');
@@ -242,13 +321,27 @@ export function enforceOpenQuestionsOnlyEdit(beforePlan, afterPlan) {
     return { plan: before, changed: false, qaChanged: false, outOfScope: false };
   }
 
-  const beforeParsed = splitPlanH2(before);
-  const afterParsed = splitPlanH2(after);
+  const beforeParsed = splitMarkdownH2(before);
+  const afterParsed = splitMarkdownH2(after);
   const beforeQa = beforeParsed.sections.find((s) => OPEN_QUESTIONS_HEADING_RE.test(s.heading));
   const afterQa = afterParsed.sections.find((s) => OPEN_QUESTIONS_HEADING_RE.test(s.heading));
   const outOfScope = planWithoutOpenQuestionsSection(before) !== planWithoutOpenQuestionsSection(after);
-  if (!beforeQa || !afterQa) {
+
+  if (!afterQa) {
     return { plan: before, changed: false, qaChanged: false, outOfScope: true };
+  }
+
+  if (!beforeQa) {
+    const qaLines = afterQa.lines.length > 0 && afterQa.lines.at(-1) === '' ? afterQa.lines : [...afterQa.lines, ''];
+    const merged = {
+      eol: beforeParsed.eol,
+      preamble: beforeParsed.preamble,
+      sections: insertOpenQuestionsSection(beforeParsed.sections, {
+        heading: '## Open Questions (Q&A)',
+        lines: qaLines,
+      }),
+    };
+    return { plan: joinMarkdownH2(merged), changed: true, qaChanged: true, outOfScope };
   }
 
   const qaChanged =
@@ -262,7 +355,280 @@ export function enforceOpenQuestionsOnlyEdit(beforePlan, afterPlan) {
         : section,
     ),
   };
-  return { plan: joinPlanH2(merged), changed: qaChanged, qaChanged, outOfScope };
+  return { plan: joinMarkdownH2(merged), changed: qaChanged, qaChanged, outOfScope };
+}
+
+/**
+ * Ensure standard skeleton sections exist in `.ai/plan.md` before refine starts.
+ */
+export function ensurePlanSkeleton(planText) {
+  const source = String(planText ?? '');
+  if (!source.trim()) return { plan: source, changed: false, addedSections: [] };
+  const parsed = splitMarkdownH2(source);
+  const addedSections = [];
+  let sections = [...parsed.sections];
+
+  if (!sections.some((s) => OPEN_QUESTIONS_HEADING_RE.test(s.heading))) {
+    sections = insertOpenQuestionsSection(sections, {
+      heading: '## Open Questions (Q&A)',
+      lines: [''],
+    });
+    addedSections.push('## Open Questions (Q&A)');
+  }
+  if (!sections.some((s) => REPLAN_LOG_HEADING_RE.test(s.heading))) {
+    sections.push({
+      heading: '## Replan Log',
+      lines: [''],
+    });
+    addedSections.push('## Replan Log');
+  }
+
+  if (addedSections.length === 0) {
+    return { plan: source, changed: false, addedSections: [] };
+  }
+  return {
+    plan: joinMarkdownH2({ ...parsed, sections }),
+    changed: true,
+    addedSections,
+  };
+}
+
+function findMissingScopePaths(cwd, planText) {
+  if (!cwd) return [];
+  const scope = extractMarkdownSection(planText, /^scope\b/i);
+  if (!scope) return [];
+  const missing = [];
+  const seen = new Set();
+  for (const rawLine of scope.split(/\r?\n/)) {
+    if (NEW_FILE_HINT_RE.test(rawLine)) continue;
+    for (const match of rawLine.matchAll(/`([^`\r\n]+)`/g)) {
+      const token = match[1].trim().replace(/:\d+(?:-\d+)?$/, '');
+      if (!token || token.includes('*') || token.includes('?') || token.includes('<') || token.includes(' ')) continue;
+      if (/^(?:https?:|mailto:|--)/i.test(token)) continue;
+      if (!token.includes('/') && !token.includes('\\') && !/\.[a-zA-Z0-9]{1,8}$/.test(token)) continue;
+      if (path.isAbsolute(token) || seen.has(token)) continue;
+      seen.add(token);
+      if (!fs.existsSync(path.join(cwd, token))) {
+        missing.push(token);
+      }
+    }
+  }
+  return missing;
+}
+
+/**
+ * Zero-cost local pre-flight check run right before Stage 2 refine.
+ */
+export function preflightPlan(cwd, planText, config = null) {
+  const skeleton = ensurePlanSkeleton(planText);
+  const missingFiles = findMissingScopePaths(cwd, skeleton.plan);
+  const verifyReady = isVerifyReady(skeleton.plan, config);
+  const lockedPlanReady = hasRealLockedPlan(skeleton.plan);
+  const notes = [];
+  if (missingFiles.length > 0) {
+    notes.push(`Scope references possibly missing file(s): ${missingFiles.slice(0, 6).join(', ')}`);
+  }
+  if (!verifyReady) {
+    notes.push('Verify Commands section is missing, placeholder-only, or contains TODO/TBD');
+  }
+  if (!lockedPlanReady) {
+    notes.push('Locked Plan section is empty or still contains placeholders');
+  }
+  return {
+    plan: skeleton.plan,
+    changed: skeleton.changed,
+    addedSections: skeleton.addedSections,
+    missingFiles,
+    verifyReady,
+    lockedPlanReady,
+    notes,
+  };
+}
+
+function normalizeQuestionTitle(title) {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Deterministically append structured refine questions into `## Open Questions (Q&A)`.
+ * Assigns non-conflicting stable `Q<n>` IDs and skips duplicate IDs or titles.
+ */
+export function appendQuestionsToPlan(
+  planText,
+  questions = [],
+  { autoDefault = false, markNoQuestions = false } = {},
+) {
+  const skeleton = ensurePlanSkeleton(planText);
+  const parsed = splitMarkdownH2(skeleton.plan);
+  const qaIdx = parsed.sections.findIndex((s) => OPEN_QUESTIONS_HEADING_RE.test(s.heading));
+  if (qaIdx < 0) {
+    return { plan: skeleton.plan, changed: skeleton.changed, addedCount: 0, autoDefaultedCount: 0, addedIds: [] };
+  }
+
+  const qaLines = [...parsed.sections[qaIdx].lines];
+  let maxQNum = 0;
+  const existingIds = new Set();
+  const existingLinesNorm = new Set();
+
+  let fence = null;
+  for (const rawLine of qaLines) {
+    const nextFence = stepFenceState(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    existingLinesNorm.add(normalizeQuestionTitle(trimmed));
+    const qMatch = trimmed.match(/^(?:[-*]\s+|\d+[.)]\s+)?(Q(\d+))\b/i);
+    if (qMatch) {
+      existingIds.add(qMatch[1].toUpperCase());
+      maxQNum = Math.max(maxQNum, Number(qMatch[2]));
+    }
+  }
+
+  const linesToAppend = [];
+  const addedIds = [];
+  let autoDefaultedCount = 0;
+
+  // Strip trailing blank lines before appending cleanly
+  while (qaLines.length > 0 && qaLines.at(-1).trim() === '') {
+    qaLines.pop();
+  }
+
+  for (const q of Array.isArray(questions) ? questions : []) {
+    const title = String(q?.title || '').trim();
+    if (!title) continue;
+    const normTitle = normalizeQuestionTitle(title);
+    if ([...existingLinesNorm].some((line) => normTitle.length >= 6 && line.includes(normTitle))) {
+      continue;
+    }
+
+    let id = String(q.id || '').trim().toUpperCase();
+    const idMatch = id.match(/^Q(\d+)$/);
+    if (!id || !idMatch || existingIds.has(id)) {
+      maxQNum += 1;
+      id = `Q${maxQNum}`;
+    } else {
+      maxQNum = Math.max(maxQNum, Number(idMatch[1]));
+    }
+    existingIds.add(id);
+    addedIds.push(id);
+
+    const isAutoDefaulted = autoDefault && q.blocking === false;
+    if (isAutoDefaulted) {
+      autoDefaultedCount += 1;
+      linesToAppend.push(`- ${id} [AUTO-DEFAULT] (non-blocking): ${title}`);
+    } else {
+      linesToAppend.push(`- ${id} [OPEN] (${q.blocking === false ? 'non-blocking' : 'blocking'}): ${title}`);
+    }
+    if (q.evidence) {
+      linesToAppend.push(`  - Evidence: ${q.evidence}`);
+    }
+    if (q.proposedDefault) {
+      linesToAppend.push(
+        isAutoDefaulted
+          ? `  - Applied default: ${q.proposedDefault}`
+          : `  - Proposed default: ${q.proposedDefault}`,
+      );
+    }
+  }
+
+  let addedNoQuestions = false;
+  if (
+    markNoQuestions &&
+    linesToAppend.length === 0 &&
+    !qaLines.some((line) => /^\s*(?:[-*]\s+)?NO_QUESTIONS\s*$/i.test(line))
+  ) {
+    linesToAppend.push('- NO_QUESTIONS');
+    addedNoQuestions = true;
+  }
+
+  if (linesToAppend.length === 0) {
+    return {
+      plan: skeleton.plan,
+      changed: skeleton.changed,
+      addedCount: 0,
+      autoDefaultedCount: 0,
+      addedIds: [],
+    };
+  }
+
+  const nextQaLines = [...qaLines, ...linesToAppend, ''];
+  const nextSections = parsed.sections.map((section, idx) =>
+    idx === qaIdx ? { ...section, lines: nextQaLines } : section,
+  );
+  return {
+    plan: joinMarkdownH2({ ...parsed, sections: nextSections }),
+    changed: true,
+    addedCount: addedIds.length,
+    autoDefaultedCount,
+    addedIds,
+    addedNoQuestions,
+  };
+}
+
+/**
+ * Produce a compact unified-like diff between two versions of `.ai/plan.md`.
+ * Pure JS (no git needed because `.ai/` is excluded from git).
+ */
+export function buildPlanDiffText(beforeText, afterText, maxChars = 12_000) {
+  const a = String(beforeText ?? '').replace(/\r\n/g, '\n').split('\n');
+  const b = String(afterText ?? '').replace(/\r\n/g, '\n').split('\n');
+  if (a.join('\n') === b.join('\n')) return '';
+
+  const lines = [];
+  if (a.length * b.length <= 250_000) {
+    const dp = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1));
+    for (let i = a.length - 1; i >= 0; i -= 1) {
+      for (let j = b.length - 1; j >= 0; j -= 1) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < a.length && j < b.length) {
+      if (a[i] === b[j]) {
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        lines.push(`- ${a[i]}`);
+        i += 1;
+      } else {
+        lines.push(`+ ${b[j]}`);
+        j += 1;
+      }
+    }
+    while (i < a.length) {
+      lines.push(`- ${a[i]}`);
+      i += 1;
+    }
+    while (j < b.length) {
+      lines.push(`+ ${b[j]}`);
+      j += 1;
+    }
+  } else {
+    // Fallback for unusually large plans: section-level changed headings summary
+    const beforeMap = new Map(splitMarkdownH2(beforeText).sections.map((s) => [s.heading, s.lines.join('\n')]));
+    const afterMap = new Map(splitMarkdownH2(afterText).sections.map((s) => [s.heading, s.lines.join('\n')]));
+    for (const [heading, body] of afterMap.entries()) {
+      if (!beforeMap.has(heading)) lines.push(`+ ${heading} (added section)`);
+      else if (beforeMap.get(heading) !== body) lines.push(`~ ${heading} (updated section)`);
+    }
+    for (const heading of beforeMap.keys()) {
+      if (!afterMap.has(heading)) lines.push(`- ${heading} (removed section)`);
+    }
+  }
+
+  let out = lines.join('\n');
+  if (out.length > maxChars) {
+    out = `${out.slice(0, maxChars)}\n... [truncated] ...`;
+  }
+  return out;
 }
 
 export function detectBlockerEscalation(cwd, replyText = '') {
@@ -310,7 +676,20 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     `- **Replans Triggered**: ${state.replanCount || 0}/${state.config.maxReplans ?? 1}`,
     `- **Audit 1 Verdict**: \`${state.audit1Verdict || 'N/A'}\` (blocking: ${state.audit1BlockingCount})`,
     `- **Audit 2 Verdict**: \`${state.audit2Verdict || 'SKIPPED'}\``,
-    `- **Refine Unresolved Warning**: ${state.refineUnresolvedWarning ? `${state.refineUnresolvedWarning.remainingOpenCount} open item(s) remaining after final refine round` : 'none'}`,
+    `- **Refine Unresolved Warning**: ${
+      state.refineUnresolvedWarning
+        ? [
+            state.refineUnresolvedWarning.remainingOpenCount > 0
+              ? `${state.refineUnresolvedWarning.remainingOpenCount} open item(s)`
+              : null,
+            state.refineUnresolvedWarning.lockedPlanReady === false ? 'Locked Plan incomplete' : null,
+            state.refineUnresolvedWarning.verifyReady === false ? 'Verify Commands missing/placeholder' : null,
+            state.refineUnresolvedWarning.needsHuman ? 'needs human input' : null,
+          ]
+            .filter(Boolean)
+            .join(', ') || 'unresolved refine state'
+        : 'none'
+    }`,
     `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
     '',
     '## Completed Steps',
@@ -326,6 +705,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
         );
       }
       if (info.noQuestions) extra.push('noQuestions');
+      if (info.autoDefaultedCount) extra.push(`autoDefaulted=${info.autoDefaultedCount}`);
       if (info.outOfScopePlanEdits) extra.push('nonQAPlanEditsRestored');
       if (info.locked != null) extra.push(`locked=${info.locked}`);
       if (info.actualOpenCount != null) extra.push(`open=${info.actualOpenCount}`);
@@ -404,6 +784,8 @@ export async function runPipeline({
     };
     state.replanCount = state.replanCount || 0;
     state.replans = state.replans || [];
+    state.sessions = { coderRefine: null, ...state.sessions };
+    state.refineNeedsHuman = null;
     saveState(cwd, state);
     logger.step(`Resuming DuoFlow from checkpoint (${state.completedSteps.length} steps already done)`);
   } else {
@@ -946,10 +1328,20 @@ export async function runPipeline({
           throw new Error('Missing .ai/task.md and .ai/plan.md. Provide --task or create .ai/plan.md first.');
         }
         setProgress('plan', '[1/6] Neo 制定初始计划 (.ai/plan.md)');
+        const beforePlanFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callAgy({
           stageLabel: 'plan',
           prompt: PROMPTS.neoInitialPlan(),
         });
+        const afterPlanFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        if (beforePlanFingerprint && afterPlanFingerprint && beforePlanFingerprint !== afterPlanFingerprint) {
+          throw createTypedError(
+            'Neo modified repository files outside .ai/ during initial planning; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+            { kind: 'non_retryable', retryable: false },
+          );
+        }
         if (!fs.existsSync(planPath)) {
           throw new Error('Neo finished planning step but did not create .ai/plan.md');
         }
@@ -966,6 +1358,21 @@ export async function runPipeline({
     // =========================================================================
     // Stage 2: Challenge & Refine (DeepSeek <-> Neo, up to maxRefineRounds)
     // =========================================================================
+    let preflightNotes = [];
+    const refinePrevPlanPath = path.join(cwd, '.ai', 'refine-prev-plan.md');
+    const refinePlanDiffPath = path.join(cwd, '.ai', 'refine-plan.diff');
+    if (config.maxRefineRounds > 0 && !state.refineLocked && fs.existsSync(planPath)) {
+      const preflight = preflightPlan(cwd, fs.readFileSync(planPath, 'utf8'), config);
+      if (preflight.changed) {
+        fs.writeFileSync(planPath, preflight.plan, 'utf8');
+        logger.info(`[preflight] Added missing plan section(s): ${preflight.addedSections.join(', ')}`);
+      }
+      preflightNotes = preflight.notes;
+      for (const note of preflightNotes) {
+        logger.warn(`[preflight] ${note}`);
+      }
+    }
+
     for (let round = 1; round <= config.maxRefineRounds; round += 1) {
       if (state.refineLocked) break;
 
@@ -975,17 +1382,37 @@ export async function runPipeline({
       if (!isDone(askStep)) {
         setProgress(askStep, `[2/6] DeepSeek 方案细化与提问 (Round ${round}/${config.maxRefineRounds})`);
         const beforePlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+        let hasPlanDiff = false;
+        if (round > 1 && fs.existsSync(refinePrevPlanPath) && beforePlan) {
+          const prevPlan = fs.readFileSync(refinePrevPlanPath, 'utf8');
+          const diffText = buildPlanDiffText(prevPlan, beforePlan);
+          if (diffText) {
+            fs.writeFileSync(refinePlanDiffPath, `${diffText}\n`, 'utf8');
+            hasPlanDiff = true;
+          }
+        }
+        const reuseRefineSession = round > 1 ? state.sessions.coderRefine || null : null;
         const beforeFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callOpencode({
           stageLabel: askStep,
-          prompt: PROMPTS.coderRefine(round, config.maxRefineRounds),
-          initialSessionId: null,
+          sessionKey: 'coderRefine',
+          prompt: PROMPTS.coderRefine(round, config.maxRefineRounds, {
+            mode: state.mode || mode,
+            preflightNotes,
+            hasPlanDiff,
+            resumedSession: Boolean(reuseRefineSession),
+          }),
+          initialSessionId: reuseRefineSession,
           title: `DuoFlow refine-ask #${round}`,
         });
         const afterFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         if (beforeFingerprint && afterFingerprint && beforeFingerprint !== afterFingerprint) {
+          if (beforePlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforePlan) {
+            fs.writeFileSync(planPath, beforePlan, 'utf8');
+            logger.warn(`[${askStep}] Restored .ai/plan.md to pre-refine snapshot before halting.`);
+          }
           throw createTypedError(
             'DeepSeek modified repository files outside .ai/ during refine-ask; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
             { kind: 'non_retryable', retryable: false },
@@ -1005,15 +1432,44 @@ export async function runPipeline({
             fs.writeFileSync(planPath, guard.plan, 'utf8');
           }
         }
-        const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : guard.plan;
+        let planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : guard.plan;
         const ask = parseRefineAskResult(res.text, planText);
         for (const warning of ask.warnings || []) {
           logger.warn(`[${askStep}] ${warning}`);
         }
+
         const noQuestions = ask.noQuestions;
-        const actualOpenQuestions = countOpenQuestions(planText);
+        const preAppendOpenCount = countOpenQuestions(planText);
         const lockedPlanReady = hasRealLockedPlan(planText);
-        const verifySectionReady = hasVerifyCommandsSection(planText);
+        const verifySectionReady = isVerifyReady(planText, config);
+        const canAutoDefaultEarlyLock =
+          ask.source === 'json' &&
+          !noQuestions &&
+          ask.blockingCount === 0 &&
+          ask.questions.length > 0 &&
+          preAppendOpenCount === 0 &&
+          lockedPlanReady &&
+          verifySectionReady;
+
+        let autoDefaultedCount = 0;
+        if (ask.source === 'json') {
+          const appended = appendQuestionsToPlan(planText, ask.questions, {
+            autoDefault: canAutoDefaultEarlyLock,
+            markNoQuestions: noQuestions && preAppendOpenCount === 0,
+          });
+          if (appended.changed) {
+            planText = appended.plan;
+            fs.writeFileSync(planPath, planText, 'utf8');
+            autoDefaultedCount = appended.autoDefaultedCount;
+            if (appended.addedCount > 0) {
+              logger.info(
+                `[${askStep}] Harness recorded ${appended.addedCount} question(s) into ## Open Questions (Q&A) (${appended.addedIds.join(', ')}${autoDefaultedCount ? `, ${autoDefaultedCount} auto-defaulted` : ''}).`,
+              );
+            }
+          }
+        }
+
+        const actualOpenQuestions = countOpenQuestions(planText);
         recordStepResult(state, askStep, {
           runner: 'opencode',
           durationSec: res.durationSec,
@@ -1024,6 +1480,7 @@ export async function runPipeline({
           questionCount: ask.questionCount,
           blockingCount: ask.blockingCount,
           actualOpenQuestions,
+          ...(autoDefaultedCount > 0 ? { autoDefaultedCount } : {}),
           ...(guard.outOfScope ? { outOfScopePlanEdits: true } : {}),
         });
 
@@ -1036,9 +1493,22 @@ export async function runPipeline({
           saveState(cwd, state);
           break;
         }
+        if (canAutoDefaultEarlyLock && actualOpenQuestions === 0) {
+          logger.ok(
+            `DeepSeek reported only non-blocking refinement(s) (blocking=0) and plan is ready — auto-defaulting ${autoDefaultedCount} item(s) and locking early after round ${round}`,
+          );
+          state.refineLocked = true;
+          recordStepResult(state, ansStep, {
+            skipped: true,
+            reason: 'non_blocking_auto_default_early_lock',
+            autoDefaultedCount,
+          });
+          saveState(cwd, state);
+          break;
+        }
         if (noQuestions) {
           logger.warn(
-            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifySection=${verifySectionReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
+            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifyReady=${verifySectionReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
           );
         }
         saveState(cwd, state);
@@ -1046,33 +1516,85 @@ export async function runPipeline({
 
       if (!state.refineLocked && !isDone(ansStep)) {
         setProgress(ansStep, `[2/6] Neo 解答并收敛定稿 (Round ${round}/${config.maxRefineRounds})`);
+        const beforeAnswerPlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+        if (beforeAnswerPlan) {
+          fs.writeFileSync(refinePrevPlanPath, beforeAnswerPlan, 'utf8');
+        }
+        const beforeAnswerFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callAgy({
           stageLabel: ansStep,
           prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds),
           schemaName: `refine-answer-r${round}`,
           schemaObj: REFINE_ANSWER_SCHEMA,
         });
+        const afterAnswerFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        if (beforeAnswerFingerprint && afterAnswerFingerprint && beforeAnswerFingerprint !== afterAnswerFingerprint) {
+          if (beforeAnswerPlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeAnswerPlan) {
+            fs.writeFileSync(planPath, beforeAnswerPlan, 'utf8');
+            logger.warn(`[${ansStep}] Restored .ai/plan.md to pre-answer snapshot before halting.`);
+          }
+          throw createTypedError(
+            'Neo modified repository files outside .ai/ during refine-answer; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+            { kind: 'non_retryable', retryable: false },
+          );
+        }
+
         const answerOut = res.structuredOutput || {};
         const planAfterAnswer = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         const actualOpenCount = countOpenQuestions(planAfterAnswer);
-        const rawReportedOpen = Number(answerOut.open_count);
-        const reportedOpenCount = Number.isFinite(rawReportedOpen) ? Math.max(0, Math.trunc(rawReportedOpen)) : null;
+        const rawReportedOpen = answerOut.open_count;
+        const reportedOpenCount = isNonNegativeFiniteNumber(rawReportedOpen)
+          ? Math.trunc(rawReportedOpen)
+          : null;
         const remainingOpenCount = Math.max(actualOpenCount, reportedOpenCount ?? 0);
+        const lockedPlanReady = hasRealLockedPlan(planAfterAnswer);
+        const verifyReady = isVerifyReady(planAfterAnswer, config);
+        const needsHuman = Boolean(answerOut.needs_human);
         const isFinalRound = round >= config.maxRefineRounds;
         const wantsLocked = Boolean(answerOut.locked);
-        const locked = remainingOpenCount === 0 && (wantsLocked || isFinalRound);
+        const locked = !needsHuman && remainingOpenCount === 0 && lockedPlanReady && verifyReady && (wantsLocked || isFinalRound);
+
+        if (needsHuman) {
+          state.refineNeedsHuman = {
+            round,
+            remainingOpenCount,
+            summary: answerOut.summary ?? 'Human decision required on open questions in .ai/plan.md',
+            at: new Date().toISOString(),
+          };
+          state.refineUnresolvedWarning = {
+            round,
+            remainingOpenCount,
+            actualOpenCount,
+            reportedOpenCount,
+            needsHuman: true,
+            at: new Date().toISOString(),
+          };
+          saveState(cwd, state);
+          if (answerOut.summary) {
+            logger.warn(`  [Neo refine] ${answerOut.summary}`);
+          }
+          const err = new Error(
+            `Neo requested human input during refine round ${round}: ${state.refineNeedsHuman.summary}. Resolve [OPEN] items in .ai/plan.md and run \`duoflow --resume\`.`,
+          );
+          err.needsHuman = true;
+          err.retryable = false;
+          throw err;
+        }
 
         if (!locked && wantsLocked) {
           logger.warn(
-            `[${ansStep}] Neo reported locked=true but ${remainingOpenCount} open item(s) remain (Q&A open=${actualOpenCount}, reported=${reportedOpenCount ?? 'n/a'}) — keeping refine unlocked.`,
+            `[${ansStep}] Neo reported locked=true but plan is not ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}) — keeping refine unlocked.`,
           );
         }
         if (!locked && isFinalRound) {
           logger.warn(
-            `[${ansStep}] Refine final round still has ${remainingOpenCount} unresolved item(s) (Q&A open=${actualOpenCount}, reported=${reportedOpenCount ?? 'n/a'}); proceeding to implement with warning.`,
+            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}); proceeding to implement with warning.`,
           );
         }
         state.refineLocked = locked;
+        state.refineNeedsHuman = null;
         if (locked) {
           state.refineUnresolvedWarning = null;
         } else if (isFinalRound) {
@@ -1081,6 +1603,8 @@ export async function runPipeline({
             remainingOpenCount,
             actualOpenCount,
             reportedOpenCount,
+            lockedPlanReady,
+            verifyReady,
             at: new Date().toISOString(),
           };
         }
@@ -1090,6 +1614,8 @@ export async function runPipeline({
           usage: res.usage,
           conversationId: res.conversationId,
           locked,
+          lockedPlanReady,
+          verifyReady,
           openCount: reportedOpenCount ?? actualOpenCount,
           actualOpenCount,
           remainingOpenCount,
@@ -1495,7 +2021,7 @@ export async function runPipeline({
       formalReportPath,
     };
   } catch (err) {
-    state.status = err.circuitBroken ? 'circuit_broken' : 'failed';
+    state.status = err.needsHuman ? 'needs_human' : err.circuitBroken ? 'circuit_broken' : 'failed';
     state.error = {
       step: state.currentStep,
       message: err.message,
@@ -1503,15 +2029,20 @@ export async function runPipeline({
     };
     saveState(cwd, state);
 
-    const label = err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
+    const icon = err.needsHuman ? '🙋' : err.circuitBroken ? '⛔' : '❌';
+    const label = err.needsHuman ? '🙋 等待人工确认' : err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
     syncOrcaBadge({
-      icon: err.circuitBroken ? '⛔' : '❌',
+      icon,
       comment: `${label} (${state.currentStep || 'init'}) · 运行 duoflow --resume 续跑`,
       workspaceStatus: 'in-progress',
       unread: true,
     });
     logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
-    logger.info('Fix the issue and run `duoflow --resume` to continue from this checkpoint.');
+    logger.info(
+      err.needsHuman
+        ? 'Answer the [OPEN] items in .ai/plan.md and run `duoflow --resume` to continue.'
+        : 'Fix the issue and run `duoflow --resume` to continue from this checkpoint.',
+    );
     try {
       const partialStatsBlock = renderStatsTables(computeRunStats(state), {
         title: 'DuoFlow 执行统计（未完成）',

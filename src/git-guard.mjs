@@ -38,18 +38,31 @@ export function hasWorkingChanges(cwd) {
 }
 
 /**
- * Content-sensitive fingerprint of business workspace changes (excluding .ai/).
- * Used to enforce that plan-refine turns never touch source files.
+ * Content-sensitive fingerprint of repository state and business workspace changes (excluding .ai/).
+ * Covers HEAD commit, staged/unstaged diffs, status entries, and untracked file contents so
+ * read-only / plan-refine turns cannot slip edits through `git add` or `git commit`.
  */
 export function getWorkingTreeFingerprint(cwd) {
   if (!isGitRepo(cwd)) return null;
-  const diff = git(cwd, ['diff', '--', '.', ':!.ai'], { allowFail: true }) || '';
+  const head = getHeadCommit(cwd) || '<no-head>';
+  const status = git(cwd, ['status', '--porcelain', '--', '.', ':!.ai'], { allowFail: true }) || '';
+  const diff =
+    head !== '<no-head>'
+      ? git(cwd, ['diff', 'HEAD', '--', '.', ':!.ai'], { allowFail: true }) || ''
+      : [
+          git(cwd, ['diff', '--', '.', ':!.ai'], { allowFail: true }) || '',
+          git(cwd, ['diff', '--cached', '--', '.', ':!.ai'], { allowFail: true }) || '',
+        ].join('\n--- staged ---\n');
   const untracked = (git(cwd, ['ls-files', '--others', '--exclude-standard', '--', '.', ':!.ai'], { allowFail: true }) || '')
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean)
     .sort();
-  const hash = crypto.createHash('sha256').update(diff);
+  const hash = crypto
+    .createHash('sha256')
+    .update(`head:${head}\n`)
+    .update(`status:${status}\n`)
+    .update(`diff:${diff}`);
   for (const rel of untracked) {
     hash.update(`\n--- untracked:${rel} ---\n`);
     try {

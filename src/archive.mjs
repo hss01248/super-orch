@@ -112,6 +112,8 @@ export function cleanStaleRunArtifacts(cwd) {
     'report.md',
     'summary.md',
     'verify-error.log',
+    'refine-prev-plan.md',
+    'refine-plan.diff',
     'self.diff',
     'review-1.diff',
     'review-2.diff',

@@ -78,6 +78,8 @@ export function createInitialState(
     completedSteps: [],
     currentStep: null,
     refineLocked: false,
+    refineUnresolvedWarning: null,
+    refineNeedsHuman: null,
     replanCount: 0,
     replans: [],
     audit1Verdict: null,
@@ -85,6 +87,7 @@ export function createInitialState(
     audit1HasActionItems: true,
     audit2Verdict: null,
     sessions: {
+      coderRefine: null,
       coderImpl: null,
       coderFix1: null,
       coderFix2: null,

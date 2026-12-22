@@ -2,37 +2,89 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
+const VERIFY_PLACEHOLDER_RE = /\[(?:TODO|TBD|OPEN|UNRESOLVED|PENDING)\]/i;
+
 /**
- * Extract the body text under a level-2 markdown heading (`## ...`) until the next `## ` heading or EOF.
+ * Update fenced code block state for a line (supports ``` and ~~~ fences).
  */
-export function extractMarkdownSection(markdown, headingPattern) {
-  if (!markdown) return '';
-  const lines = markdown.split(/\r?\n/);
-  let capturing = false;
-  const body = [];
-  for (const line of lines) {
-    const h2 = line.match(/^##\s+(.+?)\s*$/);
-    if (h2) {
-      if (capturing) break;
-      if (headingPattern.test(h2[1])) {
-        capturing = true;
-        continue;
-      }
-    } else if (capturing) {
-      body.push(line);
-    }
+export function stepFenceState(line, activeFence) {
+  const match = String(line ?? '').match(/^\s{0,3}(`{3,}|~{3,})/);
+  if (!match) return activeFence;
+  const marker = match[1];
+  const ch = marker[0];
+  if (!activeFence) {
+    return { ch, len: marker.length };
   }
-  return body.join('\n');
+  if (activeFence.ch === ch && marker.length >= activeFence.len && /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)) {
+    return null;
+  }
+  return activeFence;
 }
 
 /**
- * Extract shell commands from the `## Verify Commands` section of `.ai/plan.md`.
- * Supports fenced code blocks (```sh / ```bash / ```powershell / ```) or bullet items (`- \`cmd\``).
+ * Split a markdown document on level-2 headings (`## ...`) while ignoring headings inside fenced code blocks.
  */
-export function extractVerifyCommandsFromPlan(planText) {
+export function splitMarkdownH2(markdown) {
+  const source = String(markdown ?? '');
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const lines = source.split(/\r?\n/);
+  const preamble = [];
+  const sections = [];
+  let current = null;
+  let fence = null;
+
+  for (const line of lines) {
+    const nextFence = stepFenceState(line, fence);
+    const toggledFence = nextFence !== fence;
+    if (!fence && !toggledFence && /^##\s+/.test(line)) {
+      current = { heading: line, lines: [] };
+      sections.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      preamble.push(line);
+    }
+    fence = nextFence;
+  }
+  return { eol, preamble, sections };
+}
+
+export function joinMarkdownH2(parsed) {
+  const lines = [...parsed.preamble];
+  for (const section of parsed.sections) {
+    lines.push(section.heading, ...section.lines);
+  }
+  return lines.join(parsed.eol);
+}
+
+/**
+ * Extract the body text under a level-2 markdown heading (`## ...`) until the next `## ` heading or EOF.
+ * Fenced code blocks are respected so shell/python `##` comments do not split sections.
+ */
+export function extractMarkdownSection(markdown, headingPattern) {
+  if (!markdown) return '';
+  const { sections } = splitMarkdownH2(markdown);
+  for (const section of sections) {
+    const title = section.heading.replace(/^##\s+/, '').trim();
+    if (headingPattern.test(title)) {
+      return section.lines.join('\n');
+    }
+  }
+  return '';
+}
+
+/**
+ * Inspect the `## Verify Commands` section of `.ai/plan.md`.
+ * Distinguishes real runnable commands, explicit `none/skip/无`, and empty/comment placeholders.
+ */
+export function inspectVerifyCommandsSection(planText) {
   const section = extractMarkdownSection(planText, /^verify\s+commands$/i);
-  if (!section) return [];
+  if (!section) {
+    return { hasSection: false, hasExplicitNone: false, hasPlaceholder: false, commands: [] };
+  }
   const commands = [];
+  let hasExplicitNone = false;
+  let hasPlaceholder = false;
 
   const fenceRegex = /```[^\r\n]*\r?\n([\s\S]*?)```/g;
   let fenceMatch;
@@ -40,24 +92,49 @@ export function extractVerifyCommandsFromPlan(planText) {
     for (const rawLine of fenceMatch[1].split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#') || line.startsWith('//')) continue;
-      if (/^(none|n\/a|skip|无)$/i.test(line)) return [];
+      if (/^(none|n\/a|skip|无)$/i.test(line)) {
+        return { hasSection: true, hasExplicitNone: true, hasPlaceholder: false, commands: [] };
+      }
+      if (VERIFY_PLACEHOLDER_RE.test(line)) {
+        hasPlaceholder = true;
+        continue;
+      }
       commands.push(line);
     }
   }
 
-  if (commands.length === 0) {
+  if (commands.length === 0 && !hasExplicitNone) {
     for (const rawLine of section.split(/\r?\n/)) {
       const line = rawLine.trim();
       const bullet = line.match(/^[-*]\s+`([^`]+)`/);
       if (bullet && bullet[1].trim()) {
         const cmd = bullet[1].trim();
-        if (/^(none|n\/a|skip|无)$/i.test(cmd)) return [];
+        if (/^(none|n\/a|skip|无)$/i.test(cmd)) {
+          hasExplicitNone = true;
+          return { hasSection: true, hasExplicitNone: true, hasPlaceholder: false, commands: [] };
+        }
+        if (VERIFY_PLACEHOLDER_RE.test(cmd)) {
+          hasPlaceholder = true;
+          continue;
+        }
         commands.push(cmd);
       }
     }
   }
 
-  return commands;
+  if (!hasPlaceholder && VERIFY_PLACEHOLDER_RE.test(section.replace(/<!--[\s\S]*?-->/g, ''))) {
+    hasPlaceholder = true;
+  }
+
+  return { hasSection: true, hasExplicitNone, hasPlaceholder, commands };
+}
+
+/**
+ * Extract shell commands from the `## Verify Commands` section of `.ai/plan.md`.
+ * Supports fenced code blocks (```sh / ```bash / ```powershell / ```) or bullet items (`- \`cmd\``).
+ */
+export function extractVerifyCommandsFromPlan(planText) {
+  return inspectVerifyCommandsSection(planText).commands;
 }
 
 export function detectProjectVerifyCommands(cwd) {
