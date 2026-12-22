@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -34,6 +35,30 @@ export function getStatusShort(cwd) {
 
 export function hasWorkingChanges(cwd) {
   return getStatusShort(cwd).length > 0;
+}
+
+/**
+ * Content-sensitive fingerprint of business workspace changes (excluding .ai/).
+ * Used to enforce that plan-refine turns never touch source files.
+ */
+export function getWorkingTreeFingerprint(cwd) {
+  if (!isGitRepo(cwd)) return null;
+  const diff = git(cwd, ['diff', '--', '.', ':!.ai'], { allowFail: true }) || '';
+  const untracked = (git(cwd, ['ls-files', '--others', '--exclude-standard', '--', '.', ':!.ai'], { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort();
+  const hash = crypto.createHash('sha256').update(diff);
+  for (const rel of untracked) {
+    hash.update(`\n--- untracked:${rel} ---\n`);
+    try {
+      hash.update(fs.readFileSync(path.join(cwd, rel)));
+    } catch {
+      hash.update('<unreadable>');
+    }
+  }
+  return hash.digest('hex');
 }
 
 /**
@@ -151,6 +176,7 @@ export function createGitGuard() {
     getHeadCommit,
     getStatusShort,
     hasWorkingChanges,
+    getWorkingTreeFingerprint,
     createCheckpoint,
     writeDiffFile,
     softResetToBase,

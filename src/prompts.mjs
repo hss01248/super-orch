@@ -27,6 +27,43 @@ export const PLAN_TEMPLATE = `# DuoFlow Task Plan
 <!-- Populated automatically if Neo revises the plan after an implementation blocker -->
 `;
 
+export const REFINE_ASK_SCHEMA = {
+  type: 'object',
+  properties: {
+    no_questions: {
+      type: 'boolean',
+      description: 'True only when no open questions or blocking refinements remain in this round.',
+    },
+    question_count: {
+      type: 'integer',
+      minimum: 0,
+      description: 'Number of open questions written/left open in this refine round.',
+    },
+    blocking_count: {
+      type: 'integer',
+      minimum: 0,
+      description: 'Number of blocking questions among question_count.',
+    },
+    questions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: 'Stable question id, e.g. Q1.' },
+          title: { type: 'string', description: 'Concrete engineering question or refinement.' },
+          blocking: { type: 'boolean' },
+          evidence: { type: 'string', description: 'Repository evidence as path:line references.' },
+          proposed_default: { type: 'string', description: 'Recommended default answer if no objection.' },
+        },
+        required: ['id', 'title', 'blocking', 'evidence', 'proposed_default'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['no_questions', 'question_count', 'blocking_count', 'questions'],
+  additionalProperties: false,
+};
+
 export const REFINE_ANSWER_SCHEMA = {
   type: 'object',
   properties: {
@@ -129,13 +166,20 @@ export const PROMPTS = {
   },
 
   coderRefine(round, maxRounds) {
+    const isFollowUp = round > 1;
     return [
       `Refine Round ${round}/${maxRounds}.`,
-      'Read `.ai/plan.md` and inspect the relevant source files in the repository.',
-      'Check interface signatures, edge cases, error handling, concurrency/performance bottlenecks, and missing implementation details.',
-      'Update ONLY the `## Open Questions (Q&A)` section of `.ai/plan.md` (do NOT modify any business code).',
-      'Keep existing `[RESOLVED]` items intact; only add genuinely important, concrete engineering questions or refinements.',
-      'If the plan is already clear, complete, and ready to implement without further clarification, add `- NO_QUESTIONS` under `## Open Questions (Q&A)` and output `NO_QUESTIONS` on its own line (do NOT write that token if you still have open questions).',
+      'Read `.ai/plan.md` and inspect the relevant source files in the repository BEFORE asking anything; cite concrete repository evidence.',
+      isFollowUp
+        ? 'This is a follow-up round: focus only on unresolved `[OPEN]` questions and concrete risks introduced by the latest `[RESOLVED]` answers. Do NOT reopen `[RESOLVED]` items unless you found new code evidence, and do not expand scope.'
+        : 'Critically review the plan against the actual codebase: interface signatures, edge cases, error handling, concurrency/performance bottlenecks, hidden dependencies, and missing implementation details.',
+      'Ask only concrete engineering questions that would change architecture, API/contract, scope, or verification—never ask details that can be answered by reading the repository. At most 5 blocking questions; keep non-blocking refinements minimal.',
+      'You may edit `.ai/plan.md` ONLY inside the `## Open Questions (Q&A)` section. Never edit repository source files or any other plan section.',
+      'Preserve all existing `[RESOLVED]` items. Append new items as numbered bullets using stable IDs continuing after existing IDs (`Q1`, `Q2`, ...), status `[OPEN]`, evidence `path:line`, and a proposed default.',
+      'If no open questions or blocking refinements remain, keep existing `[RESOLVED]` items, add `- NO_QUESTIONS` under `## Open Questions (Q&A)`, and set `no_questions: true` in the JSON summary below.',
+      'Finish your reply with a fenced ```json block matching this shape exactly:',
+      '{"no_questions": boolean, "question_count": number, "blocking_count": number, "questions": [{"id": "Q1", "title": "...", "blocking": true, "evidence": "path:line", "proposed_default": "..."}]}',
+      '`question_count` and `blocking_count` describe the questions written/left open in this round; use an empty array and zero counts when `no_questions` is true.',
     ].join(' ');
   },
 
@@ -143,11 +187,12 @@ export const PROMPTS = {
     const isFinal = round >= maxRounds;
     return [
       `Plan Alignment Round ${round}/${maxRounds}.`,
-      'Read `.ai/plan.md` (especially `## Open Questions (Q&A)`) and check any referenced code as needed.',
-      'Answer every open question inline in `## Open Questions (Q&A)` and mark resolved items `[RESOLVED]`.',
-      'Update `## Locked Plan` with the concrete, unambiguous step-by-step implementation checklist and ensure `## Verify Commands` has accurate local verification commands.',
+      'Read `.ai/plan.md` (especially `## Open Questions (Q&A)`) and inspect ONLY repository files referenced as evidence there; avoid rescanning unrelated files.',
+      'Answer every open question inline in `## Open Questions (Q&A)` by its stable ID (e.g. `Q1: [RESOLVED] ...`). Preserve existing `[RESOLVED]` items and mark newly answered items `[RESOLVED]`.',
+      'Reconcile the plan with your answers: update `## Locked Plan` with the concrete, unambiguous step-by-step implementation checklist, remove contradictions in `## Approach` / `## Scope & Files` / `## Replan Triggers`, and ensure `## Verify Commands` has accurate local verification commands.',
+      'If any blocking ambiguity remains, keep it `[OPEN]` and set `locked: false` with an accurate `open_count`. Only set `locked: true` when `open_count` is 0 and no `[OPEN]` items remain.',
       isFinal
-        ? 'This is the final alignment round—resolve all ambiguities and set `locked: true` so implementation can begin.'
+        ? 'This is the final alignment round—resolve all remaining ambiguities and set `locked: true` only if no blocking questions remain.'
         : 'Set `locked: true` if no blocking ambiguities remain and implementation can start immediately.',
       'Do NOT modify business source code—only update `.ai/plan.md`.',
     ].join(' ');

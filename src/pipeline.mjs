@@ -21,7 +21,7 @@ import {
   deriveTaskSlug,
   publishFormalReport,
 } from './archive.mjs';
-import { withSmartRetry } from './retry.mjs';
+import { createTypedError, withSmartRetry } from './retry.mjs';
 import { stripStatusPrefix } from './runners/orca.mjs';
 import {
   STATS_APPENDIX_MARKER,
@@ -33,11 +33,53 @@ import {
   renderStatsTables,
 } from './stats.mjs';
 
+const OPEN_QUESTIONS_HEADING_RE = /^##\s+open\s+questions\b/i;
+const UNRESOLVED_PLACEHOLDER_RE = /\[(?:TODO|TBD|OPEN|UNRESOLVED|PENDING)\]/i;
+
 export function hasRealLockedPlan(planText) {
   const section = extractMarkdownSection(planText, /^locked\s+plan$/i);
   if (!section) return false;
   const cleaned = section.replace(/<!--[\s\S]*?-->/g, '').trim();
-  return cleaned.length >= 20;
+  if (cleaned.length < 20) return false;
+  if (UNRESOLVED_PLACEHOLDER_RE.test(cleaned)) return false;
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 1 && /^(?:[-*]\s*)?(?:todo|tbd|pending|placeholder|待补充|待定|占位)\b/i.test(lines[0])) {
+    return false;
+  }
+  return lines.some(
+    (line) => line.length >= 8 && !/^(?:[-*]\s*)?(?:todo|tbd|pending|placeholder|待补充|待定|占位)\b/i.test(line),
+  );
+}
+
+export function hasVerifyCommandsSection(planText) {
+  const section = extractMarkdownSection(planText, /^verify\s+commands$/i);
+  if (!section) return false;
+  const cleaned = section.replace(/<!--[\s\S]*?-->/g, '').trim();
+  return cleaned.length > 0;
+}
+
+export function countOpenQuestions(planText) {
+  const section = extractMarkdownSection(planText, /^open\s+questions\b/i);
+  if (!section) return 0;
+  const cleaned = section.replace(/<!--[\s\S]*?-->/g, '');
+  let count = 0;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^(?:[-*]\s+)?NO_QUESTIONS\b/i.test(line)) continue;
+    if (/\[RESOLVED\]/i.test(line)) continue;
+    if (/\[OPEN\]/i.test(line)) {
+      count += 1;
+      continue;
+    }
+    if (/^(?:[-*]\s+|\d+[.)]\s+|Q\d+\b[.:)\-\s])/i.test(line)) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 export function detectNoQuestions(planText, replyText = '') {
@@ -46,6 +88,181 @@ export function detectNoQuestions(planText, replyText = '') {
   const section = extractMarkdownSection(planText, /^open\s+questions\b/i);
   if (!section) return false;
   return standaloneLineRe.test(section);
+}
+
+function normalizeRefineAskObject(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const hasStructuredFields =
+    typeof obj.no_questions === 'boolean' ||
+    typeof obj.noQuestions === 'boolean' ||
+    Number.isFinite(Number(obj.question_count ?? obj.questionCount)) ||
+    Number.isFinite(Number(obj.blocking_count ?? obj.blockingCount)) ||
+    Array.isArray(obj.questions);
+  if (!hasStructuredFields) return null;
+
+  const questions = (Array.isArray(obj.questions) ? obj.questions : [])
+    .map((item, idx) => {
+      if (!item || typeof item !== 'object') return null;
+      const title = String(item.title ?? item.question ?? '').trim();
+      if (!title) return null;
+      return {
+        id: String(item.id || `Q${idx + 1}`).trim(),
+        title,
+        blocking: item.blocking !== false,
+        evidence: String(item.evidence ?? '').trim(),
+        proposedDefault: String(item.proposed_default ?? item.proposedDefault ?? '').trim(),
+      };
+    })
+    .filter(Boolean);
+
+  const warnings = [];
+  const rawNo = obj.no_questions ?? obj.noQuestions;
+  const rawQuestionCount = Number(obj.question_count ?? obj.questionCount);
+  const rawBlockingCount = Number(obj.blocking_count ?? obj.blockingCount);
+  const questionCount = Math.max(
+    Number.isFinite(rawQuestionCount) && rawQuestionCount >= 0 ? Math.trunc(rawQuestionCount) : 0,
+    questions.length,
+  );
+  const blockingFromList = questions.filter((q) => q.blocking).length;
+  const blockingCount = Math.max(
+    Number.isFinite(rawBlockingCount) && rawBlockingCount >= 0 ? Math.trunc(rawBlockingCount) : 0,
+    blockingFromList,
+  );
+  let noQuestions = rawNo === true || (rawNo === undefined && questionCount === 0 && blockingCount === 0);
+  if (noQuestions && (questionCount > 0 || blockingCount > 0 || questions.length > 0)) {
+    warnings.push('no_questions=true contradicted non-zero question counts; treating as unresolved');
+    noQuestions = false;
+  }
+  if (!rawNo && !Array.isArray(obj.questions) && questionCount > 0) {
+    noQuestions = false;
+  }
+  return {
+    structured: true,
+    source: 'json',
+    noQuestions,
+    questionCount,
+    blockingCount,
+    questions,
+    warnings,
+  };
+}
+
+/**
+ * Extract the DeepSeek refine-ask structured JSON summary from reply text.
+ * Falls back to the legacy NO_QUESTIONS text convention when no valid JSON is present.
+ */
+export function parseRefineAskResult(replyText = '', planText = '') {
+  const raw = String(replyText || '');
+  const candidates = [];
+  for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    candidates.push(match[1].trim());
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) candidates.push(trimmed);
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('{') && line.endsWith('}'));
+  candidates.push(...lines.reverse());
+
+  for (const candidate of candidates.reverse()) {
+    if (!candidate) continue;
+    try {
+      const parsed = normalizeRefineAskObject(JSON.parse(candidate));
+      if (parsed) return parsed;
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return {
+    structured: false,
+    source: 'text',
+    noQuestions: detectNoQuestions(planText, raw),
+    questionCount: null,
+    blockingCount: null,
+    questions: [],
+    warnings: ['Missing structured JSON summary; fell back to NO_QUESTIONS text detection'],
+  };
+}
+
+function splitPlanH2(text) {
+  const source = String(text ?? '');
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const lines = source.split(/\r?\n/);
+  const preamble = [];
+  const sections = [];
+  let current = null;
+  for (const line of lines) {
+    if (/^##\s+/.test(line)) {
+      current = { heading: line, lines: [] };
+      sections.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+  return { eol, preamble, sections };
+}
+
+function joinPlanH2(parsed) {
+  const lines = [...parsed.preamble];
+  for (const section of parsed.sections) {
+    lines.push(section.heading, ...section.lines);
+  }
+  return lines.join(parsed.eol);
+}
+
+function normalizePlanForCompare(text) {
+  return String(text ?? '')
+    .replace(/\r\n/g, '\n')
+    .trimEnd();
+}
+
+function planWithoutOpenQuestionsSection(planText) {
+  const parsed = splitPlanH2(planText);
+  return normalizePlanForCompare(
+    joinPlanH2({
+      eol: parsed.eol,
+      preamble: parsed.preamble,
+      sections: parsed.sections.filter((s) => !OPEN_QUESTIONS_HEADING_RE.test(s.heading)),
+    }),
+  );
+}
+
+/**
+ * Deterministic guard: keep DeepSeek's edits to `## Open Questions (Q&A)` but restore
+ * every other plan section from the pre-refine snapshot.
+ */
+export function enforceOpenQuestionsOnlyEdit(beforePlan, afterPlan) {
+  const before = String(beforePlan ?? '');
+  const after = String(afterPlan ?? '');
+  if (normalizePlanForCompare(before) === normalizePlanForCompare(after)) {
+    return { plan: before, changed: false, qaChanged: false, outOfScope: false };
+  }
+
+  const beforeParsed = splitPlanH2(before);
+  const afterParsed = splitPlanH2(after);
+  const beforeQa = beforeParsed.sections.find((s) => OPEN_QUESTIONS_HEADING_RE.test(s.heading));
+  const afterQa = afterParsed.sections.find((s) => OPEN_QUESTIONS_HEADING_RE.test(s.heading));
+  const outOfScope = planWithoutOpenQuestionsSection(before) !== planWithoutOpenQuestionsSection(after);
+  if (!beforeQa || !afterQa) {
+    return { plan: before, changed: false, qaChanged: false, outOfScope: true };
+  }
+
+  const qaChanged =
+    normalizePlanForCompare(beforeQa.lines.join('\n')) !== normalizePlanForCompare(afterQa.lines.join('\n'));
+  const merged = {
+    eol: beforeParsed.eol,
+    preamble: beforeParsed.preamble,
+    sections: beforeParsed.sections.map((section) =>
+      OPEN_QUESTIONS_HEADING_RE.test(section.heading)
+        ? { heading: section.heading, lines: afterQa.lines }
+        : section,
+    ),
+  };
+  return { plan: joinPlanH2(merged), changed: qaChanged, qaChanged, outOfScope };
 }
 
 export function detectBlockerEscalation(cwd, replyText = '') {
@@ -93,6 +310,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     `- **Replans Triggered**: ${state.replanCount || 0}/${state.config.maxReplans ?? 1}`,
     `- **Audit 1 Verdict**: \`${state.audit1Verdict || 'N/A'}\` (blocking: ${state.audit1BlockingCount})`,
     `- **Audit 2 Verdict**: \`${state.audit2Verdict || 'SKIPPED'}\``,
+    `- **Refine Unresolved Warning**: ${state.refineUnresolvedWarning ? `${state.refineUnresolvedWarning.remainingOpenCount} open item(s) remaining after final refine round` : 'none'}`,
     `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
     '',
     '## Completed Steps',
@@ -102,6 +320,15 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
       if (info.runner) extra.push(info.runner);
       if (info.durationSec != null) extra.push(formatSec(info.durationSec));
       if (info.verdict) extra.push(`verdict=${info.verdict}`);
+      if (info.questionCount != null) {
+        extra.push(
+          `questions=${info.questionCount}${info.blockingCount != null ? ` (blocking=${info.blockingCount})` : ''}`,
+        );
+      }
+      if (info.noQuestions) extra.push('noQuestions');
+      if (info.outOfScopePlanEdits) extra.push('nonQAPlanEditsRestored');
+      if (info.locked != null) extra.push(`locked=${info.locked}`);
+      if (info.actualOpenCount != null) extra.push(`open=${info.actualOpenCount}`);
       if (info.skipped) extra.push(`skipped: ${info.reason || 'n/a'}`);
       return `- \`${name}\`${extra.length ? ` (${extra.join(', ')})` : ''}`;
     }),
@@ -747,28 +974,72 @@ export async function runPipeline({
 
       if (!isDone(askStep)) {
         setProgress(askStep, `[2/6] DeepSeek 方案细化与提问 (Round ${round}/${config.maxRefineRounds})`);
+        const beforePlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+        const beforeFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callOpencode({
           stageLabel: askStep,
           prompt: PROMPTS.coderRefine(round, config.maxRefineRounds),
           initialSessionId: null,
           title: `DuoFlow refine-ask #${round}`,
         });
-        const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
-        const noQuestions = detectNoQuestions(planText, res.text);
+        const afterFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        if (beforeFingerprint && afterFingerprint && beforeFingerprint !== afterFingerprint) {
+          throw createTypedError(
+            'DeepSeek modified repository files outside .ai/ during refine-ask; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+            { kind: 'non_retryable', retryable: false },
+          );
+        }
+
+        const rawPlanAfter = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : beforePlan;
+        let guard = { plan: rawPlanAfter, changed: false, qaChanged: false, outOfScope: false };
+        if (beforePlan) {
+          guard = enforceOpenQuestionsOnlyEdit(beforePlan, rawPlanAfter);
+          if (guard.outOfScope) {
+            logger.warn(
+              `[${askStep}] DeepSeek edited plan sections outside ## Open Questions (Q&A); restored non-Q&A sections${guard.qaChanged ? ' while keeping Q&A changes' : ' and discarded all plan edits'}.`,
+            );
+          }
+          if (guard.changed || guard.outOfScope) {
+            fs.writeFileSync(planPath, guard.plan, 'utf8');
+          }
+        }
+        const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : guard.plan;
+        const ask = parseRefineAskResult(res.text, planText);
+        for (const warning of ask.warnings || []) {
+          logger.warn(`[${askStep}] ${warning}`);
+        }
+        const noQuestions = ask.noQuestions;
+        const actualOpenQuestions = countOpenQuestions(planText);
+        const lockedPlanReady = hasRealLockedPlan(planText);
+        const verifySectionReady = hasVerifyCommandsSection(planText);
         recordStepResult(state, askStep, {
           runner: 'opencode',
           durationSec: res.durationSec,
           usage: res.usage,
           sessionId: res.sessionId,
           noQuestions,
+          questionSource: ask.source,
+          questionCount: ask.questionCount,
+          blockingCount: ask.blockingCount,
+          actualOpenQuestions,
+          ...(guard.outOfScope ? { outOfScopePlanEdits: true } : {}),
         });
 
-        if (noQuestions && hasRealLockedPlan(planText)) {
-          logger.ok(`DeepSeek reported NO_QUESTIONS and Locked Plan is ready — locking early after round ${round}`);
+        if (noQuestions && lockedPlanReady && verifySectionReady && actualOpenQuestions === 0) {
+          logger.ok(
+            `DeepSeek reported no_questions and Locked Plan is ready — locking early after round ${round}`,
+          );
           state.refineLocked = true;
           recordStepResult(state, ansStep, { skipped: true, reason: 'no_questions_early_lock' });
           saveState(cwd, state);
           break;
+        }
+        if (noQuestions) {
+          logger.warn(
+            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifySection=${verifySectionReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
+          );
         }
         saveState(cwd, state);
       }
@@ -781,20 +1052,52 @@ export async function runPipeline({
           schemaName: `refine-answer-r${round}`,
           schemaObj: REFINE_ANSWER_SCHEMA,
         });
-        const locked = Boolean(res.structuredOutput?.locked) || round >= config.maxRefineRounds;
+        const answerOut = res.structuredOutput || {};
+        const planAfterAnswer = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+        const actualOpenCount = countOpenQuestions(planAfterAnswer);
+        const rawReportedOpen = Number(answerOut.open_count);
+        const reportedOpenCount = Number.isFinite(rawReportedOpen) ? Math.max(0, Math.trunc(rawReportedOpen)) : null;
+        const remainingOpenCount = Math.max(actualOpenCount, reportedOpenCount ?? 0);
+        const isFinalRound = round >= config.maxRefineRounds;
+        const wantsLocked = Boolean(answerOut.locked);
+        const locked = remainingOpenCount === 0 && (wantsLocked || isFinalRound);
+
+        if (!locked && wantsLocked) {
+          logger.warn(
+            `[${ansStep}] Neo reported locked=true but ${remainingOpenCount} open item(s) remain (Q&A open=${actualOpenCount}, reported=${reportedOpenCount ?? 'n/a'}) — keeping refine unlocked.`,
+          );
+        }
+        if (!locked && isFinalRound) {
+          logger.warn(
+            `[${ansStep}] Refine final round still has ${remainingOpenCount} unresolved item(s) (Q&A open=${actualOpenCount}, reported=${reportedOpenCount ?? 'n/a'}); proceeding to implement with warning.`,
+          );
+        }
         state.refineLocked = locked;
+        if (locked) {
+          state.refineUnresolvedWarning = null;
+        } else if (isFinalRound) {
+          state.refineUnresolvedWarning = {
+            round,
+            remainingOpenCount,
+            actualOpenCount,
+            reportedOpenCount,
+            at: new Date().toISOString(),
+          };
+        }
         recordStepResult(state, ansStep, {
           runner: 'agy',
           durationSec: res.durationSec,
           usage: res.usage,
           conversationId: res.conversationId,
           locked,
-          openCount: res.structuredOutput?.open_count ?? null,
-          summary: res.structuredOutput?.summary ?? null,
+          openCount: reportedOpenCount ?? actualOpenCount,
+          actualOpenCount,
+          remainingOpenCount,
+          summary: answerOut.summary ?? null,
         });
         saveState(cwd, state);
-        if (res.structuredOutput?.summary) {
-          logger.info(`  [Neo refine] ${res.structuredOutput.summary}`);
+        if (answerOut.summary) {
+          logger.info(`  [Neo refine] ${answerOut.summary}`);
         }
         if (locked) {
           logger.ok(`Plan locked after refine round ${round}`);
