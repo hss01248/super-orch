@@ -44,18 +44,22 @@
                                 • ROLLBACK_AND_REPLAN：Git 干净回滚本阶段改动（保留 `.ai/`）→ 新会话重做
                                 • ABORT_TO_HUMAN：环境/凭据/产品级阻塞 → 立即停机 + 亮红点喊人
         │
-  Step 4  self_review     导出 `.ai/self.diff` → 强制新开零历史 DeepSeek 会话独立自审与修复
-                          ──► 复跑校验熔断 → 打临时 Git 检查点 `checkpoint-1`
+  Step 4  self_review     导出 `.ai/self.diff` → 强制新开零历史 DeepSeek 会话（独立 `coderSelfReview` 会话）独立自审与修复
+                          ──► 后续修验继续自审会话，不串回 implement 会话；复跑校验熔断 → 打临时 Git 检查点 `checkpoint-1`
         │
   Step 5  audit_1         导出 `baseCommit..cp1` 到 `.ai/review-1.diff`
-          + fix_1         ──► Neo (`--json-schema`) 深度审计，写入 `.ai/review-1.md` 并输出确定性裁决：
+          + fix_1         ──► 清除旧 `.ai/review-1.md` → Neo (`--json-schema`) 深度审计并校验源码指纹（禁止改业务文件）
+                          写入 `.ai/review-1.md` 并输出确定性裁决：
                               `{ verdict: "APPROVE" | "RE_REVIEW", blocking_count, action_items_count }`
                           ├─ 零待修项：直接跳过 `fix_1` 与 `audit_2`
-                          └─ 有待修项：DeepSeek 按 `.ai/review-1.md` 修复 → 复跑校验 → 打 `checkpoint-2`
+                          └─ 有待修项：DeepSeek 按 `.ai/review-1.md` 修复（受保护 `.ai/plan.md`、`review-*.md` 被改动会自动还原）
+                             → 复跑校验 → 打 `checkpoint-2`
         │
   Step 6  audit_2 (条件)  ├─ Audit 1 == APPROVE   → 自动跳过二审（省额度、省时间）
-          + fix_2         └─ Audit 1 == RE_REVIEW → Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`）
+          + fix_2         └─ Audit 1 == RE_REVIEW → Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`）+ 源码指纹护栏
                                                     → 写入 `.ai/review-2.md` → 必要时 DeepSeek 终修 + 校验
+          裁决解析 fail-closed：结构化输出/文本 JSON/`review-N.md` 的 `VERDICT` 均缺失时按 `RE_REVIEW` 处理，绝不默认 `APPROVE`；
+          review 文件与裁决不一致时追加 `## Harness Verdict` 段。
         │
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]

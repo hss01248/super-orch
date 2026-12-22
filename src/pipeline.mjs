@@ -280,6 +280,274 @@ export function parseRefineAskResult(replyText = '', planText = '') {
   };
 }
 
+const PROTECTED_CODER_AI_FILES = ['plan.md', 'review-1.md', 'review-2.md'];
+
+/**
+ * Snapshot `.ai` files that coder turns must never rewrite (plan + audit evidence).
+ */
+export function snapshotProtectedAiFiles(cwd) {
+  const aiDir = path.join(cwd, '.ai');
+  return PROTECTED_CODER_AI_FILES.map((name) => {
+    const full = path.join(aiDir, name);
+    const exists = fs.existsSync(full);
+    return {
+      name,
+      full,
+      exists,
+      content: exists ? fs.readFileSync(full, 'utf8') : null,
+    };
+  });
+}
+
+/**
+ * Restore any protected `.ai` files modified by a coder turn and return the restored file names.
+ */
+export function restoreProtectedAiFiles(cwd, snapshot, { logger = null, stageLabel = 'coder' } = {}) {
+  const restored = [];
+  for (const item of Array.isArray(snapshot) ? snapshot : []) {
+    const existsNow = fs.existsSync(item.full);
+    const current = existsNow ? fs.readFileSync(item.full, 'utf8') : null;
+    const changed = item.exists ? current !== item.content : existsNow;
+    if (!changed) continue;
+    if (item.exists) {
+      fs.writeFileSync(item.full, item.content, 'utf8');
+    } else {
+      try {
+        fs.unlinkSync(item.full);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    restored.push(item.name);
+  }
+  if (restored.length > 0 && logger) {
+    logger.warn(
+      `[${stageLabel}] Coder modified protected .ai file(s); restored from pre-call snapshot: ${restored.join(', ')}`,
+    );
+  }
+  return restored;
+}
+
+function normalizeAuditVerdict(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .trim()
+    .replace(/^[`*_"'\s]+|[`*_"'\s]+$/g, '')
+    .toUpperCase();
+  if (cleaned === 'APPROVE' || cleaned === 'RE_REVIEW') return cleaned;
+  if (cleaned === 'RE-REVIEW' || cleaned === 'REREVIEW') return 'RE_REVIEW';
+  return null;
+}
+
+function extractVerdictFromReviewText(text) {
+  const raw = String(text ?? '');
+  if (!raw.trim()) return null;
+  const directiveRe =
+    /(?:^|\n)\s*(?:[-*]\s+)?\*{0,2}VERDICT\*{0,2}\s*[:：]\s*\*{0,2}\s*(RE[_-]?REVIEW|APPROVE)\b/gi;
+  let lastDirective = null;
+  for (const match of raw.matchAll(directiveRe)) {
+    lastDirective = match[1];
+  }
+  if (lastDirective) return normalizeAuditVerdict(lastDirective);
+  const section = extractMarkdownSection(raw, /^verdict$/i);
+  if (section) {
+    const match = section.match(/\b(RE[_-]?REVIEW|APPROVE)\b/i);
+    if (match) return normalizeAuditVerdict(match[1]);
+  }
+  const standalone = [...raw.matchAll(/^\s*(?:[-*]\s+)?\*{0,2}(RE[_-]?REVIEW|APPROVE)\*{0,2}\s*$/gim)].at(-1);
+  if (standalone) return normalizeAuditVerdict(standalone[1]);
+  return null;
+}
+
+function collectAuditJsonCandidates(text) {
+  const raw = String(text ?? '');
+  const candidates = [];
+  const fenced = [];
+  for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    fenced.push(match[1].trim());
+  }
+  candidates.push(...fenced.reverse());
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    candidates.push(trimmed);
+  }
+  const singleLines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('{') && line.endsWith('}'));
+  candidates.push(...singleLines.reverse());
+  candidates.push(...extractBalancedJsonObjects(raw).reverse());
+  return candidates;
+}
+
+/**
+ * Deterministically parse an audit verdict from (in priority order):
+ * structuredOutput -> JSON embedded in reply text -> `review-N.md` verdict -> fail-closed RE_REVIEW.
+ * Counts are validated strictly (no Number() coercion of garbage) and mismatches are surfaced as warnings.
+ */
+export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
+  const warnings = [];
+  const candidates = [];
+  const structured = res?.structuredOutput;
+  if (structured && typeof structured === 'object' && !Array.isArray(structured)) {
+    candidates.push({ obj: structured, source: 'structured' });
+  }
+  const seen = new Set();
+  for (const candidate of collectAuditJsonCandidates(res?.text || '')) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    try {
+      const obj = JSON.parse(candidate);
+      if (
+        obj &&
+        typeof obj === 'object' &&
+        !Array.isArray(obj) &&
+        ('verdict' in obj || 'Verdict' in obj || 'blocking_count' in obj || 'action_items_count' in obj)
+      ) {
+        candidates.push({ obj, source: 'text-json' });
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  let dataObj = null;
+  let verdict = null;
+  let verdictSource = null;
+  for (const candidate of candidates) {
+    const normalized = normalizeAuditVerdict(candidate.obj.verdict ?? candidate.obj.Verdict);
+    if (!normalized) continue;
+    dataObj = candidate.obj;
+    verdict = normalized;
+    verdictSource = candidate.source;
+    break;
+  }
+
+  let reviewText = '';
+  if (reviewPath && fs.existsSync(reviewPath)) {
+    try {
+      reviewText = fs.readFileSync(reviewPath, 'utf8');
+    } catch {
+      reviewText = '';
+    }
+  }
+  const reviewFileVerdict = extractVerdictFromReviewText(reviewText);
+  let reviewVerdictMismatch = false;
+  if (!verdict && reviewFileVerdict) {
+    verdict = reviewFileVerdict;
+    verdictSource = 'review-file';
+  } else if (verdict && reviewFileVerdict && reviewFileVerdict !== verdict) {
+    reviewVerdictMismatch = true;
+    warnings.push(
+      `Review file verdict (${reviewFileVerdict}) does not match authoritative verdict (${verdict}); keeping authoritative verdict`,
+    );
+  }
+  if (!verdict) {
+    verdict = 'RE_REVIEW';
+    verdictSource = 'fallback';
+    warnings.push(
+      'Unable to parse an audit verdict from structured output, reply text, or review file; failing closed to RE_REVIEW',
+    );
+  }
+
+  const pickField = (keys) => {
+    if (!dataObj) return undefined;
+    for (const key of keys) {
+      if (dataObj[key] !== undefined && dataObj[key] !== null) return dataObj[key];
+    }
+    return undefined;
+  };
+  const rawBlocking = pickField(['blocking_count', 'blockingCount']);
+  const rawActionItems = pickField(['action_items_count', 'actionItemsCount']);
+
+  let blockingCount = 0;
+  if (isNonNegativeFiniteNumber(rawBlocking)) {
+    blockingCount = Math.trunc(rawBlocking);
+  } else if (rawBlocking !== undefined) {
+    warnings.push(`Invalid blocking_count (${JSON.stringify(rawBlocking)}); using 0`);
+  }
+
+  let actionItemsCount;
+  if (isNonNegativeFiniteNumber(rawActionItems)) {
+    actionItemsCount = Math.trunc(rawActionItems);
+  } else {
+    actionItemsCount = verdict === 'RE_REVIEW' ? 1 : 0;
+    if (rawActionItems !== undefined) {
+      warnings.push(
+        `Invalid action_items_count (${JSON.stringify(rawActionItems)}); using ${actionItemsCount}`,
+      );
+    }
+  }
+
+  const summary = typeof dataObj?.summary === 'string' ? dataObj.summary.trim() : '';
+  const keyIssues = Array.isArray(dataObj?.key_issues)
+    ? dataObj.key_issues.map((item) => String(item).trim()).filter(Boolean)
+    : [];
+
+  return {
+    parsed: Boolean(dataObj) || verdictSource === 'review-file',
+    verdict,
+    verdictSource,
+    blockingCount,
+    actionItemsCount,
+    summary,
+    keyIssues,
+    warnings,
+    reviewFileVerdict,
+    reviewVerdictMismatch,
+  };
+}
+
+/**
+ * Ensure `.ai/review-N.md` matches the authoritative verdict: recreate when missing/empty,
+ * or append a `## Harness Verdict` section when the model-written file disagrees.
+ */
+function reconcileAuditReviewFile(
+  reviewPath,
+  audit,
+  { title, fallbackText = '', logger = null, stageLabel = 'audit' } = {},
+) {
+  const existing = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, 'utf8') : '';
+  if (!existing.trim()) {
+    const issuesBlock = audit.keyIssues.map((item) => `- ${item}`).join('\n');
+    const body = [
+      `# ${title}`,
+      '',
+      `VERDICT: ${audit.verdict}`,
+      '',
+      audit.summary || fallbackText || '(no summary)',
+      ...(issuesBlock ? ['', issuesBlock] : []),
+      '',
+    ].join('\n');
+    fs.writeFileSync(reviewPath, body, 'utf8');
+    return { reviewFileWritten: true, reviewVerdictMismatch: false };
+  }
+
+  const fileVerdict = audit.reviewFileVerdict ?? extractVerdictFromReviewText(existing);
+  if (fileVerdict === audit.verdict) {
+    return { reviewFileWritten: false, reviewVerdictMismatch: false };
+  }
+  const note = [
+    '',
+    '---',
+    '## Harness Verdict',
+    '',
+    `VERDICT: ${audit.verdict}`,
+    `- Blocking Issues: ${audit.blockingCount}`,
+    `- Action Items: ${audit.actionItemsCount}`,
+    ...(audit.summary ? [`- Summary: ${audit.summary}`] : []),
+    ...(audit.keyIssues.length > 0 ? ['', '### Key Issues', ...audit.keyIssues.map((item) => `- ${item}`)] : []),
+    '',
+  ].join('\n');
+  fs.appendFileSync(reviewPath, note, 'utf8');
+  if (logger) {
+    logger.warn(
+      `[${stageLabel}] Review file verdict (${fileVerdict || 'missing'}) differed from authoritative verdict (${audit.verdict}); appended ## Harness Verdict section.`,
+    );
+  }
+  return { reviewFileWritten: false, reviewVerdictMismatch: true };
+}
+
 function normalizePlanForCompare(text) {
   return String(text ?? '')
     .replace(/\r\n/g, '\n')
@@ -699,6 +967,11 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
       if (info.runner) extra.push(info.runner);
       if (info.durationSec != null) extra.push(formatSec(info.durationSec));
       if (info.verdict) extra.push(`verdict=${info.verdict}`);
+      if (info.verdictSource && info.verdictSource !== 'structured') extra.push(`verdictSource=${info.verdictSource}`);
+      if (info.reviewVerdictMismatch) extra.push('reviewVerdictMismatch');
+      if (Array.isArray(info.protectedAiRestored) && info.protectedAiRestored.length > 0) {
+        extra.push(`protectedAiRestored=${info.protectedAiRestored.join('+')}`);
+      }
       if (info.questionCount != null) {
         extra.push(
           `questions=${info.questionCount}${info.blockingCount != null ? ` (blocking=${info.blockingCount})` : ''}`,
@@ -1090,6 +1363,8 @@ export async function runPipeline({
     });
 
     const canRollback = Boolean(canSafeRollback && rollbackRef && git.isGitRepo(cwd));
+    const beforeReplanFingerprint =
+      typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
     const neoRes = await callAgy({
       stageLabel: `replan_${replanNum}`,
       logicalStep: stepId,
@@ -1097,6 +1372,14 @@ export async function runPipeline({
       schemaName: `replan-decision-${replanNum}`,
       schemaObj: REPLAN_DECISION_SCHEMA,
     });
+    const afterReplanFingerprint =
+      typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+    if (beforeReplanFingerprint && afterReplanFingerprint && beforeReplanFingerprint !== afterReplanFingerprint) {
+      throw createTypedError(
+        'Neo modified repository files outside .ai/ during replan; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
+        { kind: 'non_retryable', retryable: false },
+      );
+    }
 
     const out = neoRes.structuredOutput || {};
     const validDecisions = new Set(['PATCH_PLAN', 'ROLLBACK_AND_REPLAN', 'ABORT_TO_HUMAN']);
@@ -1183,6 +1466,7 @@ export async function runPipeline({
       workspaceStatus: 'in-progress',
     });
 
+    const freshGuardSnapshot = snapshotProtectedAiFiles(cwd);
     const freshRes = await callOpencode({
       stageLabel: `${stageLabel}_replan_${replanNum}`,
       logicalStep: stageLabel,
@@ -1191,7 +1475,11 @@ export async function runPipeline({
       initialSessionId: null,
       title: `DuoFlow replan-resume #${replanNum} (${stageLabel})`,
     });
-    return freshRes;
+    const replanProtectedRestored = restoreProtectedAiFiles(cwd, freshGuardSnapshot, {
+      logger,
+      stageLabel: `${stageLabel}_replan_${replanNum}`,
+    });
+    return { ...freshRes, protectedAiRestored: replanProtectedRestored };
   };
 
   const runCoderStageWithVerifyAndReplan = async ({
@@ -1203,9 +1491,29 @@ export async function runPipeline({
     rollbackRef = null,
     canSafeRollback = false,
   }) => {
-    let lastCoderRes = await callOpencode({
+    const restoredProtectedFiles = [];
+    const rememberRestored = (names) => {
+      for (const name of names || []) {
+        if (!restoredProtectedFiles.includes(name)) restoredProtectedFiles.push(name);
+      }
+    };
+    const callCoder = async (opts) => {
+      const snapshot = snapshotProtectedAiFiles(cwd);
+      const res = await callOpencode(opts);
+      rememberRestored(restoreProtectedAiFiles(cwd, snapshot, { logger, stageLabel: opts.stageLabel }));
+      return res;
+    };
+
+    if (forceFreshInitial) {
+      // Drop any stale session for this key, but keep sessionKey so the fresh session ID is persisted
+      // and later verify-fix / replan turns resume the fresh session rather than an older stage session.
+      state.sessions[sessionKey] = null;
+      saveState(cwd, state);
+    }
+
+    let lastCoderRes = await callCoder({
       stageLabel,
-      sessionKey: forceFreshInitial ? null : sessionKey,
+      sessionKey,
       prompt: initialPrompt,
       initialSessionId: forceFreshInitial ? null : state.sessions[sessionKey] || null,
       title: initialTitle,
@@ -1226,6 +1534,7 @@ export async function runPipeline({
           rollbackRef,
           canSafeRollback,
         });
+        rememberRestored(lastCoderRes.protectedAiRestored);
         continue;
       }
 
@@ -1233,7 +1542,13 @@ export async function runPipeline({
       const verifyInfo = getVerifyInfo();
       if (verifyInfo.commands.length === 0) {
         logger.info(`No verify commands configured/detected (${verifyInfo.source}); skipping verify.`);
-        return { coderRes: lastCoderRes, verifyInfo, retries: totalVerifyRetries, replans: stageReplans };
+        return {
+          coderRes: lastCoderRes,
+          verifyInfo,
+          retries: totalVerifyRetries,
+          replans: stageReplans,
+          protectedAiRestored: restoredProtectedFiles,
+        };
       }
 
       let passed = false;
@@ -1281,7 +1596,7 @@ export async function runPipeline({
           workspaceStatus: 'in-progress',
         });
 
-        const fixRes = await callOpencode({
+        const fixRes = await callCoder({
           stageLabel: `${stageLabel}_verify_fix_${attempt + 1}`,
           logicalStep: stageLabel,
           sessionKey,
@@ -1299,7 +1614,13 @@ export async function runPipeline({
       }
 
       if (passed) {
-        return { coderRes: lastCoderRes, verifyInfo, retries: totalVerifyRetries, replans: stageReplans };
+        return {
+          coderRes: lastCoderRes,
+          verifyInfo,
+          retries: totalVerifyRetries,
+          replans: stageReplans,
+          protectedAiRestored: restoredProtectedFiles,
+        };
       }
 
       // 3. Passive escalation to Neo bounded replan (or circuit break if budget exhausted)
@@ -1311,6 +1632,7 @@ export async function runPipeline({
         rollbackRef,
         canSafeRollback,
       });
+      rememberRestored(lastCoderRes.protectedAiRestored);
     }
   };
 
@@ -1637,7 +1959,7 @@ export async function runPipeline({
     // =========================================================================
     if (!isDone('implement')) {
       setProgress('implement', '[3/6] DeepSeek 按 Locked Plan 实施编码');
-      const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+      const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
         stageLabel: 'implement',
         sessionKey: 'coderImpl',
         initialPrompt: PROMPTS.coderImplement(),
@@ -1652,6 +1974,7 @@ export async function runPipeline({
         sessionId: coderRes.sessionId,
         verifyRetries: retries,
         replans,
+        ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
       });
       saveState(cwd, state);
     }
@@ -1669,10 +1992,12 @@ export async function runPipeline({
         maxChars: config.maxDiffChars,
       });
 
-      // Intentionally pass forceFreshInitial: true so self-review runs in a clean fresh session
-      const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+      // Intentionally pass forceFreshInitial: true so self-review runs in a clean fresh session.
+      // Uses its own session key so verify-fix / replan resume the fresh self-review session,
+      // not the earlier implementation session.
+      const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
         stageLabel: 'self_review',
-        sessionKey: 'coderImpl',
+        sessionKey: 'coderSelfReview',
         initialPrompt: PROMPTS.coderSelfReviewFresh(),
         initialTitle: 'DuoFlow self-review (fresh)',
         forceFreshInitial: true,
@@ -1690,6 +2015,7 @@ export async function runPipeline({
         verifyRetries: retries,
         replans,
         checkpoint: cp1,
+        ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
       });
       saveState(cwd, state);
     }
@@ -1707,36 +2033,67 @@ export async function runPipeline({
         maxChars: config.maxDiffChars,
       });
 
+      const review1Path = path.join(cwd, '.ai', 'review-1.md');
+      // Clear any stale review file from an earlier attempt so only this audit's output is consumed.
+      if (fs.existsSync(review1Path)) {
+        try {
+          fs.unlinkSync(review1Path);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      const beforeAudit1Fingerprint =
+        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
       const res = await callAgy({
         stageLabel: 'audit_1',
         prompt: PROMPTS.neoAudit1(),
         schemaName: 'audit-1-verdict',
         schemaObj: AUDIT_VERDICT_SCHEMA,
       });
+      const afterAudit1Fingerprint =
+        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+      if (beforeAudit1Fingerprint && afterAudit1Fingerprint && beforeAudit1Fingerprint !== afterAudit1Fingerprint) {
+        let restored = false;
+        if (state.checkpoints.cp1 && typeof git.rollbackWorkingTreeTo === 'function') {
+          try {
+            restored = git.rollbackWorkingTreeTo(cwd, state.checkpoints.cp1);
+          } catch {
+            restored = false;
+          }
+        }
+        throw createTypedError(
+          `Neo modified repository files outside .ai/ during audit_1; refusing to continue.${
+            restored
+              ? ' Restored workspace to checkpoint cp1.'
+              : ' Inspect `git status`, restore source files, and run `duoflow --resume`.'
+          }`,
+          { kind: 'non_retryable', retryable: false },
+        );
+      }
 
-      const out = res.structuredOutput || {};
-      const verdict = out.verdict === 'APPROVE' || out.verdict === 'RE_REVIEW' ? out.verdict : 'RE_REVIEW';
-      const blockingCount = Number(out.blocking_count ?? 0);
-      const actionItemsCount = Number(out.action_items_count ?? (verdict === 'RE_REVIEW' ? 1 : 0));
+      const audit = parseAuditVerdict(res, { reviewPath: review1Path });
+      for (const warning of audit.warnings) {
+        logger.warn(`[audit_1] ${warning}`);
+      }
+      const reconciliation = reconcileAuditReviewFile(review1Path, audit, {
+        title: 'Audit 1',
+        fallbackText: res.text,
+        logger,
+        stageLabel: 'audit_1',
+      });
+      const { verdict, blockingCount, actionItemsCount } = audit;
 
       state.audit1Verdict = verdict;
       state.audit1BlockingCount = blockingCount;
       state.audit1HasActionItems = actionItemsCount > 0 || blockingCount > 0 || verdict === 'RE_REVIEW';
 
-      const review1Path = path.join(cwd, '.ai', 'review-1.md');
-      if (!fs.existsSync(review1Path)) {
-        fs.writeFileSync(
-          review1Path,
-          `# Audit 1\n\nVERDICT: ${verdict}\n\n${out.summary || res.text}\n\n${(out.key_issues || []).map((x) => `- ${x}`).join('\n')}\n`,
-          'utf8',
-        );
+      logger.ok(
+        `Audit 1 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount}${audit.verdictSource !== 'structured' ? `, source=${audit.verdictSource}` : ''})`,
+      );
+      if (audit.summary) {
+        logger.info(`  [Neo audit-1] ${audit.summary}`);
       }
-
-      logger.ok(`Audit 1 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount})`);
-      if (out.summary) {
-        logger.info(`  [Neo audit-1] ${out.summary}`);
-      }
-      for (const issue of (out.key_issues || []).slice(0, 4)) {
+      for (const issue of audit.keyIssues.slice(0, 4)) {
         logger.info(`  [Neo issue] - ${issue}`);
       }
       recordStepResult(state, 'audit_1', {
@@ -1745,22 +2102,32 @@ export async function runPipeline({
         usage: res.usage,
         conversationId: res.conversationId,
         verdict,
+        verdictSource: audit.verdictSource,
         blockingCount,
         actionItemsCount,
-        summary: out.summary || null,
+        summary: audit.summary || null,
+        ...(audit.warnings.length > 0 ? { parseWarnings: audit.warnings } : {}),
+        ...(reconciliation.reviewVerdictMismatch ? { reviewVerdictMismatch: true } : {}),
       });
       saveState(cwd, state);
     }
 
     if (!isDone('fix_1')) {
-      if (!state.audit1HasActionItems) {
+      const audit1Info = state.steps.audit_1 || {};
+      const hasAudit1ActionItems =
+        state.audit1HasActionItems === undefined
+          ? Number(audit1Info.actionItemsCount || 0) > 0 ||
+            Number(audit1Info.blockingCount || 0) > 0 ||
+            audit1Info.verdict === 'RE_REVIEW'
+          : state.audit1HasActionItems;
+      if (!hasAudit1ActionItems) {
         logger.ok('Audit 1 approved with zero action items — skipping Fix 1');
         state.checkpoints.cp2 = state.checkpoints.cp1;
         recordStepResult(state, 'fix_1', { skipped: true, reason: 'no_action_items' });
         saveState(cwd, state);
       } else {
         setProgress('fix_1', '[5/6] DeepSeek 按 Audit 1 意见修复');
-        const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+        const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
           stageLabel: 'fix_1',
           sessionKey: 'coderFix1',
           initialPrompt: PROMPTS.coderFixAudit1(),
@@ -1778,6 +2145,7 @@ export async function runPipeline({
           verifyRetries: retries,
           replans,
           checkpoint: cp2,
+          ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
         });
         saveState(cwd, state);
       }
@@ -1807,33 +2175,64 @@ export async function runPipeline({
           maxChars: config.maxDiffChars,
         });
 
+        const review2Path = path.join(cwd, '.ai', 'review-2.md');
+        if (fs.existsSync(review2Path)) {
+          try {
+            fs.unlinkSync(review2Path);
+          } catch {
+            // ignore cleanup failure
+          }
+        }
+        const beforeAudit2Fingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callAgy({
           stageLabel: 'audit_2',
           prompt: PROMPTS.neoAudit2(),
           schemaName: 'audit-2-verdict',
           schemaObj: AUDIT_VERDICT_SCHEMA,
         });
-
-        const out = res.structuredOutput || {};
-        const verdict = out.verdict === 'APPROVE' || out.verdict === 'RE_REVIEW' ? out.verdict : 'APPROVE';
-        const blockingCount = Number(out.blocking_count ?? 0);
-        const actionItemsCount = Number(out.action_items_count ?? 0);
-
-        state.audit2Verdict = verdict;
-        const review2Path = path.join(cwd, '.ai', 'review-2.md');
-        if (!fs.existsSync(review2Path)) {
-          fs.writeFileSync(
-            review2Path,
-            `# Audit 2\n\nVERDICT: ${verdict}\n\n${out.summary || res.text}\n\n${(out.key_issues || []).map((x) => `- ${x}`).join('\n')}\n`,
-            'utf8',
+        const afterAudit2Fingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        if (beforeAudit2Fingerprint && afterAudit2Fingerprint && beforeAudit2Fingerprint !== afterAudit2Fingerprint) {
+          let restored = false;
+          if (state.checkpoints.cp2 && typeof git.rollbackWorkingTreeTo === 'function') {
+            try {
+              restored = git.rollbackWorkingTreeTo(cwd, state.checkpoints.cp2);
+            } catch {
+              restored = false;
+            }
+          }
+          throw createTypedError(
+            `Neo modified repository files outside .ai/ during audit_2; refusing to continue.${
+              restored
+                ? ' Restored workspace to checkpoint cp2.'
+                : ' Inspect `git status`, restore source files, and run `duoflow --resume`.'
+            }`,
+            { kind: 'non_retryable', retryable: false },
           );
         }
 
-        logger.ok(`Audit 2 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount})`);
-        if (out.summary) {
-          logger.info(`  [Neo audit-2] ${out.summary}`);
+        const audit = parseAuditVerdict(res, { reviewPath: review2Path });
+        for (const warning of audit.warnings) {
+          logger.warn(`[audit_2] ${warning}`);
         }
-        for (const issue of (out.key_issues || []).slice(0, 4)) {
+        const reconciliation = reconcileAuditReviewFile(review2Path, audit, {
+          title: 'Audit 2',
+          fallbackText: res.text,
+          logger,
+          stageLabel: 'audit_2',
+        });
+        const { verdict, blockingCount, actionItemsCount } = audit;
+
+        state.audit2Verdict = verdict;
+
+        logger.ok(
+          `Audit 2 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount}${audit.verdictSource !== 'structured' ? `, source=${audit.verdictSource}` : ''})`,
+        );
+        if (audit.summary) {
+          logger.info(`  [Neo audit-2] ${audit.summary}`);
+        }
+        for (const issue of audit.keyIssues.slice(0, 4)) {
           logger.info(`  [Neo issue] - ${issue}`);
         }
         recordStepResult(state, 'audit_2', {
@@ -1842,9 +2241,12 @@ export async function runPipeline({
           usage: res.usage,
           conversationId: res.conversationId,
           verdict,
+          verdictSource: audit.verdictSource,
           blockingCount,
           actionItemsCount,
-          summary: out.summary || null,
+          summary: audit.summary || null,
+          ...(audit.warnings.length > 0 ? { parseWarnings: audit.warnings } : {}),
+          ...(reconciliation.reviewVerdictMismatch ? { reviewVerdictMismatch: true } : {}),
         });
         saveState(cwd, state);
       }
@@ -1863,7 +2265,7 @@ export async function runPipeline({
         saveState(cwd, state);
       } else {
         setProgress('fix_2', '[6/6] DeepSeek 终审收尾修复');
-        const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+        const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
           stageLabel: 'fix_2',
           sessionKey: 'coderFix2',
           initialPrompt: PROMPTS.coderFixAudit2(),
@@ -1881,6 +2283,7 @@ export async function runPipeline({
           verifyRetries: retries,
           replans,
           checkpoint: cp3,
+          ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
         });
         saveState(cwd, state);
       }

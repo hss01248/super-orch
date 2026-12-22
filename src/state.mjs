@@ -89,6 +89,7 @@ export function createInitialState(
     sessions: {
       coderRefine: null,
       coderImpl: null,
+      coderSelfReview: null,
       coderFix1: null,
       coderFix2: null,
     },
