@@ -15,8 +15,11 @@ export const DEFAULT_CONFIG = {
   idleTimeoutMs: 5 * 60 * 1000,
   verifyTimeoutMs: 5 * 60 * 1000,
   maxDiffChars: 120_000,
+  diffExcludes: [],
   verify: null,
   noVerify: false,
+  maxAuditRounds: 2,
+  strictAudit: false,
   forceAudit2: false,
   report: true,
   archive: true,
@@ -58,6 +61,11 @@ export function resolveConfig(cwd, cliOverrides = {}) {
   merged.maxRefineRounds = clampInt(merged.maxRefineRounds, 0, 5, DEFAULT_CONFIG.maxRefineRounds);
   merged.maxVerifyRetries = clampInt(merged.maxVerifyRetries, 0, 5, DEFAULT_CONFIG.maxVerifyRetries);
   merged.maxReplans = clampInt(merged.maxReplans, 0, 3, DEFAULT_CONFIG.maxReplans);
+  merged.maxAuditRounds = clampInt(merged.maxAuditRounds, 1, 3, DEFAULT_CONFIG.maxAuditRounds);
+  merged.strictAudit = Boolean(merged.strictAudit);
+  merged.diffExcludes = Array.isArray(merged.diffExcludes)
+    ? merged.diffExcludes.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
   merged.maxTransientRetries = clampInt(
     merged.maxTransientRetries,
     0,

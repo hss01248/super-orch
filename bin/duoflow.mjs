@@ -37,6 +37,8 @@ function parseArgs(argv) {
     stepTimeoutMs: undefined,
     idleTimeoutMs: undefined,
     keepWip: undefined,
+    maxAuditRounds: undefined,
+    strictAudit: undefined,
     forceAudit2: undefined,
     noStandalone: false,
     report: undefined,
@@ -59,6 +61,7 @@ function parseArgs(argv) {
     else if (arg === '--stats') opts.stats = true;
     else if (arg === '--no-verify') opts.noVerify = true;
     else if (arg === '--keep-wip') opts.keepWip = true;
+    else if (arg === '--strict-audit') opts.strictAudit = true;
     else if (arg === '--force-audit-2') opts.forceAudit2 = true;
     else if (arg === '--no-standalone') opts.noStandalone = true;
     else if (arg === '--no-report') opts.report = false;
@@ -73,6 +76,7 @@ function parseArgs(argv) {
     else if (arg === '--rounds' && argv[i + 1]) opts.rounds = Number(argv[++i]);
     else if (arg === '--verify-retries' && argv[i + 1]) opts.verifyRetries = Number(argv[++i]);
     else if (arg === '--max-replans' && argv[i + 1]) opts.maxReplans = Number(argv[++i]);
+    else if (arg === '--max-audit-rounds' && argv[i + 1]) opts.maxAuditRounds = Number(argv[++i]);
     else if (arg === '--max-retries' && argv[i + 1]) opts.maxTransientRetries = Number(argv[++i]);
     else if (arg === '--step-timeout' && argv[i + 1]) opts.stepTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--idle-timeout' && argv[i + 1]) opts.idleTimeoutMs = Number(argv[++i]) * 1000;
@@ -118,6 +122,8 @@ OPTIONS
   --step-timeout <seconds>        Hard max duration per model step in seconds (default: 2700)
   --idle-timeout <seconds>        Stall timeout with zero output in seconds (default: 300)
   --keep-wip                      Keep temporary duoflow-wip commits instead of soft-resetting
+  --max-audit-rounds <n>          Max Neo audit rounds, 1..3 (default: 2; round 3 only when blocking remains)
+  --strict-audit                  Pause as needs_human if final audit still has blocking > 0 without re-audit
   --force-audit-2                 Always run Neo Audit 2 even when Audit 1 returns APPROVE
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
   --no-report-dir                 Skip writing distilled report into formal docs dir
@@ -195,6 +201,13 @@ async function main() {
           completedSteps: state.completedSteps,
           audit1Verdict: state.audit1Verdict,
           audit2Verdict: state.audit2Verdict,
+          finalAuditVerdict: state.finalAuditVerdict || state.audit2Verdict || state.audit1Verdict || null,
+          replanCount: state.replanCount || 0,
+          checkpoints: state.checkpoints || null,
+          refineNeedsHuman: state.refineNeedsHuman || null,
+          auditNeedsHuman: state.auditNeedsHuman || null,
+          reviewUnresolvedWarning: state.reviewUnresolvedWarning || null,
+          reviewMetrics: state.reviewMetrics || null,
           error: state.error,
           updatedAt: state.updatedAt,
         },
@@ -222,6 +235,8 @@ async function main() {
     verify: opts.verify,
     noVerify: opts.noVerify,
     keepWip: opts.keepWip,
+    maxAuditRounds: opts.maxAuditRounds,
+    strictAudit: opts.strictAudit,
     forceAudit2: opts.forceAudit2,
     standalone: opts.noStandalone ? false : undefined,
     report: opts.report,

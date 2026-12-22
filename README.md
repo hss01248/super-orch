@@ -39,31 +39,30 @@
           + 受控重规划    ──► 报错日志写入 `.ai/verify-error.log`，喂回同一会话自动修复（最多 2 次）
                           ──► 若连修未果【被动触发】，或 DeepSeek 触及 `## Replan Triggers` 写入
                               `.ai/blocker.md` / `NEED_REPLAN`【主动触发】：
-                              回弹给 Neo（上限 `maxReplans=1`）做三路结构化裁决：
-                                • PATCH_PLAN：修订计划，保留现有代码 → 新开干净 DeepSeek 会话继续
-                                • ROLLBACK_AND_REPLAN：Git 干净回滚本阶段改动（保留 `.ai/`）→ 新会话重做
-                                • ABORT_TO_HUMAN：环境/凭据/产品级阻塞 → 立即停机 + 亮红点喊人
+                              回弹给 Neo（上限 `maxReplans=1`，调用失败/越界不消耗额度且还原 `plan.md`）做三路结构化裁决：
+                                • PATCH_PLAN：修订计划，保留现有代码 → 新开干净 DeepSeek 会话继续（继承原阶段契约）
+                                • ROLLBACK_AND_REPLAN：Git 干净回滚本阶段改动（保留 `.ai/`，清理半成品响应文件）→ 新会话重做
+                                • ABORT_TO_HUMAN：环境/凭据/产品级阻塞 → 立即停机 + 亮红点喊人（保留 `.ai/blocker.md`）
+                          ──► 校验通过后打基线检查点 `checkpoint-0` (`cp0`)
         │
   Step 4  self_review     导出 `.ai/self.diff` → 强制新开零历史 DeepSeek 会话（独立 `coderSelfReview` 会话）独立自审与修复
-                          ──► 产出 `.ai/self-review.md`（Findings / Fixes Applied / Not Changed）；后续修验继续自审会话，不串回 implement 会话
-                          复跑校验熔断 → 打临时 Git 检查点 `checkpoint-1`
+                          ──► 产出 `.ai/self-review.md`（Findings / Fixes Applied / Not Changed）；保护 `self.diff` 与 `plan.md`
+                          ──► 相对 `cp0` 零业务改动时自动跳过重复校验并复用 `cp0`；有改动则复跑校验（可安全回滚至 `cp0`）并打 `checkpoint-1`
         │
-  Step 5  audit_1         导出 `baseCommit..cp1` 到 `.ai/review-1.diff`（带 Range/截断保护）
-          + fix_1         ──► 清除旧 `.ai/review-1.md` → Neo (`--json-schema`) 深度审计并校验源码指纹（禁止改业务文件）
-                          写入 `.ai/review-1.md`（每条发现带 `[blocking]`/`[recommended]` + `path:line`）并输出确定性裁决：
+  Step 5  audit_1         0ms Pre-Audit 确定性体检（Verify 实况、Scope 漂移、Dirty Start、新增行坏味提示）+ 分文件优先级预算 Diff（`.ai/review-1.diff`）
+          + fix_1         ──► 清除旧 `.ai/review-1.md` → Neo (`--json-schema`) 深度审计（参考 `.ai/self-review.md`）并校验源码指纹
+                          写入 `.ai/review-1.md`（稳定 Finding ID `B1/R1` + `[blocking]`/`[recommended]` + `path:line`）并输出强一致性裁决：
                               `{ verdict: "APPROVE" | "RE_REVIEW", blocking_count, action_items_count, needs_human }`
-                          ├─ needs_human: true → 暂停为 `needs_human` 亮红点，人工处理 `.ai/plan.md` 后 `duoflow --resume` 重跑审计
-                          ├─ 零待修项：直接跳过 `fix_1` 与 `audit_2`
-                          └─ 有待修项：DeepSeek 按 `.ai/review-1.md` 修复（产出 `.ai/fix-1-response.md`；受保护 `.ai/plan.md`、`review-*.md` 被改动会自动还原）
-                             → 复跑校验 → 打 `checkpoint-2`
+                          ├─ 强一致性 fail-closed：忽略代码块内伪指令；`blocking_count > 0` 或报告内含 `[blocking]` 必升级为 `RE_REVIEW`
+                          ├─ needs_human: true → 暂停亮红点，兼容用户直接手改代码或改 `plan.md` 后 `duoflow --resume`（自动捕获新检查点防误回滚）
+                          ├─ 零待修项：直接跳过 `fix_1` 与后续审计
+                          └─ 有待修项：DeepSeek 按 ID 修复（产出 `.ai/fix-1-response.md`；校验缺失 `B*` ID 提醒二审）→ 校验 → 打 `checkpoint-2`
         │
-  Step 6  audit_2 (条件)  ├─ Audit 1 == APPROVE   → 自动跳过二审（省额度、省时间）
-          + fix_2         └─ Audit 1 == RE_REVIEW → Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`，首部标注 Range/Note；若 cp1==cp2 回退全量并明确标注）
-                                                    读取 `.ai/fix-1-response.md`、`## Replan Log` 与 `.ai/replan-handoff.md`（如存在）+ 源码指纹护栏
-                                                    → 写入 `.ai/review-2.md` → 必要时 DeepSeek 终修（产出 `.ai/fix-2-response.md`）+ 校验
-          裁决解析 fail-closed：结构化输出/文本 JSON/`review-N.md` 的 `VERDICT` 均缺失时按 `RE_REVIEW` 处理，绝不默认 `APPROVE`；
-          review 文件与裁决不一致时追加 `## Harness Verdict` 段；Audit 2 仍为 `RE_REVIEW` 时 summary/报告/Orca 卡片标出
-          `Review Unresolved Warning`（已终修但未复审，⚠️ 提醒）。
+  Step 6  audit_2 / 3     ├─ Audit 1 == APPROVE 且 `fix_1` 未触发 `replan` → 自动跳过二审（可用 `--force-audit-2` 强制）
+          (条件, 1..3 轮) └─ 否则 Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`；`cp1==cp2` 回退全量并标注）+ Pre-Audit 提示 + 源码指纹护栏
+                             若 `--max-audit-rounds 3` 且二审仍 `blocking > 0`（或 `fix_2` 触发 `replan`），追加增量 `audit_3` + `fix_3`
+          终态门控：末轮仍为 `RE_REVIEW` 时写入 `Review Unresolved Warning`；若开启 `--strict-audit` 且 `blocking > 0` 未复审，暂停为 `needs_human` 亮红点；
+          收尾 `report` 阶段同样受源码指纹与受保护 `.ai` 文件护栏保护，断线重开会话保留原阶段任务契约。
         │
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]
@@ -280,6 +279,8 @@ duoflow --init-plan
 | `--slug <name>` | 自动推导 | 自定义归档目录与正式报告文件名短名 |
 | `--no-report` / `--no-archive` | 均开启 | 跳过精炼报告生成或跳过 `.ai/archive/` 归档 |
 | `--verbose` / `-v` | `false` | 逐条打印所有读写与命令工具调用（默认开启高信噪比聚合：自动合并同文件连续编辑与只读探索） |
+| `--max-audit-rounds <n>` | `2` | Neo 审计最大轮数（1~3；第 3 轮仅在二审仍留 `blocking` 或 `fix_2` 触发 `replan` 时运行） |
+| `--strict-audit` | `false` | 末轮审计仍留 `blocking > 0` 且终修后无复审时，暂停为 `needs_human` 亮红点（不直接标完成） |
 | `--force-audit-2` | `false` | 即使 Audit 1 为 `APPROVE` 也强制执行 Neo Audit 2 |
 | `--keep-wip` | `false` | 保留临时 `duoflow-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
@@ -308,7 +309,7 @@ duoflow/
 │       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
 ├── skill/duoflow/SKILL.md    # Orca GUI /duoflow 交接技能
 ├── scripts/install-skill.mjs # 安装全局技能脚本
-├── test/duoflow.test.mjs     # 31 项全路径单元测试（node:test，零外部依赖）
+├── test/duoflow.test.mjs     # 46 项全路径单元测试（node:test，零外部依赖）
 └── LICENSE                   # MIT License
 ```
 

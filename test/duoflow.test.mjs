@@ -10,7 +10,7 @@ import { createLogger, formatLocalTime, loadState } from '../src/state.mjs';
 import { parseAgyJsonOutput, parseAgyStreamJson } from '../src/runners/agy.mjs';
 import { formatTextSnippet, formatToolUseSummary, parseOpencodeNdjson } from '../src/runners/opencode.mjs';
 import { createActivityReporter, isReadOnlyShellCommand } from '../src/activity-reporter.mjs';
-import { createGitGuard } from '../src/git-guard.mjs';
+import { createGitGuard, extractAddedLineHints, getChangedFiles } from '../src/git-guard.mjs';
 import {
   detectProjectVerifyCommands,
   extractVerifyCommandsFromPlan,
@@ -28,7 +28,10 @@ import { stripStatusPrefix } from '../src/runners/orca.mjs';
 import {
   appendQuestionsToPlan,
   buildPlanDiffText,
+  buildPreAuditContext,
+  checkFixResponseCoverage,
   countOpenQuestions,
+  countReviewFindings,
   detectBlockerEscalation,
   detectNoQuestions,
   enforceOpenQuestionsOnlyEdit,
@@ -46,6 +49,7 @@ import {
   STATS_APPENDIX_MARKER,
   appendCall,
   collectArchiveStats,
+  computeReviewMetrics,
   computeRunStats,
   displayWidth,
   formatDuration,
@@ -511,6 +515,10 @@ test('pipeline: circuit breaker pauses cleanly and --resume skips completed step
         if (opts.title.startsWith('DuoFlow refine-ask')) {
           refineCalls += 1;
           return { sessionId: 'ses_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 50 } };
+        }
+        if (opts.title === 'DuoFlow report') {
+          fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# Report\n', 'utf8');
+          return { sessionId: 'ses_rep', text: 'report done', durationSec: 1, usage: { total_tokens: 50 } };
         }
         fs.appendFileSync(path.join(dir, 'app.js'), `// ${opts.title}\n`, 'utf8');
         return { sessionId: 'ses_code', text: 'done', durationSec: 1, usage: { total_tokens: 50 } };
@@ -1517,7 +1525,9 @@ test('pipeline: records per-call ledger, summary tables, and deterministic forma
 
     assert.equal(state.status, 'completed');
     assert.equal(state.calls.filter((c) => c.kind === 'model').length, 5);
-    assert.equal(state.calls.filter((c) => c.kind === 'verify').length, 2);
+    assert.equal(state.calls.filter((c) => c.kind === 'verify').length, 1);
+    assert.equal(state.steps.self_review.verifySkipped, true);
+    assert.equal(state.reviewMetrics.selfReviewChangedFiles, false);
     const stats = computeRunStats(state);
     const deepseek = stats.modelRows.find((r) => r.shortModel === 'deepseek-v4.1-flash');
     const neon = stats.modelRows.find((r) => r.shortModel === 'gemini-4-neon-high');
@@ -2459,6 +2469,7 @@ test('pipeline: self-review fresh verify-fix resumes self-review session and kee
           }
           if (opts.title === 'DuoFlow self-review (fresh)') {
             assert.equal(opts.sessionId, null);
+            fs.appendFileSync(path.join(dir, 'app.js'), '// self-review tweak\n', 'utf8');
             return { sessionId: 'ses_self', text: 'reviewed', durationSec: 1, usage: { total_tokens: 1 } };
           }
           if (opts.title.startsWith('DuoFlow verify-fix (self_review')) {
@@ -2648,18 +2659,7 @@ test('pipeline: audit fail-closed verdict, stale review cleanup, and protected .
         git,
         orca,
         logger,
-        verify: async () => {
-          verifyCalls += 1;
-          if (verifyCalls === 2) {
-            // Leave a stale review file right before audit_1 starts.
-            fs.writeFileSync(
-              path.join(dir, '.ai', 'review-1.md'),
-              '# STALE REVIEW\n\nVERDICT: APPROVE\n',
-              'utf8',
-            );
-          }
-          return { ok: true, skipped: false, results: [] };
-        },
+        verify: async () => ({ ok: true, skipped: false, results: [] }),
         opencode: async (opts) => {
           if (opts.title.startsWith('DuoFlow refine-ask')) {
             return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
@@ -2669,6 +2669,12 @@ test('pipeline: audit fail-closed verdict, stale review cleanup, and protected .
             return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
           }
           if (opts.title === 'DuoFlow self-review (fresh)') {
+            // Leave a stale review file right before audit_1 starts.
+            fs.writeFileSync(
+              path.join(dir, '.ai', 'review-1.md'),
+              '# STALE REVIEW\n\nVERDICT: APPROVE\n',
+              'utf8',
+            );
             return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
           }
           if (opts.title === 'DuoFlow fix-1') {
@@ -2760,7 +2766,7 @@ test('audit/review prompts declare output contract, evidence format, and protect
 
   const fix1 = PROMPTS.coderFixAudit1();
   assert.ok(fix1.includes('fix-1-response.md'));
-  assert.ok(fix1.includes('Do NOT edit `.ai/review-1.md` or `.ai/plan.md`'));
+  assert.ok(fix1.includes('Do NOT edit `.ai/review-1.md`, `.ai/review-1.diff`, or `.ai/plan.md`'));
 
   const fix2 = PROMPTS.coderFixAudit2();
   assert.ok(fix2.includes('fix-2-response.md'));
@@ -2933,6 +2939,473 @@ test('pipeline: audit needs_human pauses cleanly and --resume re-runs audit afte
     assert.equal(resumed.state.audit1Verdict, 'APPROVE');
     assert.equal(resumed.state.auditNeedsHuman, null);
     assert.equal(audit1Calls, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('review loop P0/P1: contradictory APPROVE upgrades fail-closed, fenced VERDICT ignored, and finding IDs validated', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-review-p0-'));
+  try {
+    const reviewPath = path.join(dir, 'review-1.md');
+    const reviewMd = [
+      '# Audit 1',
+      '```markdown',
+      'VERDICT: APPROVE',
+      '- [blocking] FAKE_INSIDE_CODE_FENCE',
+      '```',
+      '## Blocking Issues',
+      '- B1 [blocking] `src/a.js:12` Missing null check',
+      '## Recommended Improvements',
+      '- R1 [recommended] `src/a.js:30` Rename variable',
+      '## Verdict',
+      'VERDICT: RE_REVIEW',
+    ].join('\n');
+    fs.writeFileSync(reviewPath, reviewMd, 'utf8');
+
+    const findings = countReviewFindings(reviewMd);
+    assert.equal(findings.blockingCount, 1);
+    assert.equal(findings.recommendedCount, 1);
+    assert.deepEqual(findings.blockingIds, ['B1']);
+    assert.deepEqual(findings.recommendedIds, ['R1']);
+
+    // Structured output claims APPROVE + blocking_count=0, but review markdown lists B1 [blocking]
+    const upgradedFromFile = parseAuditVerdict(
+      {
+        text: '',
+        structuredOutput: {
+          verdict: 'APPROVE',
+          blocking_count: 0,
+          action_items_count: 0,
+          needs_human: false,
+          summary: 'claims approve',
+          key_issues: [],
+        },
+      },
+      { reviewPath },
+    );
+    assert.equal(upgradedFromFile.verdict, 'RE_REVIEW');
+    assert.equal(upgradedFromFile.blockingCount, 1);
+    assert.equal(upgradedFromFile.actionItemsCount, 2);
+    assert.ok(upgradedFromFile.warnings.some((w) => /Contradictory audit verdict/i.test(w)));
+
+    // Fenced VERDICT: APPROVE must not be picked when real section says RE_REVIEW
+    const fromFileOnly = parseAuditVerdict({ text: 'plain', structuredOutput: null }, { reviewPath });
+    assert.equal(fromFileOnly.verdict, 'RE_REVIEW');
+    assert.equal(fromFileOnly.blockingCount, 1);
+    assert.equal(fromFileOnly.actionItemsCount, 2);
+
+    // Fix response coverage check
+    const respPath = path.join(dir, 'fix-1-response.md');
+    fs.writeFileSync(respPath, '- [fixed] R1 — renamed variable\n', 'utf8');
+    const cov = checkFixResponseCoverage(respPath, ['B1', 'R1']);
+    assert.deepEqual(cov.missingIds, ['B1']);
+    assert.deepEqual(cov.respondedIds, ['R1']);
+
+    // Audit 2 verification section must not double-count Audit 1 findings
+    const audit2Md = [
+      '# Audit 2',
+      '## Verification of Audit 1 Fixes',
+      '- B1 [blocking] verified fixed',
+      '## Remaining Issues',
+      '- None',
+      '## Verdict',
+      'VERDICT: APPROVE',
+    ].join('\n');
+    assert.equal(countReviewFindings(audit2Md).blockingCount, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('git-guard: binary untracked safe handling, prioritized diff keeps core source visible, staged diff, and hygiene hints', () => {
+  const dir = makeTempGitRepo();
+  try {
+    const git = createGitGuard();
+    fs.mkdirSync(path.join(dir, 'fixtures'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'fixtures', 'big.txt'), 'LINE\n'.repeat(2000), 'utf8');
+    fs.writeFileSync(path.join(dir, 'src', 'core.js'), 'export function run() {\n  // TODO: guard\n  return 1;\n}\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'asset.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+
+    const stagedPath = path.join(dir, 'staged.js');
+    fs.writeFileSync(stagedPath, 'export const staged = true;\n', 'utf8');
+    execFileSync('git', ['add', 'staged.js'], { cwd: dir, stdio: 'ignore' });
+
+    const outPath = path.join(dir, '.ai', 'prio.diff');
+    const res = git.writeDiffFile(dir, {
+      fromRef: null,
+      toRef: null,
+      outPath,
+      maxChars: 2600,
+      extraContextLines: ['Verify status: passed (npm test)'],
+    });
+    const text = fs.readFileSync(outPath, 'utf8');
+    assert.equal(res.truncated, true);
+    assert.ok(text.includes('Verify status: passed (npm test)'));
+    assert.ok(text.includes('Binary file (4 bytes): asset.bin'));
+    assert.ok(text.includes('src/core.js'), 'core source file must stay visible ahead of fixtures/');
+    assert.ok(text.includes('staged.js'), 'staged diff must be included when fromRef is null');
+    assert.ok(text.includes('Added-line hygiene hints'));
+
+    const hints = extractAddedLineHints(
+      'diff --git a/src/a.js b/src/a.js\n+++ b/src/a.js\n@@ -0,0 +1,2 @@\n+debugger;\n+console.log(1);\n',
+    );
+    assert.equal(hints.total, 2);
+    assert.equal(hints.countsByKind.debugger, 1);
+    assert.equal(hints.countsByKind['console.log'], 1);
+
+    const changed = getChangedFiles(dir, { fromRef: null, toRef: null });
+    assert.ok(changed.includes('src/core.js'));
+    assert.ok(changed.includes('staged.js'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: audit needs_human captures manual user edits on --resume and preserves them against rollback', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir);
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let audit1Calls = 0;
+    let sawHumanEditInDiff = false;
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const v = 1;\n', 'utf8');
+          return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow self-review (fresh)') {
+          return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        return { sessionId: 's_rep', text: '# Report\n', durationSec: 1, usage: { total_tokens: 1 } };
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'audit-1-verdict') {
+          audit1Calls += 1;
+          if (audit1Calls === 1) {
+            return {
+              text: 'need human edit',
+              structuredOutput: {
+                verdict: 'RE_REVIEW',
+                blocking_count: 1,
+                action_items_count: 1,
+                needs_human: true,
+                summary: 'Please adjust app.js manually',
+                key_issues: ['B1 app.js:1 adjust manually'],
+              },
+              conversationId: 'c1',
+              durationSec: 1,
+              usage: { total_tokens: 1 },
+            };
+          }
+          const diff = fs.readFileSync(path.join(dir, '.ai', 'review-1.diff'), 'utf8');
+          sawHumanEditInDiff = diff.includes('HUMAN_FIX_LINE') && diff.includes('Includes human edits made after audit_1');
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# Audit 1\n\nVERDICT: APPROVE\n', 'utf8');
+          return {
+            text: 'ok',
+            structuredOutput: {
+              verdict: 'APPROVE',
+              blocking_count: 0,
+              action_items_count: 0,
+              needs_human: false,
+              summary: 'Looks good now',
+              key_issues: [],
+            },
+            conversationId: 'c2',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        }
+        throw new Error(`Unexpected agy call: ${opts.schemaName}`);
+      },
+    };
+
+    await assert.rejects(
+      () => runPipeline({ cwd: dir, config: resolveConfig(dir, { slug: 'human-edit-resume' }), mode: 'from-plan', deps }),
+      /requested human input during audit_1/,
+    );
+
+    // Simulate user editing business code during needs_human pause
+    fs.appendFileSync(path.join(dir, 'app.js'), '// HUMAN_FIX_LINE\n', 'utf8');
+    const resumed = await runPipeline({
+      cwd: dir,
+      config: resolveConfig(dir, { slug: 'human-edit-resume' }),
+      resume: true,
+      deps,
+    });
+    assert.equal(resumed.state.status, 'completed');
+    assert.equal(sawHumanEditInDiff, true, 'Resumed audit must see manual edits made during needs_human pause');
+    assert.ok(fs.readFileSync(path.join(dir, 'app.js'), 'utf8').includes('HUMAN_FIX_LINE'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: fix_1 replan forces audit_2 and maxAuditRounds=3 + strictAudit gate unresolved blocking', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir);
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let sawReview1InReplan = false;
+    let sawFix1ContractInResume = false;
+    const auditsRun = [];
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const x = 1;\n', 'utf8');
+          return { sessionId: 's_impl', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow self-review (fresh)') {
+          return { sessionId: 's_self', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow fix-1') {
+          fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Conflict with plan\n', 'utf8');
+          return { sessionId: 's_fix1', text: 'NEED_REPLAN', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title.startsWith('DuoFlow replan-resume #1 (fix_1)')) {
+          sawFix1ContractInResume = opts.prompt.includes('fix-1-response.md') && opts.prompt.includes('review-1.md');
+          fs.appendFileSync(path.join(dir, 'app.js'), '// fix1 after replan\n', 'utf8');
+          return { sessionId: 's_fix1b', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow fix-2 (final)') {
+          fs.appendFileSync(path.join(dir, 'app.js'), '// fix2\n', 'utf8');
+          return { sessionId: 's_fix2', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        if (opts.title === 'DuoFlow fix-3 (final)') {
+          fs.appendFileSync(path.join(dir, 'app.js'), '// fix3\n', 'utf8');
+          return { sessionId: 's_fix3', text: 'fixed', durationSec: 1, usage: { total_tokens: 1 } };
+        }
+        return { sessionId: 's_rep', text: '# Report\n', durationSec: 1, usage: { total_tokens: 1 } };
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'replan-decision-1') {
+          sawReview1InReplan = opts.prompt.includes('.ai/review-1.md');
+          return {
+            text: 'patch',
+            structuredOutput: { decision: 'PATCH_PLAN', root_cause: 'conflict', scope_changed: false, handoff_note: 'fix cleanly' },
+            conversationId: 'c_rep',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        }
+        if (opts.schemaName === 'audit-1-verdict') {
+          auditsRun.push(1);
+          // APPROVE with 1 recommended item triggers fix_1; fix_1 replan must still force audit_2!
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# A1\n- R1 [recommended] `app.js:1` polish\n## Verdict\nAPPROVE\n', 'utf8');
+          return {
+            text: 'ok',
+            structuredOutput: { verdict: 'APPROVE', blocking_count: 0, action_items_count: 1, needs_human: false, summary: 'minor', key_issues: ['R1'] },
+            conversationId: 'c_a1',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        }
+        if (opts.schemaName === 'audit-2-verdict') {
+          auditsRun.push(2);
+          fs.writeFileSync(path.join(dir, '.ai', 'review-2.md'), '# A2\n## Remaining Issues\n- B2-1 [blocking] `app.js:1` bug\n## Verdict\nRE_REVIEW\n', 'utf8');
+          return {
+            text: 'still blocking',
+            structuredOutput: { verdict: 'RE_REVIEW', blocking_count: 1, action_items_count: 1, needs_human: false, summary: 'bug remains', key_issues: ['B2-1'] },
+            conversationId: 'c_a2',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        }
+        if (opts.schemaName === 'audit-3-verdict') {
+          auditsRun.push(3);
+          fs.writeFileSync(path.join(dir, '.ai', 'review-3.md'), '# A3\n## Remaining Issues\n- B3-1 [blocking] `app.js:1` still bug\n## Verdict\nRE_REVIEW\n', 'utf8');
+          return {
+            text: 'still blocking',
+            structuredOutput: { verdict: 'RE_REVIEW', blocking_count: 1, action_items_count: 1, needs_human: false, summary: 'still failing', key_issues: ['B3-1'] },
+            conversationId: 'c_a3',
+            durationSec: 1,
+            usage: { total_tokens: 1 },
+          };
+        }
+        throw new Error(`Unexpected agy call: ${opts.schemaName}`);
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        runPipeline({
+          cwd: dir,
+          config: resolveConfig(dir, { slug: 'strict-r3', maxAuditRounds: 3, strictAudit: true }),
+          mode: 'from-plan',
+          deps,
+        }),
+      /Strict audit gate blocked completion: Audit 3/,
+    );
+    assert.equal(sawReview1InReplan, true);
+    assert.equal(sawFix1ContractInResume, true);
+    assert.deepEqual(auditsRun, [1, 2, 3]);
+    const st = loadState(dir);
+    assert.equal(st.status, 'needs_human');
+    assert.equal(st.finalAuditVerdict, 'RE_REVIEW');
+    assert.equal(st.finalAuditBlockingCount, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: report source-edit guard fails fast and replan does not burn budget on Neo source tamper', async () => {
+  const dir1 = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir1);
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir1, { silent: true });
+    await assert.rejects(
+      () =>
+        runPipeline({
+          cwd: dir1,
+          config: resolveConfig(dir1, { slug: 'report-guard' }),
+          mode: 'from-plan',
+          deps: {
+            git,
+            orca,
+            logger,
+            verify: async () => ({ ok: true, skipped: false, results: [] }),
+            opencode: async (opts) => {
+              if (opts.title.startsWith('DuoFlow refine-ask')) return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+              if (opts.title === 'DuoFlow implement') {
+                fs.appendFileSync(path.join(dir1, 'app.js'), 'export const a = 1;\n', 'utf8');
+                return { sessionId: 's_i', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+              }
+              if (opts.title === 'DuoFlow self-review (fresh)') return { sessionId: 's_s', text: 'ok', durationSec: 1, usage: { total_tokens: 1 } };
+              fs.appendFileSync(path.join(dir1, 'app.js'), '// BAD REPORT EDIT\n', 'utf8');
+              return { sessionId: 's_rp', text: '# R\n', durationSec: 1, usage: { total_tokens: 1 } };
+            },
+            agy: async () => ({
+              text: 'ok',
+              structuredOutput: { verdict: 'APPROVE', blocking_count: 0, action_items_count: 0, needs_human: false, summary: 'ok', key_issues: [] },
+              conversationId: 'c1',
+              durationSec: 1,
+              usage: { total_tokens: 1 },
+            }),
+          },
+        }),
+      /modified repository files outside \.ai\/ during report generation/,
+    );
+    assert.equal(loadState(dir1).status, 'failed');
+    assert.equal(loadState(dir1).reviewMetrics.sourceGuardTriggered, 1);
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+  }
+
+  const dir2 = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir2);
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir2, { silent: true });
+    await assert.rejects(
+      () =>
+        runPipeline({
+          cwd: dir2,
+          config: resolveConfig(dir2, { slug: 'replan-no-burn', maxReplans: 1 }),
+          mode: 'from-plan',
+          deps: {
+            git,
+            orca,
+            logger,
+            verify: async () => ({ ok: true, skipped: false, results: [] }),
+            opencode: async (opts) => {
+              if (opts.title.startsWith('DuoFlow refine-ask')) return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 1 } };
+              return { sessionId: 's_i', text: 'NEED_REPLAN', durationSec: 1, usage: { total_tokens: 1 } };
+            },
+            agy: async () => {
+              fs.appendFileSync(path.join(dir2, 'app.js'), '// NEO TAMPER\n', 'utf8');
+              fs.writeFileSync(path.join(dir2, '.ai', 'plan.md'), '# CORRUPTED\n', 'utf8');
+              return {
+                text: 'patch',
+                structuredOutput: { decision: 'PATCH_PLAN', root_cause: 'x', scope_changed: false, handoff_note: 'y' },
+                conversationId: 'c1',
+                durationSec: 1,
+                usage: { total_tokens: 1 },
+              };
+            },
+          },
+        }),
+      /modified repository files outside \.ai\/ during replan/,
+    );
+    assert.equal(loadState(dir2).replanCount, 0, 'failed/tampered replan must not burn replan budget');
+    assert.ok(!fs.readFileSync(path.join(dir2, '.ai', 'plan.md'), 'utf8').includes('CORRUPTED'));
+  } finally {
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test('stats and pre-audit helpers: computeReviewMetrics, collectArchiveStats reviewSummary, and buildPreAuditContext', () => {
+  const dir = makeTempGitRepo();
+  try {
+    writeMinimalLockedPlan(dir);
+    const archive1 = path.join(dir, '.ai', 'archive', '20261222-1000-r1');
+    const archive2 = path.join(dir, '.ai', 'archive', '20261222-1100-r2');
+    fs.mkdirSync(archive1, { recursive: true });
+    fs.mkdirSync(archive2, { recursive: true });
+
+    const s1 = {
+      status: 'completed',
+      auditRounds: [{ round: 1, verdict: 'APPROVE', blockingCount: 0, actionItemsCount: 0 }],
+      reviewMetrics: { selfReviewChangedFiles: false, diffTruncatedCount: 0, sourceGuardTriggered: 0, protectedAiRestoredCount: 1 },
+      calls: [],
+    };
+    const s2 = {
+      status: 'completed',
+      auditRounds: [
+        { round: 1, verdict: 'RE_REVIEW', blockingCount: 2, actionItemsCount: 3 },
+        { round: 2, verdict: 'APPROVE', blockingCount: 0, actionItemsCount: 0 },
+      ],
+      reviewMetrics: { selfReviewChangedFiles: true, diffTruncatedCount: 1, sourceGuardTriggered: 1, protectedAiRestoredCount: 0 },
+      calls: [],
+    };
+    fs.writeFileSync(path.join(archive1, 'state.json'), JSON.stringify(s1), 'utf8');
+    fs.writeFileSync(path.join(archive2, 'state.json'), JSON.stringify(s2), 'utf8');
+
+    assert.equal(computeReviewMetrics(s2).auditRoundsRun, 2);
+    const hist = collectArchiveStats(dir);
+    assert.equal(hist.reviewSummary.auditedRuns, 2);
+    assert.equal(hist.reviewSummary.audit1ApproveRate, 0.5);
+    assert.equal(hist.reviewSummary.blockingReductionRate, 1);
+    assert.equal(hist.reviewSummary.selfReviewEffectiveRate, 0.5);
+    const rendered = renderHistoricalStats(hist);
+    assert.ok(rendered.includes('Review 效能汇总'));
+
+    const preLines = buildPreAuditContext({
+      cwd: dir,
+      state: { startedDirty: true },
+      verifyInfo: { source: 'disabled', commands: [] },
+      changedFiles: ['app.js', 'unexpected.js'],
+      missingResponseIds: ['B1'],
+      selfReviewExists: true,
+    });
+    assert.ok(preLines.some((l) => l.includes('SKIPPED')));
+    assert.ok(preLines.some((l) => l.includes('Dirty Start Warning')));
+    assert.ok(preLines.some((l) => l.includes('self-review.md')));
+    assert.ok(preLines.some((l) => l.includes('B1')));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

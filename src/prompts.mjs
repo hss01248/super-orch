@@ -245,9 +245,23 @@ export const PROMPTS = {
   },
 
   neoReplan({ stageLabel, triggerReason, canRollback }) {
+    const extraReviewInputs = (() => {
+      const m = String(stageLabel || '').match(/^fix_(\d+)$/);
+      if (m) {
+        const round = Number(m[1]);
+        const inputs = [`.ai/review-${round}.md`, `.ai/fix-${round}-response.md (if present)`];
+        if (round > 1) inputs.push(`.ai/review-${round - 1}.md`);
+        return `Also read ${inputs.join(', ')} to see the exact review finding(s) that triggered this blocker.`;
+      }
+      if (stageLabel === 'self_review') {
+        return 'Also read `.ai/self.diff` and `.ai/self-review.md` (if present).';
+      }
+      return '';
+    })();
     return [
       `Execution hit a blocker during stage \`${stageLabel}\` (${triggerReason}).`,
       'Read `.ai/plan.md`, `.ai/replan-context.diff`, and if present `.ai/verify-error.log` and `.ai/blocker.md` (inspect repo source files as needed).',
+      extraReviewInputs,
       'Diagnose whether the failure is a plan/assumption flaw, a wrong coding path, or an external/human blocker.',
       'Choose `PATCH_PLAN` (keep current code and revise `.ai/plan.md`), `ROLLBACK_AND_REPLAN` (' +
         (canRollback
@@ -256,17 +270,33 @@ export const PROMPTS = {
         '), or `ABORT_TO_HUMAN` (missing credentials, broken external environment, or product decision needed).',
       'For `PATCH_PLAN` or `ROLLBACK_AND_REPLAN`, update `.ai/plan.md` (`## Locked Plan`, and if needed `## Scope & Files` / `## Verify Commands`) and append a short entry under `## Replan Log`.',
       'Do NOT edit business source code—only update `.ai/plan.md` and return the JSON decision.',
-    ].join(' ');
+    ]
+      .filter(Boolean)
+      .join(' ');
   },
 
   coderResumeAfterReplan({ stageLabel, decision }) {
+    const stageContract = (() => {
+      const m = String(stageLabel || '').match(/^fix_(\d+)$/);
+      if (m) {
+        const round = Number(m[1]);
+        return `Also read \`.ai/review-${round}.md\`, keep fixing any non-conflicting review items under the revised plan, do NOT edit protected \`.ai/review-*.md\` or \`.ai/plan.md\`, and rewrite \`.ai/fix-${round}-response.md\` listing every item as \`- [fixed|not_fixed|conflict] <ID> — <files changed / reason>\`.`;
+      }
+      if (stageLabel === 'self_review') {
+        return 'Also read `.ai/self.diff`, do NOT edit protected `.ai/plan.md`, `.ai/review-*.md`, or `.ai/self.diff`, and rewrite `.ai/self-review.md` (`## Findings`, `## Fixes Applied`, `## Not Changed (Rationale)`).';
+      }
+      return '';
+    })();
     return [
       `Neo has revised the plan after a blocker in stage \`${stageLabel}\` (decision: ${decision}).`,
       'You are starting a FRESH coding session.',
       'Read `.ai/plan.md` (updated `## Locked Plan` and `## Replan Log`) and `.ai/replan-handoff.md`.',
+      stageContract,
       'Implement the revised plan cleanly so all verification commands pass.',
       'If another fundamental blocker arises, write it to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
-    ].join(' ');
+    ]
+      .filter(Boolean)
+      .join(' ');
   },
 
   coderContinueAfterInterrupt({ stageLabel, reason, freshSession }) {
@@ -297,10 +327,11 @@ export const PROMPTS = {
   neoAudit1() {
     return [
       'Perform Audit 1 (deep engineering review) of the implementation.',
-      'Read `.ai/plan.md` and `.ai/review-1.diff` (and inspect surrounding repo files if needed for context). If the diff contains a `[TRUNCATED]` marker, use the preserved stat plus `git diff` / direct file reads to inspect omitted changes before deciding.',
+      'Read `.ai/plan.md`, `.ai/review-1.diff`, and `.ai/self-review.md` if present (especially `## Not Changed (Rationale)` for deferred risks; inspect surrounding repo files if needed for context).',
+      'Review the `# Diff Context` header carefully for pre-audit facts (Verify status, Scope Drift, Dirty Start warnings, added-line hygiene hints). If the diff contains a `[TRUNCATED]` marker or file-level truncation notice, use the preserved stat plus `git diff` / direct file reads to inspect omitted changes before deciding.',
       'Check correctness against `## Locked Plan`, logic bugs, concurrency/lifecycle/memory issues, security, edge cases, and meaningful optimizations.',
-      'Write your structured findings to `.ai/review-1.md` grouped into `## Blocking Issues`, `## Recommended Improvements`, and `## Verdict`. Every finding MUST include a severity tag `[blocking]` or `[recommended]`, a `path:line` location, observed vs expected behavior/impact, and a concrete suggested fix.',
-      'JSON verdict counts MUST match `.ai/review-1.md`: `blocking_count` = number of Blocking Issues entries; `action_items_count` = total entries in Blocking Issues + Recommended Improvements (0 when none); `key_issues` = up to 6 concise `path:line`-tagged bullets; `summary` = 1-2 sentences. `verdict` = `APPROVE` if no further Neo review is needed (even after minor cleanups), or `RE_REVIEW` if substantial logic/safety changes are required.',
+      'Write your structured findings to `.ai/review-1.md` grouped into `## Blocking Issues`, `## Recommended Improvements`, and `## Verdict`. Every finding MUST have a stable ID (`B1`, `B2`... for blocking; `R1`, `R2`... for recommended), a severity tag `[blocking]` or `[recommended]`, a `path:line` location, observed vs expected behavior/impact, and a concrete suggested fix.',
+      'JSON verdict counts MUST match `.ai/review-1.md`: `blocking_count` = number of Blocking Issues entries; `action_items_count` = total entries in Blocking Issues + Recommended Improvements (0 when none); `key_issues` = up to 6 concise ID + `path:line`-tagged bullets; `summary` = 1-2 sentences. `verdict` = `APPROVE` ONLY when `blocking_count` is 0 and no further Neo review is needed; otherwise `RE_REVIEW`.',
       'Set `needs_human: true` ONLY when a blocking item requires an explicit human product/business/credential decision that cannot be resolved from the repository (explain it in `.ai/review-1.md`); otherwise set `needs_human: false`.',
       'Do NOT edit business source code—only write `.ai/review-1.md`.',
       'Finish with a JSON object matching the schema: `{verdict, blocking_count, action_items_count, needs_human, summary, key_issues}`.',
@@ -310,35 +341,42 @@ export const PROMPTS = {
   coderFixAudit1() {
     return [
       'Read `.ai/review-1.md`, `.ai/plan.md`, and `.ai/review-1.diff` (inspect repo source files as needed).',
-      'Fix all Blocking Issues and worthwhile Recommended Improvements listed in `.ai/review-1.md`.',
+      'Fix all Blocking Issues (`B*`) and worthwhile Recommended Improvements (`R*`) listed in `.ai/review-1.md`.',
       'Keep changes minimal, clean, and consistent with existing code style.',
-      'Do NOT edit `.ai/review-1.md` or `.ai/plan.md`; they are protected harness inputs.',
-      'Write `.ai/fix-1-response.md` listing every review item as `- [fixed|not_fixed|conflict] <item> — <files changed / reason>` so Audit 2 can verify your work.',
+      'Do NOT edit `.ai/review-1.md`, `.ai/review-1.diff`, or `.ai/plan.md`; they are protected harness inputs.',
+      'Write `.ai/fix-1-response.md` listing every review item by its stable ID as `- [fixed|not_fixed|conflict] B1 — <files changed / reason>` so Audit 2 can verify your work.',
       'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
 
-  neoAudit2() {
+  neoAudit2({
+    round = 2,
+    prevReviewFile = `.ai/review-${round - 1}.md`,
+    prevResponseFile = `.ai/fix-${round - 1}-response.md`,
+    isFinalRound = true,
+  } = {}) {
+    const label = isFinalRound ? `Audit ${round} (incremental final review)` : `Audit ${round} (incremental review)`;
     return [
-      'Perform Audit 2 (incremental final review).',
-      'Read `.ai/review-1.md`, `.ai/review-2.diff`, `.ai/fix-1-response.md` (if present), and `.ai/plan.md`. Also read `## Replan Log` and `.ai/replan-handoff.md` (if present): if the plan changed after a replan, verify the diff still covers the revised `## Locked Plan`.',
-      'The diff file header states the actual range and a context note. If it says the diff is a full diff (not incremental) or contains a `[TRUNCATED]` marker, inspect omitted/all changed files directly via `git diff` / file reads before deciding.',
-      'Verify that every blocking issue from Audit 1 (and every `[fixed]` claim in `.ai/fix-1-response.md`) is properly fixed without introducing regressions.',
-      'Write your final findings to `.ai/review-2.md` with sections `## Verification of Audit 1 Fixes`, `## Remaining Issues`, and `## Verdict`. Every remaining issue MUST include `[blocking]` or `[recommended]`, a `path:line` location, observed vs expected behavior/impact, and a concrete fix.',
-      'JSON verdict counts MUST match `.ai/review-2.md`: `blocking_count` = remaining `[blocking]` entries in `## Remaining Issues`; `action_items_count` = total remaining entries in `## Remaining Issues` (0 if none); `key_issues` = up to 6 concise `path:line`-tagged bullets; `summary` = 1-2 sentences. Use `APPROVE` if no blocking/actionable issue remains, or `RE_REVIEW` if remaining issues still need the final fix pass.',
+      `Perform ${label}.`,
+      `Read \`${prevReviewFile}\`, \`.ai/review-${round}.diff\`, \`${prevResponseFile}\` (if present), and \`.ai/plan.md\`. Also read \`## Replan Log\` and \`.ai/replan-handoff.md\` (if present): if the plan changed after a replan, verify the diff still covers the revised \`## Locked Plan\`.`,
+      'The diff file header states the actual range, pre-audit notes, and any missing response IDs. If it says the diff is a full diff (not incremental) or contains a `[TRUNCATED]` marker, inspect omitted/all changed files directly via `git diff` / file reads before deciding.',
+      `Verify that every blocking issue ID from Audit ${round - 1} (and every \`[fixed]\` claim in \`${prevResponseFile}\`) is properly fixed without introducing regressions.`,
+      `Write your findings to \`.ai/review-${round}.md\` with sections \`## Verification of Audit ${round - 1} Fixes\`, \`## Remaining Issues\`, and \`## Verdict\`. Every remaining issue MUST have a stable ID (\`B${round}-1\`, \`R${round}-1\`...), \`[blocking]\` or \`[recommended]\`, a \`path:line\` location, observed vs expected behavior/impact, and a concrete fix.`,
+      `JSON verdict counts MUST match \`.ai/review-${round}.md\`: \`blocking_count\` = remaining \`[blocking]\` entries in \`## Remaining Issues\`; \`action_items_count\` = total remaining entries in \`## Remaining Issues\` (0 if none); \`key_issues\` = up to 6 concise ID + \`path:line\`-tagged bullets; \`summary\` = 1-2 sentences. Use \`APPROVE\` ONLY when \`blocking_count\` is 0 and no actionable issue remains; otherwise \`RE_REVIEW\`.`,
       'Set `needs_human: true` ONLY when a remaining issue requires an explicit human product/business/credential decision that cannot be resolved from repository evidence; otherwise set `needs_human: false`.',
-      'Do NOT edit business source code—only write `.ai/review-2.md`.',
+      `Do NOT edit business source code—only write \`.ai/review-${round}.md\`.`,
       'Finish with a JSON object matching the schema: `{verdict, blocking_count, action_items_count, needs_human, summary, key_issues}`.',
     ].join(' ');
   },
 
-  coderFixAudit2() {
+  coderFixAudit2({ round = 2 } = {}) {
+    const prevReviews = Array.from({ length: round }, (_, idx) => `.ai/review-${idx + 1}.md`).join(', ');
     return [
-      'Read `.ai/review-2.md`, `.ai/review-1.md`, and `.ai/plan.md`.',
+      `Read \`.ai/review-${round}.md\`${round > 1 ? `, \`.ai/review-${round - 1}.md\`` : ''}, and \`.ai/plan.md\`.`,
       'Apply only the remaining fixes requested there, prioritizing `[blocking]` items.',
       'Keep changes surgical and ensure everything builds and passes verification.',
-      'Do NOT edit `.ai/review-1.md`, `.ai/review-2.md`, or `.ai/plan.md`; they are protected harness inputs.',
-      'Write `.ai/fix-2-response.md` listing each requested item as `- [fixed|not_fixed|conflict] <item> — <files changed / reason>`.',
+      `Do NOT edit ${prevReviews}, \`.ai/review-${round}.diff\`, or \`.ai/plan.md\`; they are protected harness inputs.`,
+      `Write \`.ai/fix-${round}-response.md\` listing each requested item by its stable ID as \`- [fixed|not_fixed|conflict] <ID> — <files changed / reason>\`.`,
       'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
@@ -346,12 +384,12 @@ export const PROMPTS = {
   coderGenerateReport() {
     return [
       'Write a clean, human-readable development report in Simplified Chinese to `.ai/report.md`.',
-      'Read `.ai/plan.md`, `.ai/summary.md`, `.ai/final-stat.txt`, and any existing `.ai/self-review.md` / `.ai/fix-1-response.md` / `.ai/fix-2-response.md` / `.ai/review-1.md` / `.ai/review-2.md` / `.ai/replan-handoff.md`.',
+      'Read `.ai/plan.md`, `.ai/summary.md`, `.ai/final-stat.txt`, and any existing `.ai/self-review.md` / `.ai/fix-*-response.md` / `.ai/review-*.md` / `.ai/replan-handoff.md`.',
       'Distill ONLY final outcomes and decisions—omit intermediate Q&A chatter and already-resolved draft noise (if `## Replan Log` exists, summarize key pivots under `## 2. 关键设计决策`).',
-      'If `.ai/summary.md` reports a `Review Unresolved Warning` (Audit 2 still `RE_REVIEW` after final fixes, not re-audited), explicitly call it out under `## 5. 已知限制与后续待办`.',
+      'If `.ai/summary.md` reports a `Review Unresolved Warning` (final audit still `RE_REVIEW` after final fixes, not re-audited), explicitly call it out under `## 5. 已知限制与后续待办`.',
       'Use these exact 5 headings:',
       '`## 1. 背景与目标`, `## 2. 关键设计决策`, `## 3. 代码改动清单`, `## 4. 验证与审计结论`, `## 5. 已知限制与后续待办`.',
-      'Do NOT modify any business source code—only write `.ai/report.md`.',
+      'STRICTLY READ-ONLY for business source code and protected `.ai` inputs—only write `.ai/report.md`.',
     ].join(' ');
   },
 };

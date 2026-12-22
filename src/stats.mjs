@@ -624,6 +624,70 @@ export function renderStatsAppendix(stats) {
   ].join('\n');
 }
 
+export function computeReviewMetrics(state = {}) {
+  const rounds = Array.isArray(state.auditRounds) && state.auditRounds.length > 0
+    ? state.auditRounds
+    : [];
+  const audit1 = state.steps?.audit_1;
+  const audit2 = state.steps?.audit_2;
+  const audit3 = state.steps?.audit_3;
+  const fallbackRounds = [];
+  if (rounds.length === 0) {
+    if (audit1 && !audit1.skipped) {
+      fallbackRounds.push({
+        round: 1,
+        verdict: audit1.verdict || state.audit1Verdict || null,
+        blockingCount: Number(audit1.blockingCount ?? state.audit1BlockingCount ?? 0),
+        actionItemsCount: Number(audit1.actionItemsCount || 0),
+      });
+    }
+    if (audit2 && !audit2.skipped) {
+      fallbackRounds.push({
+        round: 2,
+        verdict: audit2.verdict || state.audit2Verdict || null,
+        blockingCount: Number(audit2.blockingCount || 0),
+        actionItemsCount: Number(audit2.actionItemsCount || 0),
+      });
+    }
+    if (audit3 && !audit3.skipped) {
+      fallbackRounds.push({
+        round: 3,
+        verdict: audit3.verdict || null,
+        blockingCount: Number(audit3.blockingCount || 0),
+        actionItemsCount: Number(audit3.actionItemsCount || 0),
+      });
+    }
+  }
+  const effectiveRounds = rounds.length > 0 ? rounds : fallbackRounds;
+  const firstRound = effectiveRounds[0] || null;
+  const lastRound = effectiveRounds.at(-1) || null;
+  const rm = state.reviewMetrics || {};
+
+  let protectedAiRestoredCount = Number(rm.protectedAiRestoredCount || 0);
+  if (protectedAiRestoredCount === 0 && state.steps) {
+    for (const info of Object.values(state.steps)) {
+      if (Array.isArray(info?.protectedAiRestored)) {
+        protectedAiRestoredCount += info.protectedAiRestored.length;
+      }
+    }
+  }
+
+  return {
+    auditRoundsRun: effectiveRounds.length,
+    audit1Verdict: firstRound?.verdict || state.audit1Verdict || null,
+    audit1BlockingCount: Number(firstRound?.blockingCount ?? state.audit1BlockingCount ?? 0),
+    finalAuditVerdict: lastRound?.verdict || state.finalAuditVerdict || state.audit2Verdict || state.audit1Verdict || null,
+    finalAuditBlockingCount: Number(lastRound?.blockingCount ?? state.finalAuditBlockingCount ?? 0),
+    unresolved: Boolean(state.reviewUnresolvedWarning),
+    selfReviewChangedFiles:
+      typeof rm.selfReviewChangedFiles === 'boolean' ? rm.selfReviewChangedFiles : null,
+    selfReviewVerifySkipped: Boolean(rm.selfReviewVerifySkipped || state.steps?.self_review?.verifySkipped),
+    diffTruncatedCount: Number(rm.diffTruncatedCount || 0),
+    sourceGuardTriggered: Number(rm.sourceGuardTriggered || 0),
+    protectedAiRestoredCount,
+  };
+}
+
 export function collectArchiveStats(cwd) {
   const archiveRoot = path.join(cwd, '.ai', 'archive');
   const runs = [];
@@ -647,12 +711,14 @@ export function collectArchiveStats(cwd) {
       const raw = fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, '');
       const state = JSON.parse(raw);
       const stats = computeRunStats(state);
+      const reviewMetrics = computeReviewMetrics(state);
       runs.push({
         name,
         status: state.status || 'unknown',
         startedAt: state.startedAt || null,
         finishedAt: state.finishedAt || null,
         stats,
+        reviewMetrics,
       });
     } catch {
       // Skip malformed archive entries
@@ -665,6 +731,17 @@ export function collectArchiveStats(cwd) {
   let verifyCallCount = 0;
   let verifyDurationSec = 0;
   const totalUsage = zeroUsage();
+
+  let auditedRuns = 0;
+  let audit1Approved = 0;
+  let multiRoundRuns = 0;
+  let multiRoundStartBlocking = 0;
+  let multiRoundEndBlocking = 0;
+  let selfReviewMeasured = 0;
+  let selfReviewChanged = 0;
+  let sourceGuardTotal = 0;
+  let protectedAiRestoredTotal = 0;
+  let diffTruncatedTotal = 0;
 
   for (const run of runs) {
     for (const row of run.stats.modelRows) {
@@ -689,6 +766,26 @@ export function collectArchiveStats(cwd) {
     addUsage(totalUsage, run.stats.totals.usage);
     verifyCallCount += run.stats.verify.callCount;
     verifyDurationSec += run.stats.verify.durationSec;
+
+    const rm = run.reviewMetrics;
+    if (rm && rm.auditRoundsRun > 0) {
+      auditedRuns += 1;
+      if (rm.audit1Verdict === 'APPROVE') audit1Approved += 1;
+      if (rm.auditRoundsRun >= 2) {
+        multiRoundRuns += 1;
+        multiRoundStartBlocking += rm.audit1BlockingCount;
+        multiRoundEndBlocking += rm.finalAuditBlockingCount;
+      }
+    }
+    if (rm && typeof rm.selfReviewChangedFiles === 'boolean') {
+      selfReviewMeasured += 1;
+      if (rm.selfReviewChangedFiles) selfReviewChanged += 1;
+    }
+    if (rm) {
+      sourceGuardTotal += rm.sourceGuardTriggered;
+      protectedAiRestoredTotal += rm.protectedAiRestoredCount;
+      diffTruncatedTotal += rm.diffTruncatedCount;
+    }
   }
 
   const modelRows = [...modelMap.values()].sort(
@@ -704,6 +801,24 @@ export function collectArchiveStats(cwd) {
     runs,
     modelRows,
     verify: { callCount: verifyCallCount, durationSec: verifyDurationSec },
+    reviewSummary: {
+      auditedRuns,
+      audit1Approved,
+      audit1ApproveRate: auditedRuns > 0 ? audit1Approved / auditedRuns : null,
+      multiRoundRuns,
+      multiRoundStartBlocking,
+      multiRoundEndBlocking,
+      blockingReductionRate:
+        multiRoundStartBlocking > 0
+          ? (multiRoundStartBlocking - multiRoundEndBlocking) / multiRoundStartBlocking
+          : null,
+      selfReviewMeasured,
+      selfReviewChanged,
+      selfReviewEffectiveRate: selfReviewMeasured > 0 ? selfReviewChanged / selfReviewMeasured : null,
+      sourceGuardTotal,
+      protectedAiRestoredTotal,
+      diffTruncatedTotal,
+    },
     totals: {
       runCount: runs.length,
       callCount: totalCallCount,
@@ -777,5 +892,22 @@ export function renderHistoricalStats(hist) {
     aligns: ['left', 'left', 'right', 'right', 'right', 'right', 'right', 'right', 'right'],
   });
 
-  return `${modelTable}\n\n${runTable}`;
+  const rs = hist.reviewSummary;
+  if (!rs || (rs.auditedRuns === 0 && rs.selfReviewMeasured === 0 && rs.sourceGuardTotal === 0 && rs.protectedAiRestoredTotal === 0 && rs.diffTruncatedTotal === 0)) {
+    return `${modelTable}\n\n${runTable}`;
+  }
+  const pct = (v) => (v == null ? '-' : `${Math.round(v * 100)}%`);
+  const reviewTable = renderBoxTable({
+    title: 'Review 效能汇总 (Review Metrics)',
+    headers: ['指标', '数值'],
+    rows: [
+      ['一审通过率 (Audit 1 APPROVE)', `${rs.audit1Approved}/${rs.auditedRuns} (${pct(rs.audit1ApproveRate)})`],
+      ['多轮 Blocking 收敛', rs.multiRoundRuns > 0 ? `${rs.multiRoundStartBlocking} -> ${rs.multiRoundEndBlocking} (${pct(rs.blockingReductionRate)})` : '-'],
+      ['Self-Review 实际改动率', rs.selfReviewMeasured > 0 ? `${rs.selfReviewChanged}/${rs.selfReviewMeasured} (${pct(rs.selfReviewEffectiveRate)})` : '-'],
+      ['护栏触发 (越界 / 还原 / Diff截断)', `${rs.sourceGuardTotal} / ${rs.protectedAiRestoredTotal} / ${rs.diffTruncatedTotal}`],
+    ],
+    aligns: ['left', 'right'],
+  });
+
+  return `${modelTable}\n\n${runTable}\n\n${reviewTable}`;
 }

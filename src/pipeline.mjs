@@ -280,14 +280,19 @@ export function parseRefineAskResult(replyText = '', planText = '') {
   };
 }
 
-const PROTECTED_CODER_AI_FILES = ['plan.md', 'review-1.md', 'review-2.md'];
+const PROTECTED_CODER_AI_FILES = ['plan.md', 'review-1.md', 'review-2.md', 'review-3.md'];
 
 /**
- * Snapshot `.ai` files that coder turns must never rewrite (plan + audit evidence).
+ * Snapshot `.ai` files that coder turns must never rewrite (plan + audit evidence + stage-specific inputs).
  */
-export function snapshotProtectedAiFiles(cwd) {
+export function snapshotProtectedAiFiles(cwd, extraFiles = []) {
   const aiDir = path.join(cwd, '.ai');
-  return PROTECTED_CODER_AI_FILES.map((name) => {
+  const names = [...PROTECTED_CODER_AI_FILES];
+  for (const extra of Array.isArray(extraFiles) ? extraFiles : []) {
+    const clean = String(extra || '').trim();
+    if (clean && !names.includes(clean)) names.push(clean);
+  }
+  return names.map((name) => {
     const full = path.join(aiDir, name);
     const exists = fs.existsSync(full);
     return {
@@ -328,6 +333,21 @@ export function restoreProtectedAiFiles(cwd, snapshot, { logger = null, stageLab
   return restored;
 }
 
+function stripFencedCodeBlocks(text) {
+  let fence = null;
+  const kept = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const nextFence = stepFenceState(line, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
 function normalizeAuditVerdict(value) {
   if (typeof value !== 'string') return null;
   const cleaned = value
@@ -340,8 +360,18 @@ function normalizeAuditVerdict(value) {
 }
 
 function extractVerdictFromReviewText(text) {
-  const raw = String(text ?? '');
+  const raw = stripFencedCodeBlocks(String(text ?? ''));
   if (!raw.trim()) return null;
+  // Prefer an explicit ## Verdict section first to avoid matching quotes in body prose.
+  const section = extractMarkdownSection(raw, /^verdict$/i);
+  if (section) {
+    const directiveInSection = section.match(
+      /(?:^|\n)\s*(?:[-*]\s+)?\*{0,2}VERDICT\*{0,2}\s*[:：]\s*\*{0,2}\s*(RE[_-]?REVIEW|APPROVE)\b/i,
+    );
+    if (directiveInSection) return normalizeAuditVerdict(directiveInSection[1]);
+    const match = section.match(/\b(RE[_-]?REVIEW|APPROVE)\b/i);
+    if (match) return normalizeAuditVerdict(match[1]);
+  }
   const directiveRe =
     /(?:^|\n)\s*(?:[-*]\s+)?\*{0,2}VERDICT\*{0,2}\s*[:：]\s*\*{0,2}\s*(RE[_-]?REVIEW|APPROVE)\b/gi;
   let lastDirective = null;
@@ -349,14 +379,193 @@ function extractVerdictFromReviewText(text) {
     lastDirective = match[1];
   }
   if (lastDirective) return normalizeAuditVerdict(lastDirective);
-  const section = extractMarkdownSection(raw, /^verdict$/i);
-  if (section) {
-    const match = section.match(/\b(RE[_-]?REVIEW|APPROVE)\b/i);
-    if (match) return normalizeAuditVerdict(match[1]);
-  }
   const standalone = [...raw.matchAll(/^\s*(?:[-*]\s+)?\*{0,2}(RE[_-]?REVIEW|APPROVE)\*{0,2}\s*$/gim)].at(-1);
   if (standalone) return normalizeAuditVerdict(standalone[1]);
   return null;
+}
+
+/**
+ * Parse severity tags (`[blocking]` / `[recommended]`) and stable finding IDs (`B1`, `B2-1`, `R1`...)
+ * from non-fenced lines in a review markdown file.
+ * For Audit 2/3, counts only findings outside `## Verification ...` so verified Audit 1 items are not double-counted.
+ */
+export function countReviewFindings(reviewText) {
+  const stripped = stripFencedCodeBlocks(String(reviewText ?? ''));
+  if (!stripped.trim()) {
+    return {
+      blockingCount: 0,
+      recommendedCount: 0,
+      actionItemsCount: 0,
+      blockingIds: [],
+      recommendedIds: [],
+      allIds: [],
+    };
+  }
+  const parsed = splitMarkdownH2(stripped);
+  const targetSections = parsed.sections.filter((s) => !/^##\s+verification\b/i.test(s.heading));
+  const body =
+    targetSections.length > 0
+      ? targetSections.map((s) => s.lines.join('\n')).join('\n')
+      : parsed.sections.length === 0
+        ? stripped
+        : '';
+
+  const blockingIds = [];
+  const recommendedIds = [];
+  let blockingCount = 0;
+  let recommendedCount = 0;
+  const seenIds = new Set();
+
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!/^(?:[-*]\s+|\d+[.)]\s+|###\s+)/.test(line)) continue;
+    const isBlocking = /\[blocking\]/i.test(line);
+    const isRecommended = /\[recommended\]/i.test(line);
+    if (!isBlocking && !isRecommended) continue;
+
+    const idMatch = line.match(/\b([BR](?:\d+-\d+|\d+))\b/);
+    const id = idMatch ? idMatch[1].toUpperCase() : null;
+    if (isBlocking) {
+      blockingCount += 1;
+      if (id && !seenIds.has(id)) {
+        seenIds.add(id);
+        blockingIds.push(id);
+      }
+    } else if (isRecommended) {
+      recommendedCount += 1;
+      if (id && !seenIds.has(id)) {
+        seenIds.add(id);
+        recommendedIds.push(id);
+      }
+    }
+  }
+
+  return {
+    blockingCount,
+    recommendedCount,
+    actionItemsCount: blockingCount + recommendedCount,
+    blockingIds,
+    recommendedIds,
+    allIds: [...blockingIds, ...recommendedIds],
+  };
+}
+
+/**
+ * Verify that `.ai/fix-N-response.md` addresses every blocking finding ID from the prior audit.
+ */
+export function checkFixResponseCoverage(responsePath, requiredIds = []) {
+  const ids = (Array.isArray(requiredIds) ? requiredIds : []).filter(Boolean);
+  const exists = Boolean(responsePath && fs.existsSync(responsePath));
+  if (!exists) {
+    return { exists: false, missingIds: ids, respondedIds: [] };
+  }
+  const content = stripFencedCodeBlocks(fs.readFileSync(responsePath, 'utf8'));
+  const respondedIds = [];
+  const missingIds = [];
+  for (const id of ids) {
+    const re = new RegExp(`\\[(?:fixed|not_fixed|conflict)\\][^\\n]*\\b${id}\\b|\\b${id}\\b[^\\n]*\\[(?:fixed|not_fixed|conflict)\\]`, 'i');
+    if (re.test(content)) {
+      respondedIds.push(id);
+    } else {
+      missingIds.push(id);
+    }
+  }
+  return { exists: true, missingIds, respondedIds };
+}
+
+function extractScopePatternsFromPlan(planText) {
+  const scope = extractMarkdownSection(planText, /^scope\b/i);
+  if (!scope) return [];
+  const tokens = new Set();
+  for (const rawLine of scope.split(/\r?\n/)) {
+    for (const match of rawLine.matchAll(/`([^`\r\n]+)`/g)) {
+      const token = match[1]
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/:\d+(?:-\d+)?$/, '')
+        .replace(/^\.\//, '');
+      if (!token || token.includes(' ') || /^(?:https?:|mailto:|--)/i.test(token)) continue;
+      if (!token.includes('/') && !/\.[a-zA-Z0-9]{1,8}$/.test(token)) continue;
+      tokens.add(token);
+    }
+  }
+  return [...tokens];
+}
+
+function isFileMatchedByScope(relFile, scopePatterns) {
+  const file = String(relFile || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  for (const rawPat of scopePatterns) {
+    const pat = rawPat.replace(/\/+$/, '');
+    if (!pat) continue;
+    if (pat.includes('*')) {
+      const escaped = pat
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*/g, '.*')
+        .replace(/\*/g, '[^/]*');
+      if (new RegExp(`^${escaped}$`).test(file)) return true;
+      continue;
+    }
+    if (file === pat || file.startsWith(`${pat}/`)) return true;
+    if (!pat.includes('/') && path.posix.basename(file) === pat) return true;
+  }
+  return false;
+}
+
+/**
+ * Zero-cost deterministic pre-audit context injected into `# Diff Context`.
+ */
+export function buildPreAuditContext({
+  cwd,
+  state,
+  fromRef,
+  toRef,
+  verifyInfo = null,
+  diffExcludes = [],
+  changedFiles = null,
+  missingResponseIds = [],
+  humanEditNote = null,
+  selfReviewExists = false,
+} = {}) {
+  const lines = [];
+  if (verifyInfo) {
+    if (verifyInfo.commands && verifyInfo.commands.length > 0) {
+      lines.push(`Verify status: passed (${verifyInfo.commands.join(' && ')}) [source=${verifyInfo.source}]`);
+    } else {
+      lines.push(
+        `Verify status: SKIPPED (source=${verifyInfo.source || 'none'}) — scrutinize types, syntax, and tests carefully`,
+      );
+    }
+  }
+  if (state?.startedDirty) {
+    lines.push('Dirty Start Warning: workspace had uncommitted changes before DuoFlow started; diff may include pre-existing local edits');
+  }
+  if (humanEditNote) {
+    lines.push(humanEditNote);
+  }
+  if (selfReviewExists) {
+    lines.push('Self-review artifact present: `.ai/self-review.md` (check `## Not Changed (Rationale)` for deferred risks)');
+  }
+  if (Array.isArray(missingResponseIds) && missingResponseIds.length > 0) {
+    lines.push(
+      `Fix response warning: missing explicit status for prior blocking ID(s): ${missingResponseIds.join(', ')} — verify each closely`,
+    );
+  }
+  const planPath = path.join(cwd, '.ai', 'plan.md');
+  if (Array.isArray(changedFiles) && changedFiles.length > 0 && fs.existsSync(planPath)) {
+    const planText = fs.readFileSync(planPath, 'utf8');
+    const scopePatterns = extractScopePatternsFromPlan(planText);
+    if (scopePatterns.length > 0) {
+      const outOfScope = changedFiles.filter((f) => !isFileMatchedByScope(f, scopePatterns));
+      if (outOfScope.length > 0) {
+        lines.push(
+          `Scope drift: ${outOfScope.length} modified file(s) outside \`## Scope & Files\`: ${outOfScope.slice(0, 10).join(', ')}${outOfScope.length > 10 ? ` ... (+${outOfScope.length - 10} more)` : ''}`,
+        );
+      } else {
+        lines.push('Scope check: all modified files match `## Scope & Files`');
+      }
+    }
+  }
+  return lines;
 }
 
 function collectAuditJsonCandidates(text) {
@@ -432,6 +641,7 @@ export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
     }
   }
   const reviewFileVerdict = extractVerdictFromReviewText(reviewText);
+  const fileFindings = countReviewFindings(reviewText);
   let reviewVerdictMismatch = false;
   if (!verdict && reviewFileVerdict) {
     verdict = reviewFileVerdict;
@@ -463,13 +673,25 @@ export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
   let blockingCount = 0;
   if (isNonNegativeFiniteNumber(rawBlocking)) {
     blockingCount = Math.trunc(rawBlocking);
+  } else if (verdictSource === 'review-file') {
+    blockingCount = fileFindings.blockingCount;
   } else if (rawBlocking !== undefined) {
     warnings.push(`Invalid blocking_count (${JSON.stringify(rawBlocking)}); using 0`);
+  }
+
+  // Fail-closed cross-check: if the review markdown itself lists [blocking] findings, never drop them to 0.
+  if (fileFindings.blockingCount > blockingCount) {
+    warnings.push(
+      `Review file contains ${fileFindings.blockingCount} [blocking] finding(s), higher than reported blocking_count (${blockingCount}); raising blocking_count fail-closed`,
+    );
+    blockingCount = fileFindings.blockingCount;
   }
 
   let actionItemsCount;
   if (isNonNegativeFiniteNumber(rawActionItems)) {
     actionItemsCount = Math.trunc(rawActionItems);
+  } else if (verdictSource === 'review-file' && fileFindings.actionItemsCount > 0) {
+    actionItemsCount = fileFindings.actionItemsCount;
   } else {
     actionItemsCount = verdict === 'RE_REVIEW' ? 1 : 0;
     if (rawActionItems !== undefined) {
@@ -477,6 +699,21 @@ export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
         `Invalid action_items_count (${JSON.stringify(rawActionItems)}); using ${actionItemsCount}`,
       );
     }
+  }
+  if (fileFindings.actionItemsCount > actionItemsCount) {
+    actionItemsCount = fileFindings.actionItemsCount;
+  }
+  if (blockingCount > actionItemsCount) {
+    actionItemsCount = blockingCount;
+  }
+
+  // Fail-closed consistency rule: blockingCount > 0 can never remain APPROVE.
+  if (blockingCount > 0 && verdict === 'APPROVE') {
+    verdict = 'RE_REVIEW';
+    reviewVerdictMismatch = true;
+    warnings.push(
+      `Contradictory audit verdict: blocking_count=${blockingCount} with verdict=APPROVE; upgrading fail-closed to RE_REVIEW`,
+    );
   }
 
   const summary = typeof dataObj?.summary === 'string' ? dataObj.summary.trim() : '';
@@ -491,6 +728,9 @@ export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
     verdictSource,
     blockingCount,
     actionItemsCount,
+    blockingIds: fileFindings.blockingIds,
+    recommendedIds: fileFindings.recommendedIds,
+    findingIds: fileFindings.allIds,
     needsHuman,
     summary,
     keyIssues,
@@ -946,9 +1186,13 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     `- **Replans Triggered**: ${state.replanCount || 0}/${state.config.maxReplans ?? 1}`,
     `- **Audit 1 Verdict**: \`${state.audit1Verdict || 'N/A'}\` (blocking: ${state.audit1BlockingCount})`,
     `- **Audit 2 Verdict**: \`${state.audit2Verdict || 'SKIPPED'}\``,
+    ...(state.steps?.audit_3 && !state.steps.audit_3.skipped
+      ? [`- **Audit 3 Verdict**: \`${state.steps.audit_3.verdict || 'N/A'}\` (blocking: ${state.steps.audit_3.blockingCount ?? 0})`]
+      : []),
+    `- **Review Metrics**: selfReviewChanged=${state.reviewMetrics?.selfReviewChangedFiles ?? 'n/a'}, selfReviewVerifySkipped=${Boolean(state.reviewMetrics?.selfReviewVerifySkipped)}, diffTruncated=${state.reviewMetrics?.diffTruncatedCount || 0}, sourceGuard=${state.reviewMetrics?.sourceGuardTriggered || 0}, protectedAiRestored=${state.reviewMetrics?.protectedAiRestoredCount || 0}`,
     `- **Review Unresolved Warning**: ${
       state.reviewUnresolvedWarning
-        ? `Audit 2 still ${state.reviewUnresolvedWarning.verdict || 'RE_REVIEW'} after final fix (not re-audited; blocking=${state.reviewUnresolvedWarning.blockingCount ?? 0}, actionItems=${state.reviewUnresolvedWarning.actionItemsCount ?? 0})${state.reviewUnresolvedWarning.summary ? ` — ${state.reviewUnresolvedWarning.summary}` : ''}`
+        ? `${state.reviewUnresolvedWarning.stageLabel || 'Final audit'} still ${state.reviewUnresolvedWarning.verdict || 'RE_REVIEW'} after final fix (not re-audited; blocking=${state.reviewUnresolvedWarning.blockingCount ?? 0}, actionItems=${state.reviewUnresolvedWarning.actionItemsCount ?? 0})${state.reviewUnresolvedWarning.summary ? ` — ${state.reviewUnresolvedWarning.summary}` : ''}`
         : 'none'
     }`,
     `- **Refine Unresolved Warning**: ${
@@ -1022,12 +1266,16 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     ...(state.archiveDir ? [`- Run Archive: \`${state.archiveDir}\``] : []),
     '- Audit 1: `.ai/review-1.md`',
     ...(state.audit2Verdict ? ['- Audit 2: `.ai/review-2.md`'] : []),
+    ...(state.steps?.audit_3 && !state.steps.audit_3.skipped ? ['- Audit 3: `.ai/review-3.md`'] : []),
     ...(fs.existsSync(path.join(cwd, '.ai', 'self-review.md')) ? ['- Self Review: `.ai/self-review.md`'] : []),
     ...(fs.existsSync(path.join(cwd, '.ai', 'fix-1-response.md'))
       ? ['- Fix 1 Response: `.ai/fix-1-response.md`']
       : []),
     ...(fs.existsSync(path.join(cwd, '.ai', 'fix-2-response.md'))
       ? ['- Fix 2 Response: `.ai/fix-2-response.md`']
+      : []),
+    ...(fs.existsSync(path.join(cwd, '.ai', 'fix-3-response.md'))
+      ? ['- Fix 3 Response: `.ai/fix-3-response.md`']
       : []),
     '- Logs: `.ai/run.log`',
   ];
@@ -1070,13 +1318,26 @@ export async function runPipeline({
       maxRefineRounds: config.maxRefineRounds,
       maxVerifyRetries: config.maxVerifyRetries,
       maxReplans: config.maxReplans,
+      maxAuditRounds: config.maxAuditRounds ?? 2,
+      strictAudit: Boolean(config.strictAudit),
       keepWip: config.keepWip,
     };
     state.replanCount = state.replanCount || 0;
     state.replans = state.replans || [];
-    state.sessions = { coderRefine: null, ...state.sessions };
+    state.checkpoints = { cp0: null, cp1: null, cp2: null, cp3: null, cp4: null, ...state.checkpoints };
+    state.sessions = { coderRefine: null, coderFix3: null, ...state.sessions };
+    state.auditRounds = Array.isArray(state.auditRounds) ? state.auditRounds : [];
+    state.reviewMetrics = {
+      selfReviewChangedFiles: null,
+      selfReviewVerifySkipped: false,
+      diffTruncatedCount: 0,
+      sourceGuardTriggered: 0,
+      protectedAiRestoredCount: 0,
+      ...state.reviewMetrics,
+    };
     state.refineNeedsHuman = null;
-    state.auditNeedsHuman = null;
+    // Preserve state.auditNeedsHuman until the resumed audit stage actually consumes it,
+    // so we can detect human edits made during the pause before regenerating the audit diff.
     saveState(cwd, state);
     logger.step(`Resuming DuoFlow from checkpoint (${state.completedSteps.length} steps already done)`);
   } else {
@@ -1209,6 +1470,18 @@ export async function runPipeline({
       },
     });
 
+  const ensureReviewMetrics = () => {
+    state.reviewMetrics = {
+      selfReviewChangedFiles: null,
+      selfReviewVerifySkipped: false,
+      diffTruncatedCount: 0,
+      sourceGuardTriggered: 0,
+      protectedAiRestoredCount: 0,
+      ...state.reviewMetrics,
+    };
+    return state.reviewMetrics;
+  };
+
   const callOpencode = async ({
     stageLabel,
     logicalStep = stageLabel,
@@ -1260,11 +1533,16 @@ export async function runPipeline({
 
           if (forceFreshOnRetry) {
             attemptSessionId = null;
-            attemptPrompt = PROMPTS.coderContinueAfterInterrupt({
-              stageLabel,
-              reason,
-              freshSession: true,
-            });
+            attemptPrompt = [
+              PROMPTS.coderContinueAfterInterrupt({
+                stageLabel,
+                reason,
+                freshSession: true,
+              }),
+              '',
+              'Original stage objective and output contract (preserve all required outputs and protected-file rules):',
+              prompt,
+            ].join('\n');
           } else if (capturedSessionId) {
             attemptSessionId = capturedSessionId;
             attemptPrompt = PROMPTS.coderContinueAfterInterrupt({
@@ -1357,18 +1635,16 @@ export async function runPipeline({
       throw err;
     }
 
-    state.replanCount = (state.replanCount || 0) + 1;
-    const replanNum = state.replanCount;
-    const stepId = `replan_${replanNum}_${stageLabel}`;
-    saveState(cwd, state);
+    const nextReplanNum = (state.replanCount || 0) + 1;
+    const stepId = `replan_${nextReplanNum}_${stageLabel}`;
 
     logger.warn(
-      `Escalating to Neo for bounded replan ${replanNum}/${config.maxReplans} (${stageLabel}: ${triggerReason})`,
+      `Escalating to Neo for bounded replan ${nextReplanNum}/${config.maxReplans} (${stageLabel}: ${triggerReason})`,
     );
     syncOrcaBadge({
       icon: '🔁',
-      tag: `Replan ${replanNum}/${config.maxReplans}`,
-      comment: `DuoFlow 🔁 遇阻回弹 Neo 动态重规划 (${replanNum}/${config.maxReplans})`,
+      tag: `Replan ${nextReplanNum}/${config.maxReplans}`,
+      comment: `DuoFlow 🔁 遇阻回弹 Neo 动态重规划 (${nextReplanNum}/${config.maxReplans})`,
       workspaceStatus: 'in-progress',
     });
 
@@ -1378,26 +1654,39 @@ export async function runPipeline({
       toRef: null,
       outPath: contextDiffPath,
       maxChars: config.maxDiffChars,
+      diffExcludes: config.diffExcludes,
     });
 
     const canRollback = Boolean(canSafeRollback && rollbackRef && git.isGitRepo(cwd));
+    const beforeReplanPlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : null;
     const beforeReplanFingerprint =
       typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
     const neoRes = await callAgy({
-      stageLabel: `replan_${replanNum}`,
+      stageLabel: `replan_${nextReplanNum}`,
       logicalStep: stepId,
       prompt: PROMPTS.neoReplan({ stageLabel, triggerReason, canRollback }),
-      schemaName: `replan-decision-${replanNum}`,
+      schemaName: `replan-decision-${nextReplanNum}`,
       schemaObj: REPLAN_DECISION_SCHEMA,
     });
     const afterReplanFingerprint =
       typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
     if (beforeReplanFingerprint && afterReplanFingerprint && beforeReplanFingerprint !== afterReplanFingerprint) {
+      ensureReviewMetrics().sourceGuardTriggered += 1;
+      if (beforeReplanPlan !== null && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeReplanPlan) {
+        fs.writeFileSync(planPath, beforeReplanPlan, 'utf8');
+        logger.warn(`[replan_${nextReplanNum}] Restored .ai/plan.md to pre-replan snapshot before halting.`);
+      }
+      saveState(cwd, state);
       throw createTypedError(
         'Neo modified repository files outside .ai/ during replan; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
         { kind: 'non_retryable', retryable: false },
       );
     }
+
+    // Consume the replan budget only after Neo returns cleanly and passes the source guard.
+    state.replanCount = nextReplanNum;
+    const replanNum = nextReplanNum;
+    saveState(cwd, state);
 
     const out = neoRes.structuredOutput || {};
     const validDecisions = new Set(['PATCH_PLAN', 'ROLLBACK_AND_REPLAN', 'ABORT_TO_HUMAN']);
@@ -1456,6 +1745,24 @@ export async function runPipeline({
       if (canRollback) {
         git.rollbackWorkingTreeTo(cwd, rollbackRef);
         logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .ai/)`);
+        // Remove partial stage response artifacts so stale claims cannot mislead later audits.
+        const stageResponseMap = {
+          self_review: 'self-review.md',
+          fix_1: 'fix-1-response.md',
+          fix_2: 'fix-2-response.md',
+          fix_3: 'fix-3-response.md',
+        };
+        const staleResp = stageResponseMap[stageLabel];
+        if (staleResp) {
+          const respPath = path.join(cwd, '.ai', staleResp);
+          if (fs.existsSync(respPath)) {
+            try {
+              fs.unlinkSync(respPath);
+            } catch {
+              // ignore
+            }
+          }
+        }
       } else {
         logger.warn(
           'ROLLBACK_AND_REPLAN requested but safe git rollback is unavailable (dirty initial tree or no ref); continuing with PATCH_PLAN semantics.',
@@ -1484,7 +1791,12 @@ export async function runPipeline({
       workspaceStatus: 'in-progress',
     });
 
-    const freshGuardSnapshot = snapshotProtectedAiFiles(cwd);
+    const stageProtectedExtras = (() => {
+      if (stageLabel === 'self_review') return ['self.diff'];
+      const m = String(stageLabel || '').match(/^fix_(\d+)$/);
+      return m ? [`review-${m[1]}.diff`] : [];
+    })();
+    const freshGuardSnapshot = snapshotProtectedAiFiles(cwd, stageProtectedExtras);
     const freshRes = await callOpencode({
       stageLabel: `${stageLabel}_replan_${replanNum}`,
       logicalStep: stageLabel,
@@ -1497,6 +1809,9 @@ export async function runPipeline({
       logger,
       stageLabel: `${stageLabel}_replan_${replanNum}`,
     });
+    if (replanProtectedRestored.length > 0) {
+      ensureReviewMetrics().protectedAiRestoredCount += replanProtectedRestored.length;
+    }
     return { ...freshRes, protectedAiRestored: replanProtectedRestored };
   };
 
@@ -1508,6 +1823,8 @@ export async function runPipeline({
     forceFreshInitial = false,
     rollbackRef = null,
     canSafeRollback = false,
+    protectedAiExtras = [],
+    skipVerifyIfUnchanged = false,
   }) => {
     const restoredProtectedFiles = [];
     const rememberRestored = (names) => {
@@ -1516,9 +1833,13 @@ export async function runPipeline({
       }
     };
     const callCoder = async (opts) => {
-      const snapshot = snapshotProtectedAiFiles(cwd);
+      const snapshot = snapshotProtectedAiFiles(cwd, protectedAiExtras);
       const res = await callOpencode(opts);
-      rememberRestored(restoreProtectedAiFiles(cwd, snapshot, { logger, stageLabel: opts.stageLabel }));
+      const restored = restoreProtectedAiFiles(cwd, snapshot, { logger, stageLabel: opts.stageLabel });
+      if (restored.length > 0) {
+        ensureReviewMetrics().protectedAiRestoredCount += restored.length;
+      }
+      rememberRestored(restored);
       return res;
     };
 
@@ -1528,6 +1849,11 @@ export async function runPipeline({
       state.sessions[sessionKey] = null;
       saveState(cwd, state);
     }
+
+    const preStageFingerprint =
+      skipVerifyIfUnchanged && typeof git.getWorkingTreeFingerprint === 'function'
+        ? git.getWorkingTreeFingerprint(cwd)
+        : null;
 
     let lastCoderRes = await callCoder({
       stageLabel,
@@ -1539,6 +1865,7 @@ export async function runPipeline({
 
     let totalVerifyRetries = 0;
     let stageReplans = 0;
+    let changedFiles = null;
 
     while (true) {
       // 1. Active escalation check (DeepSeek explicitly raised NEED_REPLAN or wrote .ai/blocker.md)
@@ -1556,6 +1883,23 @@ export async function runPipeline({
         continue;
       }
 
+      if (skipVerifyIfUnchanged && preStageFingerprint && stageReplans === 0 && typeof git.getWorkingTreeFingerprint === 'function') {
+        const postStageFingerprint = git.getWorkingTreeFingerprint(cwd);
+        changedFiles = postStageFingerprint !== preStageFingerprint;
+        if (!changedFiles) {
+          logger.info(`[${stageLabel}] No business source changes detected; skipping redundant verify.`);
+          return {
+            coderRes: lastCoderRes,
+            verifyInfo: getVerifyInfo(),
+            retries: totalVerifyRetries,
+            replans: stageReplans,
+            changedFiles: false,
+            verifySkipped: true,
+            protectedAiRestored: restoredProtectedFiles,
+          };
+        }
+      }
+
       // 2. Verify suite + same-session auto-fix loop
       const verifyInfo = getVerifyInfo();
       if (verifyInfo.commands.length === 0) {
@@ -1565,6 +1909,8 @@ export async function runPipeline({
           verifyInfo,
           retries: totalVerifyRetries,
           replans: stageReplans,
+          changedFiles,
+          verifySkipped: true,
           protectedAiRestored: restoredProtectedFiles,
         };
       }
@@ -1637,6 +1983,8 @@ export async function runPipeline({
           verifyInfo,
           retries: totalVerifyRetries,
           replans: stageReplans,
+          changedFiles,
+          verifySkipped: false,
           protectedAiRestored: restoredProtectedFiles,
         };
       }
@@ -1677,6 +2025,8 @@ export async function runPipeline({
         const afterPlanFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         if (beforePlanFingerprint && afterPlanFingerprint && beforePlanFingerprint !== afterPlanFingerprint) {
+          ensureReviewMetrics().sourceGuardTriggered += 1;
+          saveState(cwd, state);
           throw createTypedError(
             'Neo modified repository files outside .ai/ during initial planning; refusing to continue. Inspect `git status`, restore source files, and run `duoflow --resume`.',
             { kind: 'non_retryable', retryable: false },
@@ -1749,6 +2099,8 @@ export async function runPipeline({
         const afterFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         if (beforeFingerprint && afterFingerprint && beforeFingerprint !== afterFingerprint) {
+          ensureReviewMetrics().sourceGuardTriggered += 1;
+          saveState(cwd, state);
           if (beforePlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforePlan) {
             fs.writeFileSync(planPath, beforePlan, 'utf8');
             logger.warn(`[${askStep}] Restored .ai/plan.md to pre-refine snapshot before halting.`);
@@ -1871,6 +2223,8 @@ export async function runPipeline({
         const afterAnswerFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         if (beforeAnswerFingerprint && afterAnswerFingerprint && beforeAnswerFingerprint !== afterAnswerFingerprint) {
+          ensureReviewMetrics().sourceGuardTriggered += 1;
+          saveState(cwd, state);
           if (beforeAnswerPlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeAnswerPlan) {
             fs.writeFileSync(planPath, beforeAnswerPlan, 'utf8');
             logger.warn(`[${ansStep}] Restored .ai/plan.md to pre-answer snapshot before halting.`);
@@ -1972,8 +2326,277 @@ export async function runPipeline({
       }
     }
 
+    const maxAuditRounds = Math.max(1, Math.min(3, Math.trunc(Number(config.maxAuditRounds ?? 2))));
+
+    const recordAuditRoundSummary = (entry) => {
+      state.auditRounds = Array.isArray(state.auditRounds) ? state.auditRounds : [];
+      const idx = state.auditRounds.findIndex((r) => r.round === entry.round);
+      if (idx >= 0) state.auditRounds[idx] = entry;
+      else state.auditRounds.push(entry);
+      state.auditRounds.sort((a, b) => a.round - b.round);
+    };
+
+    const runAuditRound = async ({
+      round,
+      fromRef,
+      toRef,
+      diffNote = null,
+      prevReviewFile = null,
+      prevResponseFile = null,
+      missingResponseIds = [],
+      isFinalRound = false,
+      checkpointKey = null,
+    }) => {
+      const stepName = `audit_${round}`;
+      const diffPath = path.join(cwd, '.ai', `review-${round}.diff`);
+      const reviewPath = path.join(cwd, '.ai', `review-${round}.md`);
+      let effectiveToRef = toRef;
+      let humanEditNote = null;
+
+      // If resuming from a needs_human pause during this audit, capture any manual edits the user made
+      // so Neo audits the updated code and the source-guard rollback never wipes user edits.
+      if (state.auditNeedsHuman?.stage === stepName && git.isGitRepo(cwd) && git.hasWorkingChanges(cwd)) {
+        const humanCp = git.createCheckpoint(cwd, `checkpoint-human before ${stepName} resume`);
+        if (humanCp) {
+          effectiveToRef = humanCp;
+          if (checkpointKey) {
+            state.checkpoints[checkpointKey] = humanCp;
+            saveState(cwd, state);
+          }
+          humanEditNote = `Includes human edits made after ${stepName} needs_human pause (checkpoint ${humanCp.slice(0, 8)}).`;
+          logger.info(`[${stepName}] Captured human edits into checkpoint ${humanCp.slice(0, 8)} before resuming audit.`);
+        } else {
+          effectiveToRef = null;
+          humanEditNote = `Includes uncommitted human edits made after ${stepName} needs_human pause.`;
+        }
+      }
+
+      const verifyInfo = getVerifyInfo();
+      const changedFiles =
+        typeof git.getChangedFiles === 'function'
+          ? git.getChangedFiles(cwd, {
+              fromRef,
+              toRef: effectiveToRef,
+              diffExcludes: config.diffExcludes,
+            })
+          : [];
+      const selfReviewExists =
+        round === 1 && fs.existsSync(path.join(cwd, '.ai', 'self-review.md'));
+      const preAuditLines = buildPreAuditContext({
+        cwd,
+        state,
+        fromRef,
+        toRef: effectiveToRef,
+        verifyInfo,
+        diffExcludes: config.diffExcludes,
+        changedFiles,
+        missingResponseIds,
+        humanEditNote,
+        selfReviewExists,
+      });
+
+      const diffResult = git.writeDiffFile(cwd, {
+        fromRef,
+        toRef: effectiveToRef,
+        outPath: diffPath,
+        maxChars: config.maxDiffChars,
+        note: diffNote,
+        diffExcludes: config.diffExcludes,
+        extraContextLines: preAuditLines,
+      });
+      if (diffResult?.truncated) {
+        ensureReviewMetrics().diffTruncatedCount += 1;
+        logger.warn(
+          `[${stepName}] Diff exceeded ${config.maxDiffChars} chars and was truncated with file-level prioritization (truncated=${diffResult.truncatedFiles?.length || 0}, omitted=${diffResult.omittedFiles?.length || 0}).`,
+        );
+      }
+
+      // Clear any stale review file from an earlier attempt so only this audit's output is consumed.
+      if (fs.existsSync(reviewPath)) {
+        try {
+          fs.unlinkSync(reviewPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      const beforeFingerprint =
+        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+      const prompt =
+        round === 1
+          ? PROMPTS.neoAudit1()
+          : PROMPTS.neoAudit2({
+              round,
+              prevReviewFile: prevReviewFile || `.ai/review-${round - 1}.md`,
+              prevResponseFile: prevResponseFile || `.ai/fix-${round - 1}-response.md`,
+              isFinalRound,
+            });
+      const res = await callAgy({
+        stageLabel: stepName,
+        prompt,
+        schemaName: `audit-${round}-verdict`,
+        schemaObj: AUDIT_VERDICT_SCHEMA,
+      });
+      const afterFingerprint =
+        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+      if (beforeFingerprint && afterFingerprint && beforeFingerprint !== afterFingerprint) {
+        ensureReviewMetrics().sourceGuardTriggered += 1;
+        saveState(cwd, state);
+        let restored = false;
+        if (effectiveToRef && typeof git.rollbackWorkingTreeTo === 'function') {
+          try {
+            restored = git.rollbackWorkingTreeTo(cwd, effectiveToRef);
+          } catch {
+            restored = false;
+          }
+        }
+        throw createTypedError(
+          `Neo modified repository files outside .ai/ during ${stepName}; refusing to continue.${
+            restored
+              ? ` Restored workspace to checkpoint ${effectiveToRef.slice(0, 8)}.`
+              : ' Inspect `git status`, restore source files, and run `duoflow --resume`.'
+          }`,
+          { kind: 'non_retryable', retryable: false },
+        );
+      }
+
+      const audit = parseAuditVerdict(res, { reviewPath });
+      for (const warning of audit.warnings) {
+        logger.warn(`[${stepName}] ${warning}`);
+      }
+      const reconciliation = reconcileAuditReviewFile(reviewPath, audit, {
+        title: `Audit ${round}`,
+        fallbackText: res.text,
+        logger,
+        stageLabel: stepName,
+      });
+      const { verdict, blockingCount, actionItemsCount } = audit;
+
+      if (audit.needsHuman) {
+        state.auditNeedsHuman = {
+          stage: stepName,
+          verdict,
+          blockingCount,
+          actionItemsCount,
+          summary: audit.summary || `Human decision required (see .ai/review-${round}.md)`,
+          at: new Date().toISOString(),
+        };
+        saveState(cwd, state);
+        if (audit.summary) {
+          logger.warn(`  [Neo audit-${round}] ${audit.summary}`);
+        }
+        const err = new Error(
+          `Neo requested human input during ${stepName}: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-${round}.md and update .ai/plan.md or code if needed), then run \`duoflow --resume\`.`,
+        );
+        err.needsHuman = true;
+        err.retryable = false;
+        throw err;
+      }
+
+      state.auditNeedsHuman = null;
+      if (round === 1) {
+        state.audit1Verdict = verdict;
+        state.audit1BlockingCount = blockingCount;
+        state.audit1HasActionItems = actionItemsCount > 0 || blockingCount > 0 || verdict === 'RE_REVIEW';
+      } else if (round === 2) {
+        state.audit2Verdict = verdict;
+      }
+      state.finalAuditVerdict = verdict;
+      state.finalAuditBlockingCount = blockingCount;
+      recordAuditRoundSummary({
+        round,
+        verdict,
+        verdictSource: audit.verdictSource,
+        blockingCount,
+        actionItemsCount,
+        blockingIds: audit.blockingIds || [],
+        truncated: Boolean(diffResult?.truncated),
+      });
+
+      logger.ok(
+        `Audit ${round} verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount}${audit.verdictSource !== 'structured' ? `, source=${audit.verdictSource}` : ''})`,
+      );
+      if (audit.summary) {
+        logger.info(`  [Neo audit-${round}] ${audit.summary}`);
+      }
+      for (const issue of audit.keyIssues.slice(0, 4)) {
+        logger.info(`  [Neo issue] - ${issue}`);
+      }
+      recordStepResult(state, stepName, {
+        runner: 'agy',
+        durationSec: res.durationSec,
+        usage: res.usage,
+        conversationId: res.conversationId,
+        verdict,
+        verdictSource: audit.verdictSource,
+        blockingCount,
+        actionItemsCount,
+        ...(audit.blockingIds?.length > 0 ? { blockingIds: audit.blockingIds } : {}),
+        ...(audit.recommendedIds?.length > 0 ? { recommendedIds: audit.recommendedIds } : {}),
+        summary: audit.summary || null,
+        ...(diffResult?.truncated ? { diffTruncated: true } : {}),
+        ...(audit.warnings.length > 0 ? { parseWarnings: audit.warnings } : {}),
+        ...(reconciliation.reviewVerdictMismatch ? { reviewVerdictMismatch: true } : {}),
+      });
+      saveState(cwd, state);
+      return audit;
+    };
+
+    const runFixRound = async ({ round, rollbackRef, nextCheckpointKey, nextCheckpointLabel, hasActionItems }) => {
+      const fixStep = `fix_${round}`;
+      if (!hasActionItems) {
+        logger.ok(`Audit ${round} approved with zero action items — skipping Fix ${round}`);
+        if (nextCheckpointKey) state.checkpoints[nextCheckpointKey] = rollbackRef;
+        recordStepResult(state, fixStep, { skipped: true, reason: 'no_action_items' });
+        saveState(cwd, state);
+        return { skipped: true, missingResponseIds: [] };
+      }
+
+      setProgress(
+        fixStep,
+        round === 1 ? '[5/6] DeepSeek 按 Audit 1 意见修复' : `[6/6] DeepSeek 终审收尾修复 (Round ${round})`,
+      );
+      const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
+        stageLabel: fixStep,
+        sessionKey: `coderFix${round}`,
+        initialPrompt: round === 1 ? PROMPTS.coderFixAudit1() : PROMPTS.coderFixAudit2({ round }),
+        initialTitle: round === 1 ? 'DuoFlow fix-1' : round === 2 ? 'DuoFlow fix-2 (final)' : `DuoFlow fix-${round} (final)`,
+        rollbackRef,
+        canSafeRollback: Boolean(rollbackRef),
+        protectedAiExtras: [`review-${round}.diff`],
+      });
+
+      const auditInfo = state.steps[`audit_${round}`] || {};
+      const requiredBlockingIds = Array.isArray(auditInfo.blockingIds) ? auditInfo.blockingIds : [];
+      const responsePath = path.join(cwd, '.ai', `fix-${round}-response.md`);
+      const coverage =
+        requiredBlockingIds.length > 0
+          ? checkFixResponseCoverage(responsePath, requiredBlockingIds)
+          : { exists: fs.existsSync(responsePath), missingIds: [], respondedIds: [] };
+      if (coverage.missingIds.length > 0) {
+        logger.warn(
+          `[${fixStep}] ${coverage.exists ? `fix-${round}-response.md` : `Missing fix-${round}-response.md`} did not record status for blocking ID(s): ${coverage.missingIds.join(', ')}`,
+        );
+      }
+
+      const nextCp = git.createCheckpoint(cwd, nextCheckpointLabel);
+      if (nextCheckpointKey) state.checkpoints[nextCheckpointKey] = nextCp;
+      recordStepResult(state, fixStep, {
+        runner: 'opencode',
+        durationSec: coderRes.durationSec,
+        usage: coderRes.usage,
+        sessionId: coderRes.sessionId,
+        verifyRetries: retries,
+        replans,
+        checkpoint: nextCp,
+        ...(coverage.missingIds.length > 0 ? { missingResponseIds: coverage.missingIds } : {}),
+        ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
+      });
+      saveState(cwd, state);
+      return { skipped: false, missingResponseIds: coverage.missingIds, checkpoint: nextCp };
+    };
+
     // =========================================================================
-    // Stage 3: Implement (DeepSeek) + Verify Circuit Breaker + Bounded Replan
+    // Stage 3: Implement (DeepSeek) + Verify Circuit Breaker + Bounded Replan + CP0
     // =========================================================================
     if (!isDone('implement')) {
       setProgress('implement', '[3/6] DeepSeek 按 Locked Plan 实施编码');
@@ -1985,6 +2608,8 @@ export async function runPipeline({
         rollbackRef: state.baseCommit,
         canSafeRollback: Boolean(state.baseCommit && !state.startedDirty),
       });
+      const cp0 = git.createCheckpoint(cwd, 'checkpoint-0 after implement');
+      state.checkpoints.cp0 = cp0;
       recordStepResult(state, 'implement', {
         runner: 'opencode',
         durationSec: coderRes.durationSec,
@@ -1992,6 +2617,7 @@ export async function runPipeline({
         sessionId: coderRes.sessionId,
         verifyRetries: retries,
         replans,
+        checkpoint: cp0,
         ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
       });
       saveState(cwd, state);
@@ -2008,22 +2634,36 @@ export async function runPipeline({
         toRef: null,
         outPath: selfDiffPath,
         maxChars: config.maxDiffChars,
+        diffExcludes: config.diffExcludes,
       });
+
+      const selfRollbackRef = state.checkpoints.cp0 || state.baseCommit;
+      const canRollbackSelf = Boolean(state.checkpoints.cp0);
 
       // Intentionally pass forceFreshInitial: true so self-review runs in a clean fresh session.
       // Uses its own session key so verify-fix / replan resume the fresh self-review session,
       // not the earlier implementation session.
-      const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
-        stageLabel: 'self_review',
-        sessionKey: 'coderSelfReview',
-        initialPrompt: PROMPTS.coderSelfReviewFresh(),
-        initialTitle: 'DuoFlow self-review (fresh)',
-        forceFreshInitial: true,
-        rollbackRef: state.baseCommit,
-        canSafeRollback: false,
-      });
+      const { coderRes, retries, replans, changedFiles, verifySkipped, protectedAiRestored } =
+        await runCoderStageWithVerifyAndReplan({
+          stageLabel: 'self_review',
+          sessionKey: 'coderSelfReview',
+          initialPrompt: PROMPTS.coderSelfReviewFresh(),
+          initialTitle: 'DuoFlow self-review (fresh)',
+          forceFreshInitial: true,
+          rollbackRef: selfRollbackRef,
+          canSafeRollback: canRollbackSelf,
+          protectedAiExtras: ['self.diff'],
+          skipVerifyIfUnchanged: Boolean(state.checkpoints.cp0),
+        });
 
-      const cp1 = git.createCheckpoint(cwd, 'checkpoint-1 after self-review');
+      const rm = ensureReviewMetrics();
+      if (typeof changedFiles === 'boolean') rm.selfReviewChangedFiles = changedFiles;
+      rm.selfReviewVerifySkipped = Boolean(verifySkipped && changedFiles === false);
+
+      const cp1 =
+        verifySkipped && changedFiles === false && state.checkpoints.cp0
+          ? state.checkpoints.cp0
+          : git.createCheckpoint(cwd, 'checkpoint-1 after self-review');
       state.checkpoints.cp1 = cp1;
       recordStepResult(state, 'self_review', {
         runner: 'opencode',
@@ -2032,6 +2672,8 @@ export async function runPipeline({
         sessionId: coderRes.sessionId,
         verifyRetries: retries,
         replans,
+        ...(typeof changedFiles === 'boolean' ? { changedFiles } : {}),
+        ...(verifySkipped && changedFiles === false ? { verifySkipped: true } : {}),
         checkpoint: cp1,
         ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
       });
@@ -2043,112 +2685,13 @@ export async function runPipeline({
     // =========================================================================
     if (!isDone('audit_1')) {
       setProgress('audit_1', '[5/6] Neo 深度审计 #1', { icon: '🔍' });
-      const diffPath = path.join(cwd, '.ai', 'review-1.diff');
-      git.writeDiffFile(cwd, {
+      await runAuditRound({
+        round: 1,
         fromRef: state.baseCommit,
         toRef: state.checkpoints.cp1,
-        outPath: diffPath,
-        maxChars: config.maxDiffChars,
+        checkpointKey: 'cp1',
+        isFinalRound: maxAuditRounds === 1,
       });
-
-      const review1Path = path.join(cwd, '.ai', 'review-1.md');
-      // Clear any stale review file from an earlier attempt so only this audit's output is consumed.
-      if (fs.existsSync(review1Path)) {
-        try {
-          fs.unlinkSync(review1Path);
-        } catch {
-          // ignore cleanup failure
-        }
-      }
-      const beforeAudit1Fingerprint =
-        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
-      const res = await callAgy({
-        stageLabel: 'audit_1',
-        prompt: PROMPTS.neoAudit1(),
-        schemaName: 'audit-1-verdict',
-        schemaObj: AUDIT_VERDICT_SCHEMA,
-      });
-      const afterAudit1Fingerprint =
-        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
-      if (beforeAudit1Fingerprint && afterAudit1Fingerprint && beforeAudit1Fingerprint !== afterAudit1Fingerprint) {
-        let restored = false;
-        if (state.checkpoints.cp1 && typeof git.rollbackWorkingTreeTo === 'function') {
-          try {
-            restored = git.rollbackWorkingTreeTo(cwd, state.checkpoints.cp1);
-          } catch {
-            restored = false;
-          }
-        }
-        throw createTypedError(
-          `Neo modified repository files outside .ai/ during audit_1; refusing to continue.${
-            restored
-              ? ' Restored workspace to checkpoint cp1.'
-              : ' Inspect `git status`, restore source files, and run `duoflow --resume`.'
-          }`,
-          { kind: 'non_retryable', retryable: false },
-        );
-      }
-
-      const audit = parseAuditVerdict(res, { reviewPath: review1Path });
-      for (const warning of audit.warnings) {
-        logger.warn(`[audit_1] ${warning}`);
-      }
-      const reconciliation = reconcileAuditReviewFile(review1Path, audit, {
-        title: 'Audit 1',
-        fallbackText: res.text,
-        logger,
-        stageLabel: 'audit_1',
-      });
-      const { verdict, blockingCount, actionItemsCount } = audit;
-
-      if (audit.needsHuman) {
-        state.auditNeedsHuman = {
-          stage: 'audit_1',
-          verdict,
-          blockingCount,
-          actionItemsCount,
-          summary: audit.summary || 'Human decision required (see .ai/review-1.md)',
-          at: new Date().toISOString(),
-        };
-        saveState(cwd, state);
-        if (audit.summary) {
-          logger.warn(`  [Neo audit-1] ${audit.summary}`);
-        }
-        const err = new Error(
-          `Neo requested human input during audit_1: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-1.md and update .ai/plan.md if needed), then run \`duoflow --resume\`.`,
-        );
-        err.needsHuman = true;
-        err.retryable = false;
-        throw err;
-      }
-      state.auditNeedsHuman = null;
-      state.audit1Verdict = verdict;
-      state.audit1BlockingCount = blockingCount;
-      state.audit1HasActionItems = actionItemsCount > 0 || blockingCount > 0 || verdict === 'RE_REVIEW';
-
-      logger.ok(
-        `Audit 1 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount}${audit.verdictSource !== 'structured' ? `, source=${audit.verdictSource}` : ''})`,
-      );
-      if (audit.summary) {
-        logger.info(`  [Neo audit-1] ${audit.summary}`);
-      }
-      for (const issue of audit.keyIssues.slice(0, 4)) {
-        logger.info(`  [Neo issue] - ${issue}`);
-      }
-      recordStepResult(state, 'audit_1', {
-        runner: 'agy',
-        durationSec: res.durationSec,
-        usage: res.usage,
-        conversationId: res.conversationId,
-        verdict,
-        verdictSource: audit.verdictSource,
-        blockingCount,
-        actionItemsCount,
-        summary: audit.summary || null,
-        ...(audit.warnings.length > 0 ? { parseWarnings: audit.warnings } : {}),
-        ...(reconciliation.reviewVerdictMismatch ? { reviewVerdictMismatch: true } : {}),
-      });
-      saveState(cwd, state);
     }
 
     if (!isDone('fix_1')) {
@@ -2159,174 +2702,54 @@ export async function runPipeline({
             Number(audit1Info.blockingCount || 0) > 0 ||
             audit1Info.verdict === 'RE_REVIEW'
           : state.audit1HasActionItems;
-      if (!hasAudit1ActionItems) {
-        logger.ok('Audit 1 approved with zero action items — skipping Fix 1');
-        state.checkpoints.cp2 = state.checkpoints.cp1;
-        recordStepResult(state, 'fix_1', { skipped: true, reason: 'no_action_items' });
-        saveState(cwd, state);
-      } else {
-        setProgress('fix_1', '[5/6] DeepSeek 按 Audit 1 意见修复');
-        const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
-          stageLabel: 'fix_1',
-          sessionKey: 'coderFix1',
-          initialPrompt: PROMPTS.coderFixAudit1(),
-          initialTitle: 'DuoFlow fix-1',
-          rollbackRef: state.checkpoints.cp1,
-          canSafeRollback: Boolean(state.checkpoints.cp1),
-        });
-        const cp2 = git.createCheckpoint(cwd, 'checkpoint-2 after audit-1 fixes');
-        state.checkpoints.cp2 = cp2;
-        recordStepResult(state, 'fix_1', {
-          runner: 'opencode',
-          durationSec: coderRes.durationSec,
-          usage: coderRes.usage,
-          sessionId: coderRes.sessionId,
-          verifyRetries: retries,
-          replans,
-          checkpoint: cp2,
-          ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
-        });
-        saveState(cwd, state);
-      }
+      await runFixRound({
+        round: 1,
+        rollbackRef: state.checkpoints.cp1,
+        nextCheckpointKey: 'cp2',
+        nextCheckpointLabel: 'checkpoint-2 after audit-1 fixes',
+        hasActionItems: hasAudit1ActionItems,
+      });
     }
 
     // =========================================================================
-    // Stage 6: Conditional Audit 2 (Neo on incremental diff) + Optional Final Fix
+    // Stage 6: Conditional Audit 2 (+ optional Audit 3 when maxAuditRounds >= 3)
     // =========================================================================
-    const shouldRunAudit2 = config.forceAudit2 || state.audit1Verdict === 'RE_REVIEW';
+    const fix1Replanned = Number(state.steps.fix_1?.replans || 0) > 0;
+    const shouldRunAudit2 =
+      maxAuditRounds >= 2 &&
+      (config.forceAudit2 || state.audit1Verdict === 'RE_REVIEW' || fix1Replanned);
 
     if (!isDone('audit_2')) {
       if (!shouldRunAudit2) {
-        logger.ok(`Audit 1 verdict is ${state.audit1Verdict} — skipping Audit 2`);
-        recordStepResult(state, 'audit_2', { skipped: true, reason: 'audit1_approved' });
+        const reason = maxAuditRounds < 2 ? 'max_audit_rounds_1' : 'audit1_approved';
+        logger.ok(
+          maxAuditRounds < 2
+            ? 'maxAuditRounds=1 — skipping Audit 2'
+            : `Audit 1 verdict is ${state.audit1Verdict} — skipping Audit 2`,
+        );
+        recordStepResult(state, 'audit_2', { skipped: true, reason });
         saveState(cwd, state);
       } else {
         setProgress('audit_2', '[6/6] Neo 增量终审 #2', { icon: '🔍' });
-        const diffPath = path.join(cwd, '.ai', 'review-2.diff');
         const hasIncrementalRefs =
           state.checkpoints.cp1 &&
           state.checkpoints.cp2 &&
           state.checkpoints.cp1 !== state.checkpoints.cp2;
         const diffNote = hasIncrementalRefs
-          ? 'Incremental diff of fix_1 checkpoint (cp1..cp2) since Audit 1.'
+          ? `Incremental diff of fix_1 checkpoint (cp1..cp2) since Audit 1.${fix1Replanned ? ' (fix_1 triggered replan — verify revised Locked Plan.)' : ''}`
           : 'Full diff since base commit..cp2 because fix_1 produced no new checkpoint (NOT a small incremental diff).';
         if (!hasIncrementalRefs) {
           logger.info('Audit 2 is using a full diff (baseCommit..cp2) because cp1 === cp2.');
         }
-        git.writeDiffFile(cwd, {
+        await runAuditRound({
+          round: 2,
           fromRef: hasIncrementalRefs ? state.checkpoints.cp1 : state.baseCommit,
           toRef: state.checkpoints.cp2,
-          outPath: diffPath,
-          maxChars: config.maxDiffChars,
-          note: diffNote,
+          diffNote,
+          checkpointKey: 'cp2',
+          missingResponseIds: state.steps.fix_1?.missingResponseIds || [],
+          isFinalRound: maxAuditRounds < 3,
         });
-
-        const review2Path = path.join(cwd, '.ai', 'review-2.md');
-        if (fs.existsSync(review2Path)) {
-          try {
-            fs.unlinkSync(review2Path);
-          } catch {
-            // ignore cleanup failure
-          }
-        }
-        const beforeAudit2Fingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
-        const res = await callAgy({
-          stageLabel: 'audit_2',
-          prompt: PROMPTS.neoAudit2(),
-          schemaName: 'audit-2-verdict',
-          schemaObj: AUDIT_VERDICT_SCHEMA,
-        });
-        const afterAudit2Fingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
-        if (beforeAudit2Fingerprint && afterAudit2Fingerprint && beforeAudit2Fingerprint !== afterAudit2Fingerprint) {
-          let restored = false;
-          if (state.checkpoints.cp2 && typeof git.rollbackWorkingTreeTo === 'function') {
-            try {
-              restored = git.rollbackWorkingTreeTo(cwd, state.checkpoints.cp2);
-            } catch {
-              restored = false;
-            }
-          }
-          throw createTypedError(
-            `Neo modified repository files outside .ai/ during audit_2; refusing to continue.${
-              restored
-                ? ' Restored workspace to checkpoint cp2.'
-                : ' Inspect `git status`, restore source files, and run `duoflow --resume`.'
-            }`,
-            { kind: 'non_retryable', retryable: false },
-          );
-        }
-
-        const audit = parseAuditVerdict(res, { reviewPath: review2Path });
-        for (const warning of audit.warnings) {
-          logger.warn(`[audit_2] ${warning}`);
-        }
-        const reconciliation = reconcileAuditReviewFile(review2Path, audit, {
-          title: 'Audit 2',
-          fallbackText: res.text,
-          logger,
-          stageLabel: 'audit_2',
-        });
-        const { verdict, blockingCount, actionItemsCount } = audit;
-
-        if (audit.needsHuman) {
-          state.auditNeedsHuman = {
-            stage: 'audit_2',
-            verdict,
-            blockingCount,
-            actionItemsCount,
-            summary: audit.summary || 'Human decision required (see .ai/review-2.md)',
-            at: new Date().toISOString(),
-          };
-          saveState(cwd, state);
-          if (audit.summary) {
-            logger.warn(`  [Neo audit-2] ${audit.summary}`);
-          }
-          const err = new Error(
-            `Neo requested human input during audit_2: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-2.md and update .ai/plan.md if needed), then run \`duoflow --resume\`.`,
-          );
-          err.needsHuman = true;
-          err.retryable = false;
-          throw err;
-        }
-        state.auditNeedsHuman = null;
-        state.audit2Verdict = verdict;
-        state.reviewUnresolvedWarning =
-          verdict === 'RE_REVIEW'
-            ? {
-                stage: 'audit_2',
-                verdict,
-                blockingCount,
-                actionItemsCount,
-                summary: audit.summary || null,
-                at: new Date().toISOString(),
-              }
-            : null;
-
-        logger.ok(
-          `Audit 2 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount}${audit.verdictSource !== 'structured' ? `, source=${audit.verdictSource}` : ''})`,
-        );
-        if (audit.summary) {
-          logger.info(`  [Neo audit-2] ${audit.summary}`);
-        }
-        for (const issue of audit.keyIssues.slice(0, 4)) {
-          logger.info(`  [Neo issue] - ${issue}`);
-        }
-        recordStepResult(state, 'audit_2', {
-          runner: 'agy',
-          durationSec: res.durationSec,
-          usage: res.usage,
-          conversationId: res.conversationId,
-          verdict,
-          verdictSource: audit.verdictSource,
-          blockingCount,
-          actionItemsCount,
-          summary: audit.summary || null,
-          ...(audit.warnings.length > 0 ? { parseWarnings: audit.warnings } : {}),
-          ...(reconciliation.reviewVerdictMismatch ? { reviewVerdictMismatch: true } : {}),
-        });
-        saveState(cwd, state);
       }
     }
 
@@ -2338,34 +2761,100 @@ export async function runPipeline({
         (Number(audit2Info.actionItemsCount || 0) > 0 ||
           Number(audit2Info.blockingCount || 0) > 0 ||
           audit2Verdict === 'RE_REVIEW');
+      await runFixRound({
+        round: 2,
+        rollbackRef: state.checkpoints.cp2,
+        nextCheckpointKey: 'cp3',
+        nextCheckpointLabel: 'checkpoint-3 after audit-2 final fixes',
+        hasActionItems: needFix2,
+      });
+    }
 
-      if (!needFix2) {
-        recordStepResult(state, 'fix_2', { skipped: true, reason: 'no_audit2_fixes' });
-        saveState(cwd, state);
-      } else {
-        setProgress('fix_2', '[6/6] DeepSeek 终审收尾修复');
-        const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
-          stageLabel: 'fix_2',
-          sessionKey: 'coderFix2',
-          initialPrompt: PROMPTS.coderFixAudit2(),
-          initialTitle: 'DuoFlow fix-2 (final)',
-          rollbackRef: state.checkpoints.cp2,
-          canSafeRollback: Boolean(state.checkpoints.cp2),
+    // Optional Audit 3 + Fix 3 when maxAuditRounds >= 3 and blocking issues or fix_2 replan remain.
+    const audit2InfoForR3 = state.steps.audit_2 || {};
+    const fix2Replanned = Number(state.steps.fix_2?.replans || 0) > 0;
+    const shouldRunAudit3 =
+      maxAuditRounds >= 3 &&
+      !audit2InfoForR3.skipped &&
+      (Number(audit2InfoForR3.blockingCount || 0) > 0 || fix2Replanned);
+
+    if (shouldRunAudit3) {
+      if (!isDone('audit_3')) {
+        setProgress('audit_3', '[6/6] Neo 增量终审 #3', { icon: '🔍' });
+        const hasInc3 =
+          state.checkpoints.cp2 &&
+          state.checkpoints.cp3 &&
+          state.checkpoints.cp2 !== state.checkpoints.cp3;
+        const diffNote3 = hasInc3
+          ? 'Incremental diff of fix_2 checkpoint (cp2..cp3) since Audit 2.'
+          : 'Full diff since base commit..cp3 because fix_2 produced no new checkpoint (NOT a small incremental diff).';
+        await runAuditRound({
+          round: 3,
+          fromRef: hasInc3 ? state.checkpoints.cp2 : state.baseCommit,
+          toRef: state.checkpoints.cp3,
+          diffNote: diffNote3,
+          checkpointKey: 'cp3',
+          missingResponseIds: state.steps.fix_2?.missingResponseIds || [],
+          isFinalRound: true,
         });
-        const cp3 = git.createCheckpoint(cwd, 'checkpoint-3 after audit-2 final fixes');
-        state.checkpoints.cp3 = cp3;
-        recordStepResult(state, 'fix_2', {
-          runner: 'opencode',
-          durationSec: coderRes.durationSec,
-          usage: coderRes.usage,
-          sessionId: coderRes.sessionId,
-          verifyRetries: retries,
-          replans,
-          checkpoint: cp3,
-          ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
-        });
-        saveState(cwd, state);
       }
+
+      if (!isDone('fix_3')) {
+        const audit3Info = state.steps.audit_3 || {};
+        const needFix3 =
+          !audit3Info.skipped &&
+          (Number(audit3Info.actionItemsCount || 0) > 0 ||
+            Number(audit3Info.blockingCount || 0) > 0 ||
+            audit3Info.verdict === 'RE_REVIEW');
+        await runFixRound({
+          round: 3,
+          rollbackRef: state.checkpoints.cp3,
+          nextCheckpointKey: 'cp4',
+          nextCheckpointLabel: 'checkpoint-4 after audit-3 final fixes',
+          hasActionItems: needFix3,
+        });
+      }
+    }
+
+    // Track final audit verdict & unresolved warning before Finalize / Strict Audit gate.
+    const executedAuditRounds = [1, 2, 3]
+      .map((round) => ({ round, info: state.steps[`audit_${round}`], fixInfo: state.steps[`fix_${round}`] }))
+      .filter((entry) => entry.info && !entry.info.skipped);
+    const lastAuditEntry = executedAuditRounds.at(-1) || null;
+    const lastAuditVerdict = lastAuditEntry
+      ? lastAuditEntry.info.verdict ||
+        (lastAuditEntry.round === 2 ? state.audit2Verdict : lastAuditEntry.round === 1 ? state.audit1Verdict : state.finalAuditVerdict)
+      : state.audit2Verdict || state.audit1Verdict || null;
+    const lastAuditBlocking = Number(lastAuditEntry?.info?.blockingCount ?? state.finalAuditBlockingCount ?? 0);
+    const lastAuditActionItems = Number(lastAuditEntry?.info?.actionItemsCount ?? 0);
+    const lastFixAttempted = Boolean(lastAuditEntry?.fixInfo && !lastAuditEntry.fixInfo.skipped);
+
+    state.finalAuditVerdict = lastAuditVerdict;
+    state.finalAuditBlockingCount = lastAuditBlocking;
+    if (lastAuditEntry && lastAuditVerdict === 'RE_REVIEW') {
+      state.reviewUnresolvedWarning = {
+        stage: `audit_${lastAuditEntry.round}`,
+        stageLabel: `Audit ${lastAuditEntry.round}`,
+        verdict: 'RE_REVIEW',
+        blockingCount: lastAuditBlocking,
+        actionItemsCount: lastAuditActionItems,
+        summary: lastAuditEntry.info.summary || state.reviewUnresolvedWarning?.summary || null,
+        fixAttempted: lastFixAttempted,
+        at: state.reviewUnresolvedWarning?.at || new Date().toISOString(),
+      };
+    } else {
+      state.reviewUnresolvedWarning = null;
+    }
+
+    // Optional strict-audit gate: refuse to mark completed when final audit still has blocking > 0 without re-audit.
+    if (config.strictAudit && lastAuditEntry && lastAuditBlocking > 0 && lastFixAttempted) {
+      saveState(cwd, state);
+      const err = new Error(
+        `Strict audit gate blocked completion: Audit ${lastAuditEntry.round} still reported ${lastAuditBlocking} blocking issue(s) after final fix (not re-audited). Inspect .ai/review-${lastAuditEntry.round}.md and .ai/fix-${lastAuditEntry.round}-response.md.`,
+      );
+      err.needsHuman = true;
+      err.retryable = false;
+      throw err;
     }
 
     // =========================================================================
@@ -2386,27 +2875,8 @@ export async function runPipeline({
       toRef: null,
       outPath: finalStatPath,
       maxChars: 24_000,
+      diffExcludes: config.diffExcludes,
     });
-
-    const audit2FinalInfo = state.steps.audit_2 || {};
-    const audit2FinalVerdict = audit2FinalInfo.verdict || state.audit2Verdict;
-    if (!audit2FinalInfo.skipped && audit2FinalVerdict === 'RE_REVIEW') {
-      state.reviewUnresolvedWarning = {
-        stage: 'audit_2',
-        verdict: 'RE_REVIEW',
-        blockingCount: Number(
-          audit2FinalInfo.blockingCount ?? state.reviewUnresolvedWarning?.blockingCount ?? 0,
-        ),
-        actionItemsCount: Number(
-          audit2FinalInfo.actionItemsCount ?? state.reviewUnresolvedWarning?.actionItemsCount ?? 0,
-        ),
-        summary: audit2FinalInfo.summary || state.reviewUnresolvedWarning?.summary || null,
-        fixAttempted: Boolean(isDone('fix_2') && !state.steps.fix_2?.skipped),
-        at: state.reviewUnresolvedWarning?.at || new Date().toISOString(),
-      };
-    } else {
-      state.reviewUnresolvedWarning = null;
-    }
 
     state.finishedAt = new Date().toISOString();
     let summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
@@ -2415,6 +2885,9 @@ export async function runPipeline({
     if (config.report !== false && !isDone('report')) {
       setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.ai/report.md)', { icon: '📝' });
       try {
+        const reportProtectedSnapshot = snapshotProtectedAiFiles(cwd, ['summary.md', 'final-stat.txt']);
+        const beforeReportFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
         const res = await callOpencode({
           stageLabel: 'report',
           prompt: PROMPTS.coderGenerateReport(),
@@ -2422,6 +2895,23 @@ export async function runPipeline({
           title: 'DuoFlow report',
           timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
         });
+        const restoredAfterReport = restoreProtectedAiFiles(cwd, reportProtectedSnapshot, {
+          logger,
+          stageLabel: 'report',
+        });
+        if (restoredAfterReport.length > 0) {
+          ensureReviewMetrics().protectedAiRestoredCount += restoredAfterReport.length;
+        }
+        const afterReportFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        if (beforeReportFingerprint && afterReportFingerprint && beforeReportFingerprint !== afterReportFingerprint) {
+          ensureReviewMetrics().sourceGuardTriggered += 1;
+          saveState(cwd, state);
+          throw createTypedError(
+            'DeepSeek modified repository files outside .ai/ during report generation; refusing to mark completed. Inspect `git status` and restore unintended edits.',
+            { kind: 'non_retryable', retryable: false },
+          );
+        }
         if (!fs.existsSync(reportPath)) {
           const fallback = (res.text || '').trim() || fs.readFileSync(summaryPath, 'utf8');
           fs.writeFileSync(reportPath, `${fallback}\n`, 'utf8');
@@ -2431,8 +2921,12 @@ export async function runPipeline({
           durationSec: res.durationSec,
           usage: res.usage,
           sessionId: res.sessionId,
+          ...(restoredAfterReport.length > 0 ? { protectedAiRestored: restoredAfterReport } : {}),
         });
       } catch (reportErr) {
+        if (reportErr?.errorKind === 'non_retryable') {
+          throw reportErr;
+        }
         logger.warn(`Report generation failed (non-fatal, falling back to summary): ${reportErr.message}`);
         fs.writeFileSync(reportPath, fs.readFileSync(summaryPath, 'utf8'), 'utf8');
         recordStepResult(state, 'report', {
@@ -2497,10 +2991,10 @@ export async function runPipeline({
       logger.info(`Run artifacts archived to ${archiveDir}`);
     }
 
-    const finalVerdict = state.audit2Verdict || state.audit1Verdict || 'DONE';
+    const finalVerdict = state.finalAuditVerdict || state.audit2Verdict || state.audit1Verdict || 'DONE';
     const unresolvedReview = state.reviewUnresolvedWarning;
     const doneComment = unresolvedReview
-      ? `⚠️ DuoFlow 完成但终审仍为 ${finalVerdict}（未复审）· 请查看 .ai/review-2.md 与 .ai/report.md`
+      ? `⚠️ DuoFlow 完成但终审仍为 ${finalVerdict}（未复审）· 请查看 .ai/review-${unresolvedReview.stage?.replace('audit_', '') || '2'}.md 与 .ai/report.md`
       : formalReportPath
         ? `✅ DuoFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
         : `✅ DuoFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
