@@ -12,6 +12,8 @@
 
 日常使用时，整套流程拆为 **阶段 A（人机交互对齐）→ 阶段 B（全自动 6 阶段确定性闭环）→ 阶段 C（报告沉淀、归档与红点提醒）**：
 
+![Gemini_Generated_Image_7f7e9c6ea65f8e5a](https://oss.timefly.art/imgs/2026/12/1022d4dbfcf105f2a2ec19a1d74fb1b7.jpg)
+
 ```text
 [阶段 A：人机交互对齐 — Orca GUI Chat (Antigravity Neo)]
   1. 在目标 Worktree 中打开 Antigravity (Neo) 对话
