@@ -3416,7 +3416,7 @@ test('effort config and opencode variant formatting pass through to runners', as
   try {
     const def = resolveConfig(dir);
     assert.equal(def.neoEffort, 'high');
-    assert.equal(def.coderEffort, 'high');
+    assert.equal(def.coderEffort, 'max');
 
     const inferred = resolveConfig(dir, { neoModel: 'gemini-4-neon-xhigh' });
     assert.equal(inferred.neoEffort, 'xhigh');

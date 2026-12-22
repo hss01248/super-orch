@@ -38,7 +38,7 @@ You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job i
      - `--verify "<cmd>"` or `--no-verify`
      - `--rounds <n>` (default 2) / `--max-replans <n>` (default 1) / `--no-replan`
      - `--neo-model <id>` (default `gemini-4-neon-high`) / `--neo-effort <level>` (default `high` or inferred)
-     - `--coder-model <id>` (default `opencode-go/deepseek-v4.1-flash`) / `--coder-effort <level>` (default `high`)
+     - `--coder-model <id>` (default `opencode-go/deepseek-v4.1-flash`) / `--coder-effort <level>` (default `max`)
      - `--report-dir <dir>` (override formal docs dir; defaults to `docs/dev-reports`) / `--no-report-dir`
      - `--slug <name>` / `--no-report` / `--no-archive`
      - `--max-audit-rounds <n>` (default 2, 1..3; round 3 only runs when blocking remains or `fix_2` replans)

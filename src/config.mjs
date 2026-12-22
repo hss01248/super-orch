@@ -5,7 +5,7 @@ export const DEFAULT_CONFIG = {
   neoModel: 'gemini-4-neon-high',
   neoEffort: 'high',
   coderModel: 'opencode-go/deepseek-v4.1-flash',
-  coderEffort: 'high',
+  coderEffort: 'max',
   maxRefineRounds: 2,
   maxVerifyRetries: 2,
   maxReplans: 1,

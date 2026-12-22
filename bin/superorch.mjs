@@ -117,7 +117,7 @@ OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
   --neo-effort <level>            Neo reasoning effort: none|low|medium|high|xhigh|max|default (default: high / inferred)
   --coder-model <id>              Coder/Refiner model (default: opencode-go/deepseek-v4.1-flash)
-  --coder-effort <level>          Coder reasoning variant: low|high|max|default (default: high; skipped if model has #variant)
+  --coder-effort <level>          Coder reasoning variant: low|high|max|default (default: max; skipped if model has #variant)
   --rounds <n>                    Max DeepSeek <-> Neo refine rounds (default: 2)
   --verify "<cmd>"                Explicit verify command (overrides .ai/plan.md & auto-detect)
   --no-verify                     Disable verify circuit breaker

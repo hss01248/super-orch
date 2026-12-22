@@ -247,7 +247,7 @@ superorch --init-plan
 | 角色 | 默认模型 ID | 默认强度 | 实际透传方式 | 支持档位 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Planner / Auditor (Neo)** | `gemini-4-neon-high` | `high` | `agy --model <id> --effort <level>` | `none` / `low` / `medium` / `high` / `xhigh` / `max` / `default` |
-| **Coder / Refiner (DeepSeek)** | `opencode-go/deepseek-v4.1-flash` | `high` | `opencode run --model <id>#<variant>` | `low` / `high` / `max` / `default` |
+| **Coder / Refiner (DeepSeek)** | `opencode-go/deepseek-v4.1-flash` | `max` | `opencode run --model <id>#<variant>` | `low` / `high` / `max` / `default` |
 
 - **自动推导与防冲突规则**：
   - 未显式配置 `neoEffort` 时，若 `neoModel` 自带强度后缀（如 `gemini-4-neon-xhigh`），自动推导并传递 `--effort xhigh`；显式指定 `--neo-effort` 或 `flow.json` 的 `neoEffort` 时以其为准。
@@ -270,7 +270,7 @@ superorch --init-plan
   "neoModel": "gemini-4-neon-high",
   "neoEffort": "high",
   "coderModel": "opencode-go/deepseek-v4.1-flash",
-  "coderEffort": "high",
+  "coderEffort": "max",
   "maxRefineRounds": 2,
   "maxVerifyRetries": 2,
   "maxReplans": 1,
@@ -298,7 +298,7 @@ superorch --init-plan
 | `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |
 | `--neo-effort <level>` | `high`（或随模型后缀推导） | 显式传给 `agy --effort`（`none\|low\|medium\|high\|xhigh\|max\|default`） |
 | `--coder-model <id>` | `opencode-go/deepseek-v4.1-flash` | 细化、编码、自审、修复与报告提炼模型 |
-| `--coder-effort <level>` | `high` | 拼接为 `opencode --model <id>#<variant>`（`low\|high\|max\|default`；模型 ID 自带 `#variant` 时跳过） |
+| `--coder-effort <level>` | `max` | 拼接为 `opencode --model <id>#<variant>`（`low\|high\|max\|default`；模型 ID 自带 `#variant` 时跳过） |
 | `--rounds <n>` | `2` | DeepSeek ↔ Neo 最大讨论轮数（支持 `NO_QUESTIONS` 早停） |
 | `--verify "<cmd>"` / `--no-verify` | 自动解析 | 显式指定或关闭校验熔断命令 |
 | `--verify-retries <n>` | `2` | 校验失败时同会话自动修复次数 |
