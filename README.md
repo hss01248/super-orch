@@ -23,7 +23,8 @@
   1. 在目标 Worktree 中打开 Antigravity (Neo) 对话
   2. 运行 `/grill-me`（强制调用 Orca 交互式点选卡片，推荐项置顶）把需求、边界与验证标准聊透
   3. 输入 `/super-orch`：
-     - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers`、`## Verify Commands` 与可选的 `## Live Verification Plan`；无需真机实测时写 `none`），并同步产出独立测试用例文件（默认 `.ai/live-verify-cases.md`，含 `## Required Human Inputs` 与带 `Surface:`/`Driver:` 的 `## Test Cases`）
+     - 涉及业务能力/业务规则/交互/UI 改动时，Neo 先用纯业务 6 节模板写入 `.ai/prd.md`（需求背景与目标 / 业务核心改动 / 核心业务逻辑与规则 / 关键交互与 UI 设计 / 业务验收标准 / 变更记录），并通过交互式点选卡片请用户确认 PRD；确认后再写入 `.ai/plan.md`（纯技术小改动可跳过 PRD 或写 `none`）
+     - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers`、`## Verify Commands` 与可选的 `## Live Verification Plan`；无需真机实测时写 `none`），并同步产出独立测试用例文件（默认 `.ai/live-verify-cases.md`，含 `## Required Human Inputs` 与带 `Surface:`/`Driver:` 的 `## Test Cases`）；已有既定 PRD 也可直接 `super-orch --from-prd <path>`
      - 执行 `super-orch --from-plan --spawn`
      - 通过 `orca terminal create` 在当前 Worktree 内新建托管终端 Tab "Super-Orch" 异步启动
      - Chat 瞬间返回（零超时），你可立刻切走干别的，或开多个 Worktree 并行跑别的 `/super-orch`
@@ -32,7 +33,12 @@
 [阶段 B：全自动确定性状态机 — Orca 托管终端 (Node.js Harness)]
   （每步原子落盘 `.ai/state.json` 支持断点续跑；实时回写 Orca 左侧边栏卡片进度）
 
-  Step 1  plan            校验 `.ai/plan.md`，记录基准 `baseCommit` 与 `startedDirty` 安全护栏
+  Stage 0 PRD             产品文档（`.ai/prd.md` → 发布 `docs/prd/YYYY-MM-DD-<slug>.md`，初版快照 `.ai/prd-initial.md`）
+                           ├─ `--task` 默认由 Neo 生成纯业务 `.ai/prd.md`，命中 `prd_gate` 时暂停 `needs_human`（`state.prdGateNeedsHuman` + Orca `🙋 [请确认产品文档]` + unread + BEL + 无焦点打开 `.ai/prd.md`），人工审阅/修改后 `--resume` 基于修订版 PRD 生成计划
+                           ├─ `--from-prd <path>` 校验并落盘 `.ai/prd.md` / `.ai/prd-initial.md`，位于 `prdDir` 内则终版原位回写，否则发布到 `docs/prd/`
+                           └─ `--from-plan` 自动探测已有 `.ai/prd.md` 并快照；`--prd-gate` 强制确认、`--no-prd-gate` 跳过、`--no-prd` 完全关闭（无 PRD 或 `none` 100% 向后兼容）
+
+  Step 1  plan            校验 `.ai/plan.md`，记录基准 `baseCommit` 与 `startedDirty` 安全护栏；有已确认 PRD 时由 `neoPlanFromPrd` 让计划与业务验收标准对齐
         │
   Step 2  refine          0ms 本地 Pre-flight 体检（补骨架、校验 Scope 路径、Verify 段与 Live Verification Plan：路径冲突/保留路径、独立用例文件与 `Required Human Inputs`、多驱动组合、`Affected Surfaces`/`Surface Exemptions` 覆盖矩阵、跨来源重复 `E2E-<n>` ID、Base Suite 越界与用例格式/占位符/凭据泄露、Scope→Android 端识别启发式）
           (最多 2 轮)     ├─ DeepSeek **只读**核查代码并输出结构化 JSON（问题带 ID/证据/默认建议/是否阻塞），同步核查 `## Live Verification Plan`、独立 `Test Cases File` 与 `Required Human Inputs` 的真实路由/控件标签/Activity/启动命令/断言/账号污染风险，并执行 Scope/改动面 → E2E 覆盖反向对账（0 覆盖且无豁免必须 `blocking: true`）
@@ -92,9 +98,10 @@
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]
   - Stage 7 PASS（含 audit_post_live / final_verify 闭环通过）后，若 `liveAutoPromote` 开启：确定性执行 5 道门禁自动晋升本次通过且带 `Promote:` 的用例与 `.ai/live-fixtures-staging/` 候选样本到 `.live-tests/`（`Promote: core` 高亮追加并附 `core-addition-review` 标记，不自动 commit，改动保留在工作区供最终 `git diff` 审核；`--no-live-promote` 可关闭）
+  - 启用 PRD 时在 `softResetToBase` 之前执行 `sync_prd` 终版反漂移校准：导出 base..工作区完整 diff 至 `.ai/prd-sync.diff`，由 DeepSeek 仅校准 `.ai/prd.md`（并追记 `## 6. 变更记录`）；受保护 `.ai`/`.live-tests` 文件自动还原计数，源码越界在可安全回滚时回滚到 pre-sync checkpoint 并继续、不可安全回滚时 fail-fast `non_retryable`，明文凭据/无效 PRD/普通 runner 异常则还原原 PRD 非致命继续
   - 默认执行 `git reset --soft <baseCommit>`，合并临时 `super-orch-wip` commits 留下干净工作区 diff
-  - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`
-  - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git；含 `.ai/` 下的独立 cases 文件，但**明确排除 `.ai/live-inputs.local.env` 与任何本地敏感输入文件**）
+  - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`；同时幂等发布产品文档到 `docs/prd/YYYY-MM-DD-<slug>.md`（与开发报告共用同一 `finalizeNow` 日期与 slug；`--from-prd` 位于 `prdDir` 内时原位回写），两份报告顶部通过单行幂等标记 `<!-- super-orch-prd-link -->` 互链到已发布 PRD（各自使用准确相对路径）
+  - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git；含 `.ai/prd.md`、`.ai/prd-initial.md` 与 `.ai/` 下的独立 cases 文件，但**明确排除 `.ai/live-inputs.local.env` 与任何本地敏感输入文件**）
   - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录、阶段 7 状态/驱动/用例/修复/增量审计摘要、选集层级、自动晋升资产沉淀计数与 coreAdditions 高亮、cases 文件路径、覆盖矩阵状态与输入门控/等待状态，仅键名/状态不含值），并在正式报告末尾自动追加确定性统计附录（含阶段 7 小计）
   - 归档自动纳入脱敏文本报告与响应文件（`e2e-report.md` / `live-fix-response.md` / `review-post-live.md` / `fix-post-live-response.md`），**绝不归档 `.ai/e2e-artifacts/` 原始截图目录**
   - 终端实时打印每条模型调用耗时与 Token，收尾打印中英文宽字符对齐的步骤明细 + 分模型汇总两张 Unicode 看板表
@@ -123,15 +130,16 @@
 
 ---
 
-## 三、文档与过程产物的三层管理
+## 三、文档与过程产物的四层管理
 
-为了做到**既不污染业务仓库、又不丢失决策上下文、还能沉淀高质量工程资产**，Super-Orch 将产出分为三层：
+为了做到**既不污染业务仓库、又不丢失决策上下文、还能沉淀高质量工程资产**，Super-Orch 将产出分为四层：
 
 | 层级 | 内容 | 位置 | 是否进 Git | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. 当前热态** | 正在执行的 `plan.md`、`review-*.md`、`*.diff`、`state.json`、`run.log` | `.ai/` | 否（自动写入 `.git/info/exclude`） | 供状态机流转与 `--resume` 断点续跑；新任务开始时自动清理旧热态防污染 |
-| **2. 过程归档** | 每次任务结束后的完整原始过程快照（自动排除超大 `*.diff`） | `.ai/archive/<YYYYMMDD-HHMM>-<slug>/` | 否 | 防止同一 Worktree 下次任务覆盖，保留完整原始审计/重规划轨迹 |
-| **3. 正式开发报告** | 将 `plan + review + Replan Log + diff` **提炼去噪**后的 5 节中文报告 | `docs/dev-reports/<YYYY-MM-DD>-<slug>.md`（默认自动输出） | **是**（随本次代码一起待审查提交） | 沉淀为正式文档、PR 描述或技术文章一手素材（可用 `--no-report-dir` 关闭或 `--report-dir` 改目录） |
+| **1. 当前热态** | 正在执行的 `prd.md`、`prd-initial.md`、`plan.md`、`review-*.md`、`*.diff`、`state.json`、`run.log` | `.ai/` | 否（自动写入 `.git/info/exclude`） | 供状态机流转与 `--resume` 断点续跑；新任务开始清理旧热态时默认保留 Stage A 写好的 `.ai/prd.md`（`--task` 新任务才清理） |
+| **2. 产品文档（PRD）** | 纯业务产品需求文档（6 节：背景目标/业务改动/业务规则/交互 UI/验收标准/变更记录），与工程计划、报告同源 | 热态 `.ai/prd.md` + 正式 `docs/prd/<YYYY-MM-DD>-<slug>.md`（默认自动输出；`prdDir` 可配；`--from-prd` 位于目录内时原位回写；`--no-prd-dir` 关闭发布） | **是**（正式 PRD 随代码待审查提交；`.ai/` 不入库） | 业务真源：Stage A/`--task` 事前确认，Refine/实现/审计/真实验收对照合规，Finalize `sync_prd` 终版反漂移校准，并与开发报告顶部互链 |
+| **3. 过程归档** | 每次任务结束后的完整原始过程快照（自动排除超大 `*.diff`） | `.ai/archive/<YYYYMMDD-HHMM>-<slug>/` | 否 | 防止同一 Worktree 下次任务覆盖，保留完整原始审计/重规划轨迹（含 `prd.md` 与 `prd-initial.md`） |
+| **4. 正式开发报告** | 将 `plan + review + Replan Log + diff` **提炼去噪**后的 5 节中文报告，顶部互链已发布 PRD | `docs/dev-reports/<YYYY-MM-DD>-<slug>.md`（默认自动输出） | **是**（随本次代码一起待审查提交） | 沉淀为正式文档、PR 描述或技术文章一手素材（可用 `--no-report-dir` 关闭或 `--report-dir` 改目录） |
 
 正式开发报告固定包含 5 个去噪章节：
 1. `## 1. 背景与目标`
@@ -225,8 +233,20 @@ super-orch --from-plan
 # 在当前 Orca Worktree 新开托管终端 Tab 异步运行（不阻塞当前终端/Chat）
 super-orch --from-plan --spawn
 
-# 一句话需求全自动（跳过人工对齐，由 Neo 先写 .ai/plan.md）
+# 一句话需求全自动（Neo 先生成纯业务 .ai/prd.md → prd_gate 人工确认 --resume → 基于 PRD 写 .ai/plan.md）
 super-orch --task "优化图片列表滚动时的内存抖动问题并补充单测"
+
+# 从已确认的产品文档启动（自动落盘 .ai/prd.md；源在 docs/prd/ 内则终版原位回写，目录外则发布到 docs/prd/）
+super-orch --from-prd docs/prd/2026-12-23-feature.md
+
+# 幂等生成纯业务 6 节 .ai/prd.md 模板（已有文件不覆盖）
+super-orch --init-prd
+
+# PRD 开关与门控：强制/关闭确认门控、改正式目录或关闭正式发布、完全关闭 PRD
+super-orch --from-plan --prd-gate
+super-orch --from-plan --no-prd-gate --prd-dir docs/product
+super-orch --from-plan --no-prd-dir
+super-orch --from-plan --no-prd
 
 # 中途因网络中断或校验熔断停机后，从 .ai/state.json 断点原位续跑（已完成步骤自动跳过）
 super-orch --resume
@@ -278,6 +298,7 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
   - `ABORT_TO_HUMAN` replan 归为 `needs_human`，解决阻塞后 `--resume` 可从当前未完成步骤继续；
   - `live_verify_gate`（前台/DeskDive 门控）：`--resume` 置 `liveVerifyGateApproved = true` 放行本次执行后复位；
   - `live_verify_env_blocked` / `live_verify_lock_busy` / `live_verify_coverage_gap`：保留 `passedCases` / `pendingCases` / `driversUsed` / `fallbackToDeskdive`，`--resume` 优先从被阻断/未执行用例继续（`coverage_gap` 需补齐用例/环境后重跑）并在 TTY 原地等待退出后兼容续跑；
+  - `prd_gate`（产品文档人工确认门控）：`--resume` 置 `prdGateApproved = true` 并清除 `prdGateNeedsHuman`，重新校验（可能已被人工手改甚至改为 `none` 的）`.ai/prd.md`，基于确认版 PRD 继续执行未完成的 `plan` 或 `refine`；
   - `input_gate`（pre-implement 人工输入门控）：`--resume` 清除 `inputGateNeedsHuman` 并重新读取 `.ai/live-inputs.local.env` 重检 readiness/Android 探测；通过后直接进入 implement，不重跑已完成的 refine；仍缺失则继续 `needs_human` 并更新缺失键名；
   - `live_verify_failed` / `live_triage_abort`：重置本轮 `fixRoundsRun = 0`（保留累计 `totalFixRoundsRun`）并清空 `passedCases` 强制复测；
   - `post_live_strict_audit_gate`：仿照 `strict_audit_gate` 移除 `audit_post_live`/`fix_post_live` 已完成标记并重置 `phase = "audit_post_live"`，捕获人工修改后重审。
@@ -291,7 +312,8 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
 - **单数据源（DeepSeek 只读 JSON → Harness 写入）**：DeepSeek 在 `refine-ask` 阶段完全只读，只返回结构化 JSON（`no_questions / question_count / blocking_count / questions[]`），由 Harness 确定性地分配不冲突 `Q<n>` ID、去重并写入 `## Open Questions (Q&A)`；同时保留旧版 `NO_QUESTIONS` 文本回退与 Q&A-only 越界恢复兜底。
 - **按 `mode` 区分力度 + Round 2 续接**：`--from-plan` 聚焦可执行性核验（路径/签名/调用方/校验命令），`--task` 做更全面的方案挑战；Round 2 优先续接 Round 1 的 `coderRefine` 会话并附带 `.ai/refine-plan.diff`。
 - **严格早锁与非阻塞自动默认**：早锁须满足真实 `Locked Plan`、就绪的 `Verify Commands`（兼容 `--no-verify` / `--verify` 与显式 `none`）、Q&A 无未解决顶层条目；若本轮仅含非阻塞建议（`blocking_count === 0`）且计划已就绪，自动标 `[AUTO-DEFAULT]` 并提前锁定跳过 Neo。
-- **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `super-orch --resume` 续跑。
+- **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`（PRD 启用时一并还原 `.ai/prd.md`）；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `super-orch --resume` 续跑。
+- **PRD 业务真源与需求合规审计**：preflight 在 `prdEnabled` 时校验必需章节（1/2/3/5 非空、4 节存在）、占位符与明文凭据并将不就绪项写入 notes 且作为 Refine 早锁/终锁条件；`refine-ask` 只读保护 `.ai/prd.md`，`refine-answer`/`replan` 允许 Neo 修订 PRD 细节并追记 `## 6. 变更记录`（核心规则/UI 实质变动须 `needs_human`）；锁定后 `.ai/prd.md` 纳入受保护文件快照，Coder 在 implement/verify-fix/self-review/fix_N/live_verify/live_fix/fix_post_live/report 的篡改自动还原并计入 `protectedAiRestoredCount`；Self-Review、Audit 1-3、Post-Live Audit 与 Live Verify 提示词注入需求合规审计与 PRD 交互验收预期。
 - **独立 Live Cases 文件契约与覆盖门禁**：`## Live Verification Plan` 保留环境/驱动/门控/Base Suite/Target & Preconditions/Test Data Scope 元信息，并通过 `Test Cases File:` 指向仓库内相对路径（默认 `.ai/live-verify-cases.md`；显式 `liveCasesFile` 与 plan 冲突/绝对路径/越界/命中 harness 保留路径/指向目录均阻塞；非 `.ai/` 自定义路径在 `refine-answer` 与 `live_triage` 通过 git-guard `extraExcludes` 放行，并在 WIP checkpoint 中排除）。独立 cases 文件包含机器可读 `## Required Human Inputs`（`env: KEY (required|optional, secret|plain) — 说明`；`manual: task-id (required|optional) — 说明`，归一化为 `ACK_<UPPER_SNAKE_ID>=1`）与 `## Test Cases`（每条 `E2E-<n>` 声明 `Surface: backend|web|desktop|android` 与可选 `Driver:`，保留 Steps/Assert/Expected/Teardown）；Base Suite 与旧内联 `## Test Cases` 继续兼容并共同计入 `validCaseCount`，跨内联/cases 文件/Base Suite 的重复 `E2E-<n>` ID 阻塞。`Drivers` 表示多端**组合**（如 `orca-browser, adb`）而非优先级链；每个 `Affected Surfaces` 至少 1 条 valid E2E（Driver 与 Surface 兼容：backend/web→orca-browser|playwright、desktop→orca-computer|deskdive、android→adb）或带非空理由的 `Surface Exemptions`；Scope 路径启发式识别 Android（`.java/.kt/.kts/.gradle/AndroidManifest.xml/res/` 或 `android/` 等）却无 android 覆盖/豁免时 preflight 阻塞。cases 文件同样执行凭据泄露扫描且不回显命中值。
 - **pre-implement 输入门控**：refine 锁定后、Stage 3 implement 前独立执行；首次缺失时自动生成 `.ai/live-inputs.local.env` 模板（含 `KEY=` 与 `ACK_<ID>=`；已有文件绝不覆盖/改写/清空）。解析支持 `KEY=VALUE`、`#` 注释、`export` 与可选单/双引号且不做 shell 展开；统一以 `mergeLiveEnv(process.env, fileEnv)` 合并（OS 非空环境变量严格优先于本地文件）；required env 缺失/空/占位符（`<...>`/`TODO`/`TBD`/`CHANGEME`/`xxx` 等）或 required manual ACK 非 truthy（`1/true/yes/on`）视为未就绪；Android/adb 场景同步探测目标 `adb_serial`/任一在线 device。未就绪保存 `status=needs_human`、`inputGateNeedsHuman`（仅键名/状态/文件路径，无值）、发 Orca `🙋 [等待输入]` comment + unread + 终端 BEL，并提示 `.ai/live-inputs.local.env` 路径与缺失键；`--resume` 重检通过后直接进入实现。
 - **敏感 env 注入与脱敏边界**：仅 Stage 7 的 `live_verify`（含 `final_verify`）与 `live_fix` 通过 `callOpencode` 向子进程注入 4 级合并本地 env（OS > `.ai/live-inputs.local.env` > 当前 Worktree `.live-tests/local/profiles.local.env` > 主仓库 `.live-tests/local/profiles.local.env`）以及解析后的 `LIVE_ASSET_ROOT_<ROOT>`/`root.env`/`LIVE_FIXTURE_<ID>` 路径（每次重试透传）；`live_triage`、`audit_post_live`、`fix_post_live`、`generate_report` 及 Stage 1–6 从不注入本地 env。`runOpencode` 支持 `extraEnv`、`redactValues` 与可注入 `spawnFn`，并在写入 `logger.raw`、activity reporter 文本/工具入参、错误消息及返回 `text`/`errors` 前按长度降序将非空敏感值（排除短于 4 字符与纯 ACK 布尔值）确定性替换为 `[REDACTED]`；pipeline 同步脱敏 state/summary/Orca 通知/`e2e-report.md`。`.ai/live-inputs.local.env`、`.live-tests/local/` 及任何 `*.local.env` / `*.local.json` 私有文件永不归档、不被 stale 清理或 rollback 删除。
@@ -400,6 +422,9 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
   "diffExcludes": [],
   "verify": ["npm run typecheck", "npm test"],
   "reportDir": "docs/dev-reports",
+  "prd": true,
+  "prdDir": "docs/prd",
+  "prdGate": "auto",
   "report": true,
   "archive": true,
   "keepWip": false
@@ -410,12 +435,17 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--from-plan` | - | 从已有 `.ai/plan.md` 启动全自动闭环 |
-| `--task "<text>"` | - | 从一句话需求启动（Neo 自动先写 `.ai/plan.md`） |
+| `--from-plan` | - | 从已有 `.ai/plan.md` 启动全自动闭环（自动探测已有 `.ai/prd.md`） |
+| `--from-prd <path>` | - | 从已有产品文档（PRD）启动（与 `--from-plan`/`--task` 互斥；支持 `--spawn`） |
+| `--task "<text>"` | - | 从一句话需求启动（Neo 先生成纯业务 `.ai/prd.md` → `prd_gate` 确认 → `.ai/plan.md`） |
+| `--init-prd` | - | 幂等生成纯业务 6 节 `.ai/prd.md` 模板（已有文件不覆盖） |
+| `--prd-dir <dir>` / `--no-prd-dir` | `docs/prd` | 正式 PRD 发布目录；`--no-prd-dir` 跳过发布正式 PRD |
+| `--prd-gate` / `--no-prd-gate` | `auto` | `auto`（`--task` 触发确认门控，`--from-plan`/`--from-prd` 跳过）/ 强制 / `never` |
+| `--no-prd` | `false` | 完全关闭 PRD 生成、门控、保护、终版校准与发布（保持 100% 向后兼容） |
 | `--resume` | - | 从 `.ai/state.json` 断点续跑（默认恢复保存的完整运行配置，CLI 显式覆盖） |
 | `--ignore-saved-config` | `false` | `--resume` 时忽略 `state.config` 快照，按 `.ai/flow.json` / 默认值 / CLI 重新解析配置 |
 | `--force` | `false` | 允许对已完成（`completed`）的运行执行幂等收尾重跑（不重复发布报告/归档） |
-| `--status` | - | 输出当前进度 JSON（含最近 10 条 `errorHistory`、cases 文件路径/覆盖矩阵、输入门控与 Stage 7 原地等待状态及缺失键名）与已跑步骤/分模型耗时 Token 看板 |
+| `--status` | - | 输出当前进度 JSON（含最近 10 条 `errorHistory`、`prdEnabled`/`prdSourcePath`/`prdGateNeedsHuman`/`prdGateApproved`/`publishedPrd`、cases 文件路径/覆盖矩阵、输入门控与 Stage 7 原地等待状态及缺失键名）与已跑步骤/分模型耗时 Token 看板 |
 | `--stats` | - | 扫描 `.ai/archive/*/state.json` 汇总历次任务分模型耗时与 Token |
 | `--spawn` | `false` | 通过 `orca terminal create` 在当前 Worktree 开托管终端异步运行 |
 | `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |
@@ -463,6 +493,7 @@ super-orch/
 ├── src/
 │   ├── pipeline.mjs          # 7 阶段确定性状态机 + Bounded Replan + Stage 7 Live Verify + 收尾归档
 │   ├── live-verify.mjs       # Live Verification Plan 解析/Pre-flight、确定性护栏、环境探测、资源锁与 fail-closed 结果校验
+│   ├── prd.mjs               # 纯业务 PRD 模板/校验、--from-prd 解析落盘、prd_gate 策略、发布与报告互链
 │   ├── config.mjs            # 默认值 + .ai/flow.json + CLI 合并
 │   ├── live-assets.mjs       # .live-tests/ 资产库脚手架、frontmatter/glob/4 级 env 与外部资源根、选集红线、5 道门禁自动晋升
 │   ├── state.mjs             # 原子状态持久化、本地时区流式日志、.git/info/exclude 注入

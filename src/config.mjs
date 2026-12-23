@@ -40,6 +40,9 @@ export const DEFAULT_CONFIG = {
   report: true,
   archive: true,
   reportDir: 'docs/dev-reports',
+  prd: true,
+  prdDir: 'docs/prd',
+  prdGate: 'auto',
   slug: null,
   verbose: false,
 };
@@ -194,6 +197,20 @@ export function resolveConfig(cwd, cliOverrides = {}) {
     Number.isFinite(waitTimeoutNumber) && waitTimeoutNumber >= 0
       ? Math.trunc(waitTimeoutNumber)
       : DEFAULT_CONFIG.liveHumanWaitTimeoutMs;
+
+  merged.prd = normalizeDefaultTrueBool(merged.prd);
+  const normalizedPrdGate = String(merged.prdGate ?? DEFAULT_CONFIG.prdGate).trim().toLowerCase();
+  merged.prdGate = ['auto', 'always', 'never'].includes(normalizedPrdGate)
+    ? normalizedPrdGate
+    : DEFAULT_CONFIG.prdGate;
+  if (merged.prdDir === null) {
+    merged.prdDir = null;
+  } else if (typeof merged.prdDir === 'string') {
+    const trimmedPrdDir = merged.prdDir.trim();
+    merged.prdDir = trimmedPrdDir || null;
+  } else {
+    merged.prdDir = DEFAULT_CONFIG.prdDir;
+  }
 
   return merged;
 }

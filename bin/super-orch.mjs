@@ -11,7 +11,8 @@ import {
   releaseRunLock,
   saveState,
 } from '../src/state.mjs';
-import { LIVE_CASES_TEMPLATE, PLAN_TEMPLATE, PROMPTS } from '../src/prompts.mjs';
+import { LIVE_CASES_TEMPLATE, PLAN_TEMPLATE, PRD_TEMPLATE, PROMPTS } from '../src/prompts.mjs';
+import { resolvePrdSourcePath } from '../src/prd.mjs';
 import { createOrcaClient, stripStatusPrefix } from '../src/runners/orca.mjs';
 import { runAgyInteractive, runAgyPrint } from '../src/runners/agy.mjs';
 import { runOpencode } from '../src/runners/opencode.mjs';
@@ -35,11 +36,13 @@ function parseArgs(argv) {
   const opts = {
     help: false,
     fromPlan: false,
+    fromPrd: null,
     resume: false,
     force: false,
     ignoreSavedConfig: false,
     spawn: false,
     initPlan: false,
+    initPrd: false,
     initLive: false,
     status: false,
     stats: false,
@@ -75,6 +78,9 @@ function parseArgs(argv) {
     report: undefined,
     archive: undefined,
     reportDir: undefined,
+    prd: undefined,
+    prdDir: undefined,
+    prdGate: undefined,
     slug: undefined,
     verbose: undefined,
     title: 'Super-Orch',
@@ -85,11 +91,16 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') opts.help = true;
     else if (arg === '--from-plan') opts.fromPlan = true;
+    else if (arg === '--from-prd') {
+      if (!argv[i + 1]) throw new Error('Missing value for --from-prd <path>');
+      opts.fromPrd = argv[++i];
+    }
     else if (arg === '--resume') opts.resume = true;
     else if (arg === '--force') opts.force = true;
     else if (arg === '--ignore-saved-config') opts.ignoreSavedConfig = true;
     else if (arg === '--spawn') opts.spawn = true;
     else if (arg === '--init-plan') opts.initPlan = true;
+    else if (arg === '--init-prd') opts.initPrd = true;
     else if (arg === '--init-live') opts.initLive = true;
     else if (arg === '--status') opts.status = true;
     else if (arg === '--stats') opts.stats = true;
@@ -109,6 +120,11 @@ function parseArgs(argv) {
     else if (arg === '--no-report') opts.report = false;
     else if (arg === '--no-archive') opts.archive = false;
     else if (arg === '--no-report-dir') opts.reportDir = null;
+    else if (arg === '--prd-dir' && argv[i + 1]) opts.prdDir = argv[++i];
+    else if (arg === '--no-prd-dir') opts.prdDir = null;
+    else if (arg === '--no-prd') opts.prd = false;
+    else if (arg === '--prd-gate') opts.prdGate = 'always';
+    else if (arg === '--no-prd-gate') opts.prdGate = 'never';
     else if (arg === '--no-replan') opts.maxReplans = 0;
     else if (arg === '--verbose' || arg === '-v') opts.verbose = true;
     else if (arg === '--task' && argv[i + 1]) opts.task = argv[++i];
@@ -160,6 +176,12 @@ function parseArgs(argv) {
   if (!opts.task && positionals.length > 0) {
     opts.task = positionals.join(' ');
   }
+  if (opts.fromPrd && (opts.fromPlan || opts.task)) {
+    throw new Error('--from-prd cannot be combined with --from-plan or --task.');
+  }
+  if (opts.fromPrd && opts.prd === false) {
+    throw new Error('Cannot run --from-prd: --from-prd cannot be combined with --no-prd.');
+  }
   return opts;
 }
 
@@ -170,10 +192,12 @@ Super-Orch - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for O
 USAGE
   super-orch                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
   super-orch --from-plan            Run full autonomous loop starting from existing .ai/plan.md
-  super-orch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
+  super-orch --from-prd <path>      Run full autonomous loop from an existing product document (PRD)
+  super-orch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/prd.md -> gate -> .ai/plan.md)
   super-orch --resume               Resume from last .ai/state.json checkpoint (restores saved run config)
   super-orch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
   super-orch --init-plan            Scaffold a standard .ai/plan.md + .ai/live-verify-cases.md template
+  super-orch --init-prd             Idempotently scaffold a pure-business .ai/prd.md template
   super-orch --init-live            Idempotently scaffold project-level .live-tests/ asset repository
   super-orch --status               Show current .ai/state.json progress and live step/token stats
   super-orch --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
@@ -216,7 +240,12 @@ OPTIONS
   --ignore-saved-config           On --resume, ignore saved state.config and re-resolve from flow.json/defaults/CLI
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
   --no-report-dir                 Skip writing distilled report into formal docs dir
-  --slug <name>                   Custom slug for archive folder and report filename
+  --prd-dir <dir>                 Formal PRD docs dir (default: docs/prd)
+  --no-prd-dir                    Skip publishing the formal PRD file into docs/prd
+  --no-prd                        Disable PRD generation, gate, protection, sync and publishing
+  --prd-gate                      Always pause for human confirmation of .ai/prd.md before Plan/Refine
+  --no-prd-gate                   Never pause for PRD confirmation (auto policy: --task triggers gate)
+  --slug <name>                   Custom slug for archive folder, report and PRD filenames
   --no-report                     Skip generating distilled .ai/report.md
   --no-archive                    Skip archiving artifacts under .ai/archive/
   --verbose, -v                   Print every individual read/edit/shell tool call without collapsing
@@ -265,6 +294,21 @@ async function main() {
     console.log(
       `Live tests scaffold ready at ${scaffold.liveTestsDir} (created=${scaffold.createdCount}, skipped=${scaffold.skippedCount}).`,
     );
+    return;
+  }
+
+  if (opts.initPrd) {
+    const initConfig = resolveConfig(cwd, {
+      ...(opts.liveTestsDir !== undefined ? { liveTestsDir: opts.liveTestsDir } : {}),
+    });
+    ensureAiDir(cwd, { liveTestsDir: initConfig.liveTestsDir });
+    const prdPath = path.join(cwd, '.ai', 'prd.md');
+    if (fs.existsSync(prdPath)) {
+      console.log(`.ai/prd.md already exists at ${prdPath}`);
+    } else {
+      fs.writeFileSync(prdPath, PRD_TEMPLATE, 'utf8');
+      console.log(`Created ${prdPath}`);
+    }
     return;
   }
 
@@ -415,6 +459,11 @@ async function main() {
           replanCount: state.replanCount || 0,
           checkpoints: state.checkpoints || null,
           refineNeedsHuman: state.refineNeedsHuman || null,
+          prdEnabled: Boolean(state.prdEnabled),
+          prdSourcePath: state.prdSourcePath || null,
+          prdGateNeedsHuman: state.prdGateNeedsHuman || null,
+          prdGateApproved: Boolean(state.prdGateApproved),
+          publishedPrd: state.publishedPrd || null,
           inputGateNeedsHuman: statusInputGate,
           inputsFile: '.ai/live-inputs.local.env',
           auditNeedsHuman: state.auditNeedsHuman || null,
@@ -485,6 +534,9 @@ async function main() {
     report: opts.report,
     archive: opts.archive,
     reportDir: opts.reportDir,
+    prd: opts.prd,
+    prdDir: opts.prdDir,
+    prdGate: opts.prdGate,
     slug: opts.slug,
     verbose: opts.verbose,
   };
@@ -501,6 +553,14 @@ async function main() {
       : resolveConfig(cwd, cliOverrides);
   } else {
     config = resolveConfig(cwd, cliOverrides);
+  }
+
+  if (opts.fromPrd) {
+    try {
+      resolvePrdSourcePath(cwd, opts.fromPrd, { prdDir: config.prdDir });
+    } catch (err) {
+      throw new Error(`Cannot run --from-prd: ${err.message}`);
+    }
   }
 
   // Spawn inside a managed Orca terminal tab in the active worktree (instant return, zero GUI timeout)
@@ -585,7 +645,15 @@ async function main() {
     }
   }
 
-  const modeLabel = opts.resume ? 'resume' : opts.fromPlan ? 'from-plan' : opts.task ? 'task' : 'interactive';
+  const modeLabel = opts.resume
+    ? 'resume'
+    : opts.fromPrd
+      ? 'from-prd'
+      : opts.fromPlan
+        ? 'from-plan'
+        : opts.task
+          ? 'task'
+          : 'interactive';
   const lock = acquireRunLock(cwd, { mode: modeLabel, liveTestsDir: config.liveTestsDir });
   lockHeld = true;
   if (lock.stale) {
@@ -597,6 +665,8 @@ async function main() {
     let mode = 'from-plan';
     if (opts.resume) {
       mode = 'resume';
+    } else if (opts.fromPrd) {
+      mode = 'from-prd';
     } else if (opts.fromPlan) {
       const planPath = path.join(cwd, '.ai', 'plan.md');
       if (!fs.existsSync(planPath)) {
@@ -618,7 +688,7 @@ async function main() {
 
       await runAgyInteractive({
         cwd,
-        initialPrompt: PROMPTS.interactiveGrill(''),
+        initialPrompt: PROMPTS.interactiveGrill('', { prdEnabled: config.prd !== false }),
         model: config.neoModel,
       });
 
@@ -637,6 +707,7 @@ async function main() {
       config,
       mode,
       task: opts.task,
+      prdSourcePath: opts.fromPrd || undefined,
       resume: opts.resume,
       force: opts.force,
       deps: {

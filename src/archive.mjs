@@ -6,6 +6,8 @@ import { extractMarkdownSection } from './verify.mjs';
 const ARCHIVE_FILES = [
   'task.md',
   'plan.md',
+  'prd.md',
+  'prd-initial.md',
   'self-review.md',
   'review-1.md',
   'review-2.md',
@@ -114,7 +116,7 @@ function formatLocalTimestamp(date = new Date()) {
   };
 }
 
-function pickUniquePath(basePath, isDir = false) {
+export function pickUniquePath(basePath, isDir = false) {
   if (!fs.existsSync(basePath)) return basePath;
   const ext = isDir ? '' : path.extname(basePath);
   const stem = isDir ? basePath : basePath.slice(0, basePath.length - ext.length);
@@ -125,10 +127,19 @@ function pickUniquePath(basePath, isDir = false) {
   return `${stem}-${Date.now()}${ext}`;
 }
 
-export function cleanStaleRunArtifacts(cwd) {
+export function cleanStaleRunArtifacts(cwd, { cleanPrd = false, preservePaths = [] } = {}) {
   const aiDir = path.join(cwd, '.ai');
   if (!fs.existsSync(aiDir)) return;
+  const preserved = new Set(
+    (Array.isArray(preservePaths) ? preservePaths : [])
+      .map((p) => String(p || '').trim())
+      .filter(Boolean)
+      .map((p) => path.resolve(cwd, p)),
+  );
   const staleFiles = [
+    'prd-initial.md',
+    'prd-sync.diff',
+    ...(cleanPrd ? ['prd.md'] : []),
     'self-review.md',
     'review-1.md',
     'review-2.md',
@@ -159,6 +170,7 @@ export function cleanStaleRunArtifacts(cwd) {
     // Never clean local human input files (for example .ai/live-inputs.local.env).
     if (isExcludedLocalInputFile(name)) continue;
     const full = path.join(aiDir, name);
+    if (preserved.has(path.resolve(full))) continue;
     if (fs.existsSync(full)) {
       try {
         fs.unlinkSync(full);

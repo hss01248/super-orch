@@ -31,6 +31,7 @@ import {
 } from './live-assets.mjs';
 import {
   acquireResourceLocks,
+  detectSecretWarnings,
   detectSurfacesFromScope,
   enforceLiveCasesOnlyEdit,
   enforceLiveVerifyPlanOnlyEdit,
@@ -70,6 +71,19 @@ import {
   deriveTaskSlug,
   publishFormalReport,
 } from './archive.mjs';
+import {
+  DEFAULT_PRD_DIR,
+  DEFAULT_PRD_FILE,
+  DEFAULT_PRD_INITIAL_FILE,
+  inspectPrdDocument,
+  isPrdReady,
+  loadAndStageFromPrd,
+  prependPrdLinkToReport,
+  publishFormalPrd,
+  resolvePrdSourcePath,
+  shouldTriggerPrdGate,
+  snapshotInitialPrdIfMissing,
+} from './prd.mjs';
 import { createTypedError, isInvalidSessionError, withSmartRetry } from './retry.mjs';
 import { stripStatusPrefix } from './runners/orca.mjs';
 import {
@@ -1326,13 +1340,27 @@ function findMissingScopePaths(cwd, planText) {
 /**
  * Zero-cost local pre-flight check run right before Stage 2 refine.
  */
-export function preflightPlan(cwd, planText, config = null, { probeLiveEnv = null } = {}) {
+export function preflightPlan(
+  cwd,
+  planText,
+  config = null,
+  { probeLiveEnv = null, prdEnabled = null } = {},
+) {
   const skeleton = ensurePlanSkeleton(planText);
   const missingFiles = findMissingScopePaths(cwd, skeleton.plan);
   const verifyReady = isVerifyReady(skeleton.plan, config);
   const lockedPlanReady = hasRealLockedPlan(skeleton.plan);
   const liveVerifyInfo = inspectLiveVerificationPlan(skeleton.plan, { cwd, config });
   const liveVerifyReady = isLiveVerifyPlanReady(skeleton.plan, { cwd, config });
+  const prdPath = path.resolve(cwd, DEFAULT_PRD_FILE);
+  const prdFileExists = fs.existsSync(prdPath) && fs.statSync(prdPath).isFile();
+  const prdRawText = prdFileExists ? fs.readFileSync(prdPath, 'utf8') : '';
+  const resolvedPrdEnabled =
+    typeof prdEnabled === 'boolean'
+      ? prdEnabled
+      : config?.prd !== false && prdFileExists && inspectPrdDocument(prdRawText).enabled;
+  const prdInfo = resolvedPrdEnabled ? inspectPrdDocument(prdRawText) : null;
+  const prdReady = !resolvedPrdEnabled || (prdFileExists && Boolean(prdInfo?.ready));
   const notes = [];
   if (missingFiles.length > 0) {
     notes.push(`Scope references possibly missing file(s): ${missingFiles.slice(0, 6).join(', ')}`);
@@ -1342,6 +1370,21 @@ export function preflightPlan(cwd, planText, config = null, { probeLiveEnv = nul
   }
   if (!lockedPlanReady) {
     notes.push('Locked Plan section is empty or still contains placeholders');
+  }
+  if (resolvedPrdEnabled && !prdReady) {
+    if (!prdFileExists) {
+      notes.push(`PRD file ${DEFAULT_PRD_FILE} is missing while PRD tracking is enabled`);
+    } else {
+      if ((prdInfo?.missingSections || []).length > 0) {
+        notes.push(`PRD missing required section(s): ${prdInfo.missingSections.join(', ')}`);
+      }
+      if (prdInfo?.hasPlaceholder) {
+        notes.push('PRD contains unresolved placeholders ([TODO]/[TBD]/[OPEN]/[UNRESOLVED]/[PENDING])');
+      }
+      if ((prdInfo?.secretWarnings || []).length > 0) {
+        notes.push(`PRD secret warnings: ${prdInfo.secretWarnings.join('; ')}`);
+      }
+    }
   }
   if (!liveVerifyReady) {
     notes.push(...formatLiveVerifyPreflightNotes(liveVerifyInfo));
@@ -1393,6 +1436,9 @@ export function preflightPlan(cwd, planText, config = null, { probeLiveEnv = nul
     lockedPlanReady,
     liveVerifyReady,
     liveVerifyInfo,
+    prdEnabled: resolvedPrdEnabled,
+    prdReady,
+    prdInfo,
     androidProbe,
     notes,
   };
@@ -1648,6 +1694,14 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
           `warnings=${(promoteSummary.warnings || []).length}`,
         ].join(', ')
     : 'none';
+  const prdGateStatus = state.prdGateNeedsHuman
+    ? 'needs_human'
+    : state.prdGateApproved
+      ? 'approved'
+      : state.prdEnabled
+        ? 'not_required'
+        : 'n/a';
+  const prdSummaryText = `enabled=${Boolean(state.prdEnabled)}, source=${state.prdSourcePath || 'none'}, gate=${prdGateStatus} (${state.config?.prdGate || 'auto'}), published=${state.publishedPrd?.displayPath || 'none'}`;
   const lines = [
     '# Super-Orch Run Summary',
     '',
@@ -1685,6 +1739,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
             .join(', ') || 'unresolved refine state'
         : 'none'
     }`,
+    `- **PRD**: ${prdSummaryText}`,
     `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
     `- **Live Verify Status**: ${state.liveVerifyStatus || 'n/a'}${state.liveVerifyMetrics ? ` (attempts=${state.liveVerifyMetrics.attemptCount ?? 0}, passedCases=${state.liveVerifyMetrics.passedCaseCount ?? 0}, failedCases=${state.liveVerifyMetrics.failedCaseCount ?? 0}, pendingCases=${state.liveVerifyMetrics.pendingCaseCount ?? 0}, fixRounds=${state.liveVerifyMetrics.totalFixRoundsRun ?? 0}, triage=${state.liveVerifyMetrics.triageCount ?? 0}, liveFixMadeChanges=${Boolean(state.liveVerifyMetrics.liveFixMadeChanges)}, postLiveAudit=${state.liveVerifyMetrics.postLiveAuditVerdict || (state.liveVerifyMetrics.postLiveAuditRan ? 'ran' : 'n/a')}, fixPostLive=${Boolean(state.liveVerifyMetrics.fixPostLiveRan)}, fallbackToDeskdive=${Boolean(state.liveVerifyMetrics.fallbackToDeskdive)})` : ''}`,
     `- **Live Verify Drivers**: ${Array.isArray(state.liveVerifyMetrics?.driversUsed) && state.liveVerifyMetrics.driversUsed.length > 0 ? state.liveVerifyMetrics.driversUsed.join(', ') : (state.liveVerifyProgress?.driversUsed?.length ? state.liveVerifyProgress.driversUsed.join(', ') : 'n/a')}`,
@@ -1756,6 +1811,11 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
       if (info.locked != null) extra.push(`locked=${info.locked}`);
       if (info.actualOpenCount != null) extra.push(`open=${info.actualOpenCount}`);
       if (info.skipped) extra.push(`skipped: ${info.reason || 'n/a'}`);
+      if (info.skippedReason) extra.push(`skippedReason=${info.skippedReason}`);
+      if (info.sourceGuardRestored) extra.push('sourceGuardRestored');
+      if (info.inPlace) extra.push('inPlace');
+      if (info.changed === true) extra.push('changed');
+      if (info.changed === false && !info.skippedReason) extra.push('unchanged');
       if (info.status) extra.push(`status=${info.status}`);
       if (info.lastStatus && !info.status) extra.push(`status=${info.lastStatus}`);
       if (Array.isArray(info.driversUsed) && info.driversUsed.length > 0) {
@@ -1794,6 +1854,10 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
     '',
     '## Key Artifacts',
     '- Plan: `.ai/plan.md`',
+    ...(fs.existsSync(path.join(cwd, '.ai', 'prd.md')) ? ['- Product Documentation (PRD): `.ai/prd.md`'] : []),
+    ...(state.publishedPrd?.displayPath
+      ? [`- Published Product Documentation: \`${state.publishedPrd.displayPath}\``]
+      : []),
     `- Live Verify Cases: \`${state.liveVerifyCasesFile || state.config?.liveCasesFile || '.ai/live-verify-cases.md'}\``,
     ...(fs.existsSync(path.join(cwd, '.ai', 'report.md')) ? ['- Distilled Report: `.ai/report.md`'] : []),
     ...(state.formalReportPath ? [`- Formal Report: \`${state.formalReportPath}\``] : []),
@@ -1841,6 +1905,7 @@ export async function runPipeline({
   config,
   mode = 'from-plan',
   task = '',
+  prdSourcePath = null,
   resume = false,
   force = false,
   deps,
@@ -1850,6 +1915,23 @@ export async function runPipeline({
 
   const planPath = path.join(cwd, '.ai', 'plan.md');
   const taskPath = path.join(cwd, '.ai', 'task.md');
+  const prdPath = path.resolve(cwd, DEFAULT_PRD_FILE);
+  const prdInitialPath = path.resolve(cwd, DEFAULT_PRD_INITIAL_FILE);
+  const prdFileExists = () => {
+    try {
+      return fs.existsSync(prdPath) && fs.statSync(prdPath).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const isPrdFileReady = () => {
+    if (!prdFileExists()) return false;
+    try {
+      return isPrdReady(fs.readFileSync(prdPath, 'utf8'));
+    } catch {
+      return false;
+    }
+  };
   let currentRedactionValues = [];
   const getPlanText = () => (fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '');
   const collectRedactionValues = (fileEnv, requiredInputs, mergedEnv) => {
@@ -1983,6 +2065,7 @@ export async function runPipeline({
   };
 
   let state;
+  let resumedPrdGate = false;
   if (resume) {
     state = loadState(cwd);
     if (!state) {
@@ -2032,6 +2115,30 @@ export async function runPipeline({
       ...state.reviewMetrics,
     };
     state.refineNeedsHuman = null;
+    state.prdEnabled = Boolean(state.prdEnabled);
+    state.prdSourcePath =
+      typeof state.prdSourcePath === 'string' && state.prdSourcePath.trim() ? state.prdSourcePath : null;
+    state.prdSourceInsidePrdDir = Boolean(state.prdSourceInsidePrdDir);
+    state.prdGateNeedsHuman =
+      state.prdGateNeedsHuman && typeof state.prdGateNeedsHuman === 'object' ? state.prdGateNeedsHuman : null;
+    state.prdGateApproved = Boolean(state.prdGateApproved);
+    state.publishedPrd =
+      state.publishedPrd && typeof state.publishedPrd === 'object' ? state.publishedPrd : null;
+    if (state.prdGateNeedsHuman) {
+      resumedPrdGate = true;
+      state.prdGateApproved = true;
+      state.prdGateNeedsHuman = null;
+      if (prdFileExists()) {
+        const refreshedPrd = inspectPrdDocument(fs.readFileSync(prdPath, 'utf8'));
+        state.prdEnabled = config?.prd !== false && refreshedPrd.enabled;
+        if (state.prdEnabled) snapshotInitialPrdIfMissing(cwd);
+      } else {
+        state.prdEnabled = false;
+      }
+      logger.info(
+        `[resume] Product documentation gate approved — reloaded ${DEFAULT_PRD_FILE} (enabled=${state.prdEnabled}).`,
+      );
+    }
     state.inputGateNeedsHuman =
       state.inputGateNeedsHuman && typeof state.inputGateNeedsHuman === 'object'
         ? state.inputGateNeedsHuman
@@ -2191,7 +2298,18 @@ export async function runPipeline({
       logger.info('[resume] Using saved run config (no changes).');
     }
   } else {
-    cleanStaleRunArtifacts(cwd);
+    const prdStageDir = config?.prdDir === undefined ? DEFAULT_PRD_DIR : config.prdDir;
+    let fromPrdResolution = null;
+    if (mode === 'from-prd') {
+      if (!prdSourcePath) {
+        throw new Error('Cannot run --from-prd: missing PRD source path.');
+      }
+      fromPrdResolution = resolvePrdSourcePath(cwd, prdSourcePath, { prdDir: prdStageDir });
+    }
+    cleanStaleRunArtifacts(cwd, {
+      cleanPrd: mode === 'task',
+      preservePaths: fromPrdResolution ? [fromPrdResolution.sourceAbsPath] : [],
+    });
     const baseCommit = git.isGitRepo(cwd) ? git.getHeadCommit(cwd) : null;
     const startedDirty = git.isGitRepo(cwd)
       ? git.hasWorkingChanges(cwd, { extraExcludes: getLocalLiveExcludes() })
@@ -2199,6 +2317,15 @@ export async function runPipeline({
     state = createInitialState(config, { task, mode, baseCommit, startedDirty });
     if (task) {
       fs.writeFileSync(taskPath, `${task}\n`, 'utf8');
+    }
+    if (mode === 'from-prd') {
+      const stagedPrd = loadAndStageFromPrd(cwd, prdSourcePath, { prdDir: prdStageDir });
+      state.prdSourcePath = stagedPrd.sourcePath;
+      state.prdSourceInsidePrdDir = Boolean(stagedPrd.insidePrdDir);
+      state.prdEnabled = config?.prd !== false && inspectPrdDocument(stagedPrd.text).enabled;
+      logger.info(
+        `[prd] Staged PRD from ${stagedPrd.sourcePath}${stagedPrd.insidePrdDir ? ' (source inside prdDir; final PRD will be updated in place)' : ''}.`,
+      );
     }
     saveState(cwd, state);
   }
@@ -2671,6 +2798,8 @@ export async function runPipeline({
             attempt,
             durationSec,
             usage: res?.usage,
+            requestCount: res?.requestCount ?? null,
+            toolCount: res?.toolCount ?? null,
             ok: true,
           });
           if (logger) logger.ok(formatCallSummary(recorded));
@@ -2685,6 +2814,8 @@ export async function runPipeline({
             attempt,
             durationSec: (Date.now() - attemptStartedAt) / 1000,
             usage: null,
+            requestCount: err?.requestCount ?? null,
+            toolCount: err?.toolCount ?? null,
             ok: false,
             error: err?.message,
           });
@@ -2818,6 +2949,8 @@ export async function runPipeline({
             attempt,
             durationSec,
             usage: res?.usage,
+            requestCount: res?.requestCount ?? null,
+            toolCount: res?.toolCount ?? null,
             ok: true,
           });
           if (logger) logger.ok(formatCallSummary(recorded));
@@ -2832,6 +2965,8 @@ export async function runPipeline({
             attempt,
             durationSec: (Date.now() - attemptStartedAt) / 1000,
             usage: null,
+            requestCount: err?.requestCount ?? null,
+            toolCount: err?.toolCount ?? null,
             ok: false,
             error: redactCallText(err?.message),
           });
@@ -2916,28 +3051,53 @@ export async function runPipeline({
 
     const canRollback = Boolean(canSafeRollback && rollbackRef && git.isGitRepo(cwd));
     const beforeReplanPlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : null;
+    const beforeReplanPrdExists = prdFileExists();
+    const beforeReplanPrd = beforeReplanPrdExists ? fs.readFileSync(prdPath, 'utf8') : null;
+    const restoreReplanDocs = () => {
+      try {
+        if (beforeReplanPlan !== null && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeReplanPlan) {
+          fs.writeFileSync(planPath, beforeReplanPlan, 'utf8');
+          logger.warn(`[replan_${nextReplanNum}] Restored .ai/plan.md to pre-replan snapshot before halting.`);
+        }
+        if (beforeReplanPrd !== null) {
+          if (!fs.existsSync(prdPath) || fs.readFileSync(prdPath, 'utf8') !== beforeReplanPrd) {
+            fs.writeFileSync(prdPath, beforeReplanPrd, 'utf8');
+            logger.warn(`[replan_${nextReplanNum}] Restored ${DEFAULT_PRD_FILE} to pre-replan snapshot before halting.`);
+          }
+        } else if (fs.existsSync(prdPath)) {
+          fs.unlinkSync(prdPath);
+          logger.warn(`[replan_${nextReplanNum}] Removed ${DEFAULT_PRD_FILE} created during replan before halting.`);
+        }
+      } catch {
+        // best-effort document restore
+      }
+    };
     const replanCasesExtraExcludes = getCasesExtraExcludes(beforeReplanPlan || '');
     const beforeReplanFingerprint =
       typeof git.getWorkingTreeFingerprint === 'function'
         ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanCasesExtraExcludes })
         : null;
-    const neoRes = await callAgy({
-      stageLabel: `replan_${nextReplanNum}`,
-      logicalStep: stepId,
-      prompt: PROMPTS.neoReplan({ stageLabel, triggerReason, canRollback }),
-      schemaName: `replan-decision-${nextReplanNum}`,
-      schemaObj: REPLAN_DECISION_SCHEMA,
-    });
+    let neoRes;
+    try {
+      neoRes = await callAgy({
+        stageLabel: `replan_${nextReplanNum}`,
+        logicalStep: stepId,
+        prompt: PROMPTS.neoReplan({ stageLabel, triggerReason, canRollback, prdEnabled: state.prdEnabled }),
+        schemaName: `replan-decision-${nextReplanNum}`,
+        schemaObj: REPLAN_DECISION_SCHEMA,
+      });
+    } catch (replanErr) {
+      restoreReplanDocs();
+      saveState(cwd, state);
+      throw replanErr;
+    }
     const afterReplanFingerprint =
       typeof git.getWorkingTreeFingerprint === 'function'
         ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanCasesExtraExcludes })
         : null;
     if (beforeReplanFingerprint && afterReplanFingerprint && beforeReplanFingerprint !== afterReplanFingerprint) {
       ensureReviewMetrics().sourceGuardTriggered += 1;
-      if (beforeReplanPlan !== null && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeReplanPlan) {
-        fs.writeFileSync(planPath, beforeReplanPlan, 'utf8');
-        logger.warn(`[replan_${nextReplanNum}] Restored .ai/plan.md to pre-replan snapshot before halting.`);
-      }
+      restoreReplanDocs();
       saveState(cwd, state);
       throw createTypedError(
         'Neo modified repository files outside .ai/ during replan; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
@@ -3058,11 +3218,14 @@ export async function runPipeline({
 
     const stageProtectedExtras = (() => {
       const liveAssetProtection = getLiveAssetsProtectionEntries();
-      if (stageLabel === 'self_review') return ['self.diff', ...getLiveCasesProtectionEntries(), ...liveAssetProtection];
+      const prdProtection = state.prdEnabled ? ['prd.md'] : [];
+      if (stageLabel === 'self_review') {
+        return ['self.diff', ...prdProtection, ...getLiveCasesProtectionEntries(), ...liveAssetProtection];
+      }
       const m = String(stageLabel || '').match(/^fix_(\d+)$/);
       return m
-        ? [`review-${m[1]}.diff`, ...getLiveCasesProtectionEntries(), ...liveAssetProtection]
-        : [...getLiveCasesProtectionEntries(), ...liveAssetProtection];
+        ? [`review-${m[1]}.diff`, ...prdProtection, ...getLiveCasesProtectionEntries(), ...liveAssetProtection]
+        : [...prdProtection, ...getLiveCasesProtectionEntries(), ...liveAssetProtection];
     })();
     const freshGuardSnapshot = snapshotProtectedAiFiles(cwd, stageProtectedExtras);
     const freshRes = await callOpencode({
@@ -3105,6 +3268,7 @@ export async function runPipeline({
     const callCoder = async (opts) => {
       const snapshot = snapshotProtectedAiFiles(cwd, [
         ...protectedAiExtras,
+        ...(state.prdEnabled ? ['prd.md'] : []),
         ...liveCasesProtection,
         ...getLiveAssetsProtectionEntries(),
       ]);
@@ -3300,6 +3464,224 @@ export async function runPipeline({
 
   try {
     // =========================================================================
+    // Stage 0: Product Documentation (PRD) generation, entry & confirmation gate
+    // =========================================================================
+    const effectiveMode = state.mode || mode;
+    const prdFeatureEnabled = config?.prd !== false;
+    if (!prdFeatureEnabled) state.prdEnabled = false;
+    const pauseForPrdGate = ({ reason, mode: gateMode } = {}) => {
+      const gateReason =
+        reason ||
+        '请审阅或修改 .ai/prd.md，确认后运行 super-orch --resume 继续生成工程计划并实施。';
+      state.status = 'needs_human';
+      state.currentStep = 'prd_gate';
+      state.prdGateNeedsHuman = {
+        prdFile: DEFAULT_PRD_FILE,
+        mode: gateMode || effectiveMode,
+        reason: gateReason,
+      };
+      state.prdGateApproved = false;
+      state.steps.prd_gate = {
+        updatedAt: new Date().toISOString(),
+        status: 'needs_human',
+        prdFile: DEFAULT_PRD_FILE,
+      };
+      saveState(cwd, state);
+      const gateComment = `🙋 [请确认产品文档] ${gateReason}`;
+      syncOrcaBadge({
+        icon: '🙋',
+        tag: '请确认产品文档',
+        comment: gateComment,
+        workspaceStatus: 'in-progress',
+        unread: true,
+      });
+      if (typeof orca.openFile === 'function') {
+        try {
+          orca.openFile(DEFAULT_PRD_FILE, { focus: false });
+        } catch {
+          // ignore Orca open failures
+        }
+      }
+      try {
+        if (typeof logger.bell === 'function') logger.bell();
+      } catch {
+        // ignore bell failures
+      }
+      const err = new Error(
+        'Product documentation confirmation required: review or update .ai/prd.md, then run `super-orch --resume` to continue.',
+      );
+      err.needsHuman = true;
+      err.retryable = false;
+      err.prdGateHuman = true;
+      err.prdGateAlreadyNotified = true;
+      throw err;
+    };
+
+    if (effectiveMode === 'task') {
+      if (!isDone('prd')) {
+        if (prdFeatureEnabled) {
+          setProgress('prd', `${stageTag(1)} Neo 生成产品需求文档 (.ai/prd.md)`);
+          const prePrdTaskSnapshot = snapshotProtectedAiFiles(cwd, ['task.md', 'plan.md']);
+          const beforePrdText = prdFileExists() ? fs.readFileSync(prdPath, 'utf8') : null;
+          const beforePrdFingerprint =
+            typeof git.getWorkingTreeFingerprint === 'function'
+              ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+              : null;
+          const prdRes = await callAgy({
+            stageLabel: 'prd',
+            logicalStep: 'prd',
+            prompt: PROMPTS.neoInitialPrd(),
+          });
+          const afterPrdFingerprint =
+            typeof git.getWorkingTreeFingerprint === 'function'
+              ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+              : null;
+          const restoredTask = restoreProtectedAiFiles(cwd, prePrdTaskSnapshot, {
+            logger,
+            stageLabel: 'prd',
+          });
+          if (restoredTask.length > 0) {
+            ensureReviewMetrics().protectedAiRestoredCount += restoredTask.length;
+          }
+          if (beforePrdFingerprint && afterPrdFingerprint && beforePrdFingerprint !== afterPrdFingerprint) {
+            ensureReviewMetrics().sourceGuardTriggered += 1;
+            try {
+              if (beforePrdText !== null) {
+                fs.mkdirSync(path.dirname(prdPath), { recursive: true });
+                fs.writeFileSync(prdPath, beforePrdText, 'utf8');
+              } else if (fs.existsSync(prdPath)) {
+                fs.unlinkSync(prdPath);
+              }
+            } catch {
+              // best-effort PRD restore
+            }
+            saveState(cwd, state);
+            throw createTypedError(
+              'Neo modified repository files outside .ai/ during PRD generation; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+              { kind: 'non_retryable', retryable: false },
+            );
+          }
+          if (!prdFileExists()) {
+            throw new Error('Neo finished PRD step but did not create .ai/prd.md');
+          }
+          const generatedPrdText = fs.readFileSync(prdPath, 'utf8');
+          const generatedPrdInfo = inspectPrdDocument(generatedPrdText);
+          fs.copyFileSync(prdPath, prdInitialPath);
+          state.prdEnabled = generatedPrdInfo.enabled;
+          recordStepResult(state, 'prd', {
+            runner: 'agy',
+            durationSec: prdRes.durationSec,
+            usage: prdRes.usage,
+            conversationId: prdRes.conversationId,
+            enabled: generatedPrdInfo.enabled,
+            ready: generatedPrdInfo.ready,
+          });
+          saveState(cwd, state);
+          logger.ok(
+            `[prd] Generated ${DEFAULT_PRD_FILE} (enabled=${generatedPrdInfo.enabled}, ready=${generatedPrdInfo.ready}).`,
+          );
+        } else {
+          state.prdEnabled = false;
+          recordStepResult(state, 'prd', { skipped: true, reason: 'config_disabled' });
+          saveState(cwd, state);
+        }
+      } else if (prdFeatureEnabled && prdFileExists()) {
+        const refreshedInfo = inspectPrdDocument(fs.readFileSync(prdPath, 'utf8'));
+        state.prdEnabled = refreshedInfo.enabled;
+        if (state.prdEnabled) snapshotInitialPrdIfMissing(cwd);
+      } else if (!prdFeatureEnabled) {
+        state.prdEnabled = false;
+      }
+      if (!isDone('prd_gate')) {
+        if (
+          shouldTriggerPrdGate({
+            config,
+            mode: 'task',
+            prdEnabled: state.prdEnabled,
+            prdGateApproved: state.prdGateApproved,
+          })
+        ) {
+          pauseForPrdGate({ mode: 'task' });
+        }
+        recordStepResult(
+          state,
+          'prd_gate',
+          state.prdGateApproved
+            ? { approved: true }
+            : { skipped: true, reason: config?.prdGate === 'never' ? 'policy_never' : 'policy_auto' },
+        );
+        saveState(cwd, state);
+      }
+    } else if (effectiveMode === 'from-prd') {
+      if (!isDone('prd')) {
+        if (!prdFeatureEnabled) {
+          state.prdEnabled = false;
+        } else if (prdFileExists() && !resume) {
+          const stagedInfo = inspectPrdDocument(fs.readFileSync(prdPath, 'utf8'));
+          state.prdEnabled = stagedInfo.enabled;
+        }
+        recordStepResult(state, 'prd', {
+          source: state.prdSourcePath,
+          insidePrdDir: Boolean(state.prdSourceInsidePrdDir),
+          enabled: state.prdEnabled,
+        });
+        saveState(cwd, state);
+      }
+      if (!isDone('prd_gate')) {
+        if (
+          shouldTriggerPrdGate({
+            config,
+            mode: 'from-prd',
+            prdEnabled: state.prdEnabled,
+            prdGateApproved: state.prdGateApproved,
+          })
+        ) {
+          pauseForPrdGate({ mode: 'from-prd' });
+        }
+        recordStepResult(
+          state,
+          'prd_gate',
+          state.prdGateApproved
+            ? { approved: true }
+            : { skipped: true, reason: config?.prdGate === 'never' ? 'policy_never' : 'policy_auto_from_prd' },
+        );
+        saveState(cwd, state);
+      }
+    } else {
+      if (!prdFeatureEnabled) {
+        state.prdEnabled = false;
+      } else if ((!resume || resumedPrdGate || !state.prdEnabled) && prdFileExists()) {
+        const detectedInfo = inspectPrdDocument(fs.readFileSync(prdPath, 'utf8'));
+        state.prdEnabled = detectedInfo.enabled;
+        if (state.prdEnabled) {
+          snapshotInitialPrdIfMissing(cwd);
+          logger.info(`[prd] Detected product documentation ${DEFAULT_PRD_FILE} (ready=${detectedInfo.ready}).`);
+        }
+        saveState(cwd, state);
+      }
+      if (!isDone('prd_gate')) {
+        if (
+          shouldTriggerPrdGate({
+            config,
+            mode: 'from-plan',
+            prdEnabled: state.prdEnabled,
+            prdGateApproved: state.prdGateApproved,
+          })
+        ) {
+          pauseForPrdGate({ mode: 'from-plan' });
+        }
+        recordStepResult(
+          state,
+          'prd_gate',
+          state.prdGateApproved
+            ? { approved: true }
+            : { skipped: true, reason: config?.prdGate === 'never' ? 'policy_never' : 'policy_auto_from_plan' },
+        );
+        saveState(cwd, state);
+      }
+    }
+
+    // =========================================================================
     // Stage 1: Initial Plan (Neo) — skipped if --from-plan with existing plan.md
     // =========================================================================
     if (!isDone('plan')) {
@@ -3308,7 +3690,12 @@ export async function runPipeline({
         recordStepResult(state, 'plan', { skipped: true, reason: 'existing_plan' });
         saveState(cwd, state);
       } else {
-        if (!fs.existsSync(taskPath)) {
+        if (!fs.existsSync(taskPath) && !(state.prdEnabled && prdFileExists())) {
+          if ((state.mode || mode) === 'from-prd') {
+            throw new Error(
+              '--from-prd requires a non-empty enabled .ai/prd.md (and cannot be combined with --no-prd). Provide a valid product document or create .ai/task.md / .ai/plan.md first.',
+            );
+          }
           throw new Error('Missing .ai/task.md and .ai/plan.md. Provide --task or create .ai/plan.md first.');
         }
         setProgress('plan', `${stageTag(1)} Neo 制定初始计划 (.ai/plan.md)`);
@@ -3332,10 +3719,19 @@ export async function runPipeline({
           typeof git.getWorkingTreeFingerprint === 'function'
             ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: prePlanCasesExcludes })
             : null;
+        const beforePlanPrdText = prdFileExists() ? fs.readFileSync(prdPath, 'utf8') : null;
         const res = await callAgy({
           stageLabel: 'plan',
-          prompt: PROMPTS.neoInitialPlan(),
+          prompt: state.prdEnabled ? PROMPTS.neoPlanFromPrd() : PROMPTS.neoInitialPlan({ prdEnabled: state.prdEnabled }),
         });
+        if (
+          beforePlanPrdText !== null &&
+          (!prdFileExists() || fs.readFileSync(prdPath, 'utf8') !== beforePlanPrdText)
+        ) {
+          fs.mkdirSync(path.dirname(prdPath), { recursive: true });
+          fs.writeFileSync(prdPath, beforePlanPrdText, 'utf8');
+          logger.warn(`[plan] Neo modified ${DEFAULT_PRD_FILE} during planning; restored pre-plan PRD snapshot.`);
+        }
         const planTextAfterStage1 = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         const postPlanCasesExcludes = (() => {
           const set = new Set(prePlanCasesExcludes);
@@ -3385,6 +3781,7 @@ export async function runPipeline({
     if (config.maxRefineRounds > 0 && !state.refineLocked && fs.existsSync(planPath)) {
       const preflight = preflightPlan(cwd, fs.readFileSync(planPath, 'utf8'), config, {
         ...(typeof deps.probeLiveEnv === 'function' ? { probeLiveEnv: deps.probeLiveEnv } : {}),
+        prdEnabled: state.prdEnabled,
       });
       if (preflight.changed) {
         fs.writeFileSync(planPath, preflight.plan, 'utf8');
@@ -3430,6 +3827,7 @@ export async function runPipeline({
         const refineCasesSnapshot = snapshotProtectedAiFiles(cwd, [
           ...getLiveCasesProtectionEntries(beforePlan),
           ...getLiveAssetsProtectionEntries(),
+          ...(state.prdEnabled ? ['prd.md'] : []),
         ]).filter((item) => !PROTECTED_CODER_AI_FILES.includes(item.name));
         const beforeFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function'
@@ -3444,6 +3842,7 @@ export async function runPipeline({
             hasPlanDiff,
             resumedSession: Boolean(reuseRefineSession),
             casesFile: beforeCasesInfo.casesFile?.relPath || null,
+            prdEnabled: state.prdEnabled,
           }),
           initialSessionId: reuseRefineSession,
           title: `Super-Orch refine-ask #${round}`,
@@ -3499,6 +3898,7 @@ export async function runPipeline({
         const lockedPlanReady = hasRealLockedPlan(planText);
         const verifySectionReady = isVerifyReady(planText, config);
         const liveVerifyReady = isLiveVerifyPlanReady(planText, { cwd, config });
+        const askPrdReady = !state.prdEnabled || isPrdFileReady();
         const askLiveReadiness = getLiveReadinessBreakdown(planText);
         const canAutoDefaultEarlyLock =
           ask.source === 'json' &&
@@ -3509,6 +3909,7 @@ export async function runPipeline({
           lockedPlanReady &&
           verifySectionReady &&
           liveVerifyReady &&
+          askPrdReady &&
           askLiveReadiness.liveCasesReady &&
           askLiveReadiness.liveCoverageReady;
 
@@ -3545,7 +3946,7 @@ export async function runPipeline({
           ...(guard.outOfScope ? { outOfScopePlanEdits: true } : {}),
         });
 
-        if (noQuestions && lockedPlanReady && verifySectionReady && liveVerifyReady && actualOpenQuestions === 0) {
+        if (noQuestions && lockedPlanReady && verifySectionReady && liveVerifyReady && askPrdReady && actualOpenQuestions === 0) {
           logger.ok(
             `DeepSeek reported no_questions and Locked Plan is ready — locking early after round ${round}`,
           );
@@ -3569,7 +3970,7 @@ export async function runPipeline({
         }
         if (noQuestions) {
           logger.warn(
-            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifyReady=${verifySectionReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${askLiveReadiness.liveCasesReady}, liveCoverageReady=${askLiveReadiness.liveCoverageReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
+            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifyReady=${verifySectionReady}, liveVerifyReady=${liveVerifyReady}, prdReady=${askPrdReady}, liveCasesReady=${askLiveReadiness.liveCasesReady}, liveCoverageReady=${askLiveReadiness.liveCoverageReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
           );
         }
         saveState(cwd, state);
@@ -3578,6 +3979,8 @@ export async function runPipeline({
       if (!state.refineLocked && !isDone(ansStep)) {
         setProgress(ansStep, `${stageTag(2)} Neo 解答并收敛定稿 (Round ${round}/${config.maxRefineRounds})`);
         const beforeAnswerPlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+        const beforeAnswerPrdExists = prdFileExists();
+        const beforeAnswerPrdText = beforeAnswerPrdExists ? fs.readFileSync(prdPath, 'utf8') : null;
         if (beforeAnswerPlan) {
           fs.writeFileSync(refinePrevPlanPath, beforeAnswerPlan, 'utf8');
         }
@@ -3604,6 +4007,7 @@ export async function runPipeline({
           stageLabel: ansStep,
           prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds, {
             casesFile: beforeAnswerCasesRel,
+            prdEnabled: state.prdEnabled,
           }),
           schemaName: `refine-answer-r${round}`,
           schemaObj: REFINE_ANSWER_SCHEMA,
@@ -3645,12 +4049,69 @@ export async function runPipeline({
               stageLabel: ansStep,
             });
           }
+          try {
+            if (beforeAnswerPrdText !== null) {
+              fs.writeFileSync(prdPath, beforeAnswerPrdText, 'utf8');
+              logger.warn(`[${ansStep}] Restored ${DEFAULT_PRD_FILE} to pre-answer snapshot before halting.`);
+            } else if (fs.existsSync(prdPath)) {
+              fs.unlinkSync(prdPath);
+              logger.warn(`[${ansStep}] Removed ${DEFAULT_PRD_FILE} created during refine-answer before halting.`);
+            }
+          } catch {
+            // best-effort PRD restore
+          }
           throw createTypedError(
             'Neo modified repository files outside .ai/ during refine-answer; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
 
+        let prdUpdatedByNeo = false;
+        let prdReady = true;
+        if (state.prdEnabled) {
+          let prdAfterAnswerExists = prdFileExists();
+          let prdAfterAnswerText = prdAfterAnswerExists ? fs.readFileSync(prdPath, 'utf8') : '';
+          if (!prdAfterAnswerExists && beforeAnswerPrdText !== null) {
+            try {
+              fs.mkdirSync(path.dirname(prdPath), { recursive: true });
+              fs.writeFileSync(prdPath, beforeAnswerPrdText, 'utf8');
+              prdAfterAnswerExists = true;
+              prdAfterAnswerText = beforeAnswerPrdText;
+              logger.warn(
+                `[${ansStep}] Neo removed ${DEFAULT_PRD_FILE} during refine-answer; restored pre-answer snapshot.`,
+              );
+            } catch {
+              // best-effort PRD restore
+            }
+          }
+          prdUpdatedByNeo = prdAfterAnswerText !== (beforeAnswerPrdText ?? '');
+          if (prdAfterAnswerExists) {
+            const prdAfterAnswerInfo = inspectPrdDocument(prdAfterAnswerText);
+            if (
+              beforeAnswerPrdText !== null &&
+              !prdAfterAnswerInfo.enabled &&
+              (effectiveMode === 'from-prd' || state.prdGateApproved)
+            ) {
+              try {
+                fs.mkdirSync(path.dirname(prdPath), { recursive: true });
+                fs.writeFileSync(prdPath, beforeAnswerPrdText, 'utf8');
+                prdUpdatedByNeo = false;
+                logger.warn(
+                  `[${ansStep}] Neo attempted to disable confirmed ${DEFAULT_PRD_FILE} during refine-answer; restored pre-answer snapshot.`,
+                );
+              } catch {
+                // best-effort PRD restore
+              }
+              state.prdEnabled = true;
+            } else {
+              state.prdEnabled = prdAfterAnswerInfo.enabled;
+            }
+          }
+          prdReady = !state.prdEnabled || isPrdFileReady();
+          if (prdUpdatedByNeo) {
+            logger.info(`[${ansStep}] Neo updated ${DEFAULT_PRD_FILE} during refine-answer.`);
+          }
+        }
         const answerOut = res.structuredOutput || {};
         const planAfterAnswer = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         const actualOpenCount = countOpenQuestions(planAfterAnswer);
@@ -3662,6 +4123,7 @@ export async function runPipeline({
         const lockedPlanReady = hasRealLockedPlan(planAfterAnswer);
         const verifyReady = isVerifyReady(planAfterAnswer, config);
         const liveVerifyReady = isLiveVerifyPlanReady(planAfterAnswer, { cwd, config });
+        prdReady = !state.prdEnabled || isPrdFileReady();
         const answerLiveReadiness = getLiveReadinessBreakdown(planAfterAnswer);
         const liveCasesReady = answerLiveReadiness.liveCasesReady;
         const liveCoverageReady = answerLiveReadiness.liveCoverageReady;
@@ -3676,6 +4138,7 @@ export async function runPipeline({
           remainingOpenCount === 0 &&
           lockedPlanReady &&
           verifyReady &&
+          prdReady &&
           liveVerifyReady &&
           liveCasesReady &&
           liveCoverageReady &&
@@ -3710,12 +4173,12 @@ export async function runPipeline({
 
         if (!locked && wantsLocked) {
           logger.warn(
-            `[${ansStep}] Neo reported locked=true but plan is not ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}) — keeping refine unlocked.`,
+            `[${ansStep}] Neo reported locked=true but plan is not ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}) — keeping refine unlocked.`,
           );
         }
         if (!locked && isFinalRound) {
           logger.warn(
-            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}); proceeding to implement with warning.`,
+            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}); proceeding to implement with warning.`,
           );
         }
         state.refineLocked = locked;
@@ -3730,6 +4193,7 @@ export async function runPipeline({
             reportedOpenCount,
             lockedPlanReady,
             verifyReady,
+            prdReady,
             liveVerifyReady,
             liveCasesReady,
             liveCoverageReady,
@@ -3744,9 +4208,11 @@ export async function runPipeline({
           locked,
           lockedPlanReady,
           verifyReady,
+          prdReady,
           liveVerifyReady,
           liveCasesReady,
           liveCoverageReady,
+          ...(prdUpdatedByNeo ? { prdUpdated: true } : {}),
           openCount: reportedOpenCount ?? actualOpenCount,
           actualOpenCount,
           remainingOpenCount,
@@ -3872,18 +4338,20 @@ export async function runPipeline({
       const auditCasesRel = auditCasesInfo.info.casesFileRelPath || auditCasesInfo.casesFile?.relPath || null;
       const auditCasesExtraExcludes = getCasesExtraExcludes(auditPlanTextBefore);
       const auditCasesSnapshot = snapshotProtectedAiFiles(cwd, [
+        ...(state.prdEnabled ? ['prd.md'] : []),
         ...getLiveCasesProtectionEntries(),
         ...getLiveAssetsProtectionEntries(),
       ]).filter((item) => !PROTECTED_CODER_AI_FILES.includes(item.name));
       const prompt =
         round === 1
-          ? PROMPTS.neoAudit1({ casesFile: auditCasesRel })
+          ? PROMPTS.neoAudit1({ casesFile: auditCasesRel, prdEnabled: state.prdEnabled })
           : PROMPTS.neoAudit2({
               round,
               prevReviewFile: prevReviewFile || `.ai/review-${round - 1}.md`,
               prevResponseFile: prevResponseFile || `.ai/fix-${round - 1}-response.md`,
               isFinalRound,
               casesFile: auditCasesRel,
+              prdEnabled: state.prdEnabled,
             });
       const res = await callAgy({
         stageLabel: stepName,
@@ -4367,7 +4835,7 @@ export async function runPipeline({
         await runCoderStageWithVerifyAndReplan({
           stageLabel: 'self_review',
           sessionKey: 'coderSelfReview',
-          initialPrompt: PROMPTS.coderSelfReviewFresh({ casesFile: selfCasesRel }),
+          initialPrompt: PROMPTS.coderSelfReviewFresh({ casesFile: selfCasesRel, prdEnabled: state.prdEnabled }),
           initialTitle: 'Super-Orch self-review (fresh)',
           forceFreshInitial: true,
           rollbackRef: selfRollbackRef,
@@ -4617,6 +5085,7 @@ export async function runPipeline({
           'e2e-report.md',
           'review-post-live.md',
           'review-post-live.diff',
+          ...(state.prdEnabled ? ['prd.md'] : []),
           ...casesProtection,
           ...protectedExtras,
           ...getLiveAssetsProtectionEntries(),
@@ -5027,6 +5496,7 @@ export async function runPipeline({
               'e2e-report.md',
               'live-fix-response.md',
               'review-post-live.diff',
+              ...(state.prdEnabled ? ['prd.md'] : []),
               ...getLiveCasesProtectionEntries(),
               ...getLiveAssetsProtectionEntries(),
             ]);
@@ -5039,6 +5509,7 @@ export async function runPipeline({
                 cp5: toRef || null,
                 diffPath: '.ai/review-post-live.diff',
                 casesFile: postLiveCasesRel,
+                prdEnabled: state.prdEnabled,
               }),
               schemaName: 'audit-post-live-verdict',
               schemaObj: AUDIT_VERDICT_SCHEMA,
@@ -5359,11 +5830,13 @@ export async function runPipeline({
               casesFile: liveCasesRelForPrompt,
               adbSerial: planInfo.adbSerial || null,
               androidPackage: planInfo.androidPackage || null,
+              prdEnabled: state.prdEnabled,
             });
             const beforeFp = fingerprint();
             const liveProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
               'review-post-live.md',
               'review-post-live.diff',
+              ...(state.prdEnabled ? ['prd.md'] : []),
               ...getLiveCasesProtectionEntries(),
               ...getLiveAssetsProtectionEntries(),
             ]);
@@ -5852,6 +6325,7 @@ export async function runPipeline({
               'live-fix-response.md',
               'review-post-live.md',
               'review-post-live.diff',
+              ...(state.prdEnabled ? ['prd.md'] : []),
               ...getLiveAssetsProtectionEntries(),
             ]).filter((item) => item.name !== 'plan.md');
             const triageRes = await callAgy({
@@ -6316,6 +6790,231 @@ export async function runPipeline({
     }
 
     // =========================================================================
+    // Stage C: Final PRD anti-drift sync (before squash soft reset)
+    // =========================================================================
+    if (config.prd !== false && state.prdEnabled && !isDone('sync_prd')) {
+      setProgress('sync_prd', '[收尾] DeepSeek 终版 PRD 反漂移校准 (.ai/prd.md)', { icon: '📝' });
+      const prdSyncDiffPath = path.join(cwd, '.ai', 'prd-sync.diff');
+      const beforeSyncPrdExists = prdFileExists();
+      const beforeSyncPrdText = beforeSyncPrdExists ? fs.readFileSync(prdPath, 'utf8') : null;
+      const syncProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
+        'summary.md',
+        'final-stat.txt',
+        'report.md',
+        'task.md',
+        'prd-initial.md',
+        'e2e-report.md',
+        'live-fix-response.md',
+        'review-post-live.md',
+        'review-post-live.diff',
+        'fix-post-live-response.md',
+        ...getLiveCasesProtectionEntries(),
+        ...getLiveTestsReportProtectionEntries(),
+      ]);
+      const syncExtraExcludes = getCasesExtraExcludes(getPlanText());
+      const syncFingerprintExcludes = [`${liveTestsDirRel}/local`];
+      const canSafeSyncRollback = Boolean(
+        git.isGitRepo(cwd) &&
+          !state.startedDirty &&
+          typeof git.createCheckpoint === 'function' &&
+          typeof git.rollbackWorkingTreeTo === 'function',
+      );
+      let preSyncRef = null;
+      if (canSafeSyncRollback) {
+        try {
+          const hasPreSyncChanges =
+            typeof git.hasWorkingChanges === 'function'
+              ? git.hasWorkingChanges(cwd, { extraExcludes: syncExtraExcludes })
+              : false;
+          if (hasPreSyncChanges) {
+            preSyncRef = git.createCheckpoint(cwd, 'checkpoint-pre-sync-prd', {
+              extraExcludes: syncExtraExcludes,
+            });
+          } else {
+            preSyncRef = typeof git.getHeadCommit === 'function' ? git.getHeadCommit(cwd) : null;
+          }
+        } catch (preSyncErr) {
+          preSyncRef = null;
+          logger.warn(`[sync_prd] Failed to capture safe pre-sync checkpoint: ${preSyncErr?.message || preSyncErr}`);
+        }
+      }
+      const beforeSyncFingerprint =
+        typeof git.getWorkingTreeFingerprint === 'function'
+          ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: syncFingerprintExcludes })
+          : null;
+      const restoreBeforeSyncPrd = () => {
+        try {
+          if (beforeSyncPrdText !== null) {
+            fs.mkdirSync(path.dirname(prdPath), { recursive: true });
+            fs.writeFileSync(prdPath, beforeSyncPrdText, 'utf8');
+          } else if (fs.existsSync(prdPath)) {
+            fs.unlinkSync(prdPath);
+          }
+        } catch {
+          // best-effort restore
+        }
+      };
+      const cleanupSyncDiff = () => {
+        try {
+          if (fs.existsSync(prdSyncDiffPath)) fs.unlinkSync(prdSyncDiffPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      };
+      let syncRecord = null;
+      let syncProtectedRestored = [];
+      let protectedRestoredCommitted = false;
+      const restoreSyncProtectedOnce = () => {
+        if (protectedRestoredCommitted) return syncProtectedRestored;
+        protectedRestoredCommitted = true;
+        syncProtectedRestored = restoreProtectedAiFiles(cwd, syncProtectedSnapshot, {
+          logger,
+          stageLabel: 'sync_prd',
+        });
+        if (syncProtectedRestored.length > 0) {
+          ensureReviewMetrics().protectedAiRestoredCount += syncProtectedRestored.length;
+        }
+        return syncProtectedRestored;
+      };
+      const enforceSyncSourceGuard = () => {
+        const afterSyncFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: syncFingerprintExcludes })
+            : null;
+        cleanupSyncDiff();
+        const sourceGuardHit = Boolean(
+          beforeSyncFingerprint && afterSyncFingerprint && beforeSyncFingerprint !== afterSyncFingerprint,
+        );
+        if (!sourceGuardHit) return null;
+        ensureReviewMetrics().sourceGuardTriggered += 1;
+        restoreBeforeSyncPrd();
+        logger.warn(
+          '[sync_prd] DeepSeek modified files outside .ai/prd.md during final PRD sync; restored .ai/prd.md.',
+        );
+        let sourceGuardRestored = false;
+        if (preSyncRef && canSafeSyncRollback) {
+          try {
+            sourceGuardRestored = Boolean(
+              git.rollbackWorkingTreeTo(cwd, preSyncRef, { extraExcludes: syncExtraExcludes }),
+            );
+          } catch {
+            sourceGuardRestored = false;
+          }
+        }
+        if (sourceGuardRestored) {
+          logger.warn(
+            `[sync_prd] Rolled back out-of-bounds business source changes to pre-sync checkpoint ${String(preSyncRef).slice(0, 8)}; continuing finalize.`,
+          );
+          return {
+            changed: false,
+            skippedReason: 'source_guard',
+            sourceGuardRestored: true,
+            ...(syncProtectedRestored.length > 0 ? { protectedAiRestored: syncProtectedRestored } : {}),
+          };
+        }
+        saveState(cwd, state);
+        throw createTypedError(
+          'DeepSeek modified repository files outside .ai/prd.md during sync_prd and safe git rollback is unavailable; refusing to mark completed with unaudited business source edits. Inspect `git status`, restore unintended edits, and run `super-orch --resume`.',
+          { kind: 'non_retryable', retryable: false },
+        );
+      };
+      try {
+        if (beforeSyncPrdText === null) {
+          syncRecord = { changed: false, skippedReason: 'invalid_prd' };
+        } else {
+          git.writeDiffFile(cwd, {
+            fromRef: state.baseCommit,
+            toRef: null,
+            outPath: prdSyncDiffPath,
+            maxChars: config.maxDiffChars,
+            diffExcludes: getDiffExcludes(getPlanText()),
+          });
+          const syncRes = await callOpencode({
+            stageLabel: 'sync_prd',
+            logicalStep: 'sync_prd',
+            prompt: PROMPTS.coderSyncPrd(),
+            initialSessionId: null,
+            title: 'Super-Orch sync-prd',
+            timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
+          });
+          restoreSyncProtectedOnce();
+          const sourceGuardRecord = enforceSyncSourceGuard();
+          if (sourceGuardRecord) {
+            syncRecord = sourceGuardRecord;
+          } else {
+            const nextPrdExists = prdFileExists();
+            const nextPrdText = nextPrdExists ? fs.readFileSync(prdPath, 'utf8') : '';
+            const nextPrdInfo = inspectPrdDocument(nextPrdText);
+            const nextPrdSecrets = detectSecretWarnings(nextPrdText, 'PRD');
+            if (nextPrdSecrets.length > 0) {
+              restoreBeforeSyncPrd();
+              logger.warn(
+                `[sync_prd] Final PRD contained plaintext credential warning(s) (${nextPrdSecrets.join('; ')}); restored pre-sync .ai/prd.md and continuing finalize.`,
+              );
+              syncRecord = {
+                changed: false,
+                skippedReason: 'secret_guard',
+                ...(syncProtectedRestored.length > 0 ? { protectedAiRestored: syncProtectedRestored } : {}),
+              };
+            } else if (!nextPrdExists || !nextPrdInfo.enabled || !nextPrdInfo.ready) {
+              restoreBeforeSyncPrd();
+              logger.warn(
+                `[sync_prd] Final PRD failed validation (exists=${nextPrdExists}, enabled=${nextPrdInfo.enabled}, missing=${nextPrdInfo.missingSections.join(', ') || 'none'}, placeholder=${Boolean(nextPrdInfo.hasPlaceholder)}); restored pre-sync .ai/prd.md and continuing finalize.`,
+              );
+              syncRecord = {
+                changed: false,
+                skippedReason: 'invalid_prd',
+                ...(syncProtectedRestored.length > 0 ? { protectedAiRestored: syncProtectedRestored } : {}),
+              };
+            } else {
+              const changed = nextPrdText !== beforeSyncPrdText;
+              syncRecord = {
+                changed,
+                runner: 'opencode',
+                durationSec: syncRes.durationSec,
+                usage: syncRes.usage,
+                sessionId: syncRes.sessionId,
+                ...(syncProtectedRestored.length > 0 ? { protectedAiRestored: syncProtectedRestored } : {}),
+              };
+              logger.ok(
+                changed
+                  ? '[sync_prd] Final PRD calibrated against delivered implementation.'
+                  : '[sync_prd] Final PRD already aligned; no changes needed.',
+              );
+            }
+          }
+        }
+      } catch (syncErr) {
+        cleanupSyncDiff();
+        restoreSyncProtectedOnce();
+        if (syncErr?.errorKind === 'non_retryable') {
+          if (!String(syncErr.message || '').includes('outside .ai/prd.md')) {
+            restoreBeforeSyncPrd();
+          }
+          saveState(cwd, state);
+          throw syncErr;
+        }
+        restoreBeforeSyncPrd();
+        const sourceGuardRecord = enforceSyncSourceGuard();
+        if (sourceGuardRecord) {
+          syncRecord = sourceGuardRecord;
+        } else {
+          logger.warn(
+            `[sync_prd] Final PRD sync runner failed (non-fatal): ${syncErr?.message || syncErr}; restored pre-sync .ai/prd.md and continuing finalize.`,
+          );
+          syncRecord = {
+            changed: false,
+            skippedReason: 'runner_error',
+            ...(syncProtectedRestored.length > 0 ? { protectedAiRestored: syncProtectedRestored } : {}),
+          };
+        }
+      }
+      cleanupSyncDiff();
+      recordStepResult(state, 'sync_prd', syncRecord || { changed: false });
+      saveState(cwd, state);
+    }
+
+    // =========================================================================
     // Finalize: squash WIP checkpoints, distill report, archive, publish formal report
     // =========================================================================
     state.currentStep = 'finalize';
@@ -6362,6 +7061,7 @@ export async function runPipeline({
           'live-fix-response.md',
           'review-post-live.md',
           'fix-post-live-response.md',
+          ...(state.prdEnabled ? ['prd.md'] : []),
           ...getLiveCasesProtectionEntries(),
           ...getLiveTestsReportProtectionEntries(),
         ]);
@@ -6376,6 +7076,7 @@ export async function runPipeline({
             casesFile: reportCasesRel,
             promoteSummary: state.livePromoteSummary,
             suiteSelection: state.liveVerifyCoverage?.suiteSelection || null,
+            prdEnabled: state.prdEnabled,
           }),
           initialSessionId: null,
           title: 'Super-Orch report',
@@ -6425,22 +7126,8 @@ export async function runPipeline({
       saveState(cwd, state);
     }
 
-    state.finishedAt = new Date().toISOString();
-    if (fs.existsSync(reportPath) && !state.steps.report?.fallback) {
-      const currentReport = fs.readFileSync(reportPath, 'utf8');
-      if (
-        !currentReport.includes(STATS_APPENDIX_MARKER) &&
-        !currentReport.includes('<!-- superorch-stats-appendix -->') &&
-        !currentReport.includes('<!-- duoflow-stats-appendix -->')
-      ) {
-        fs.writeFileSync(
-          reportPath,
-          `${currentReport.trimEnd()}\n\n${renderStatsAppendix(computeRunStats(state))}`,
-          'utf8',
-        );
-      }
-    }
-
+    const finalizeNow = new Date();
+    state.finishedAt = finalizeNow.toISOString();
     const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
     const slug = deriveTaskSlug({
       cwd,
@@ -6450,6 +7137,86 @@ export async function runPipeline({
     });
     state.slug = slug;
 
+    if (config.prd !== false && state.prdEnabled && fs.existsSync(prdPath) && !isDone('publish_prd')) {
+      state.currentStep = 'publish_prd';
+      saveState(cwd, state);
+      const rawPrdForPublish = fs.readFileSync(prdPath, 'utf8');
+      const publishSecretWarnings = detectSecretWarnings(rawPrdForPublish, 'PRD');
+      if (publishSecretWarnings.length > 0) {
+        state.publishedPrd = null;
+        logger.warn(
+          `[publish_prd] Refusing to publish formal PRD: plaintext credential warning(s) detected (${publishSecretWarnings.join('; ')}); skipped publishing to ${config.prdDir || 'prdDir'}.`,
+        );
+        recordStepResult(state, 'publish_prd', { skipped: true, reason: 'secret_guard' });
+      } else {
+        const publishedPrd = publishFormalPrd(cwd, {
+          prdDir: config.prdDir,
+          slug,
+          prdPath,
+          sourcePath: state.prdSourcePath || null,
+          sourceInsidePrdDir: Boolean(state.prdSourceInsidePrdDir),
+          now: finalizeNow,
+        });
+        if (publishedPrd) {
+          state.publishedPrd = {
+            fullPath: publishedPrd.fullPath,
+            displayPath: publishedPrd.displayPath,
+            inPlace: Boolean(publishedPrd.inPlace),
+          };
+          logger.ok(
+            `Formal product documentation ${publishedPrd.inPlace ? 'updated in place at' : 'written to'} ${publishedPrd.displayPath}`,
+          );
+        } else {
+          state.publishedPrd = null;
+        }
+        recordStepResult(
+          state,
+          'publish_prd',
+          publishedPrd
+            ? { path: publishedPrd.displayPath, inPlace: Boolean(publishedPrd.inPlace) }
+            : { skipped: true, reason: config.prdDir ? 'prd_missing' : 'prd_dir_disabled' },
+        );
+      }
+      saveState(cwd, state);
+    } else if (state.publishedPrd) {
+      logger.info(
+        `[finalize] PRD already published at ${state.publishedPrd.displayPath} — skipping duplicate publish.`,
+      );
+    }
+
+    const linkPrdToReportFile = (targetReportPath) => {
+      if (!state.publishedPrd || !targetReportPath || !fs.existsSync(targetReportPath)) return;
+      const prdFull = state.publishedPrd.fullPath;
+      if (!prdFull || !fs.existsSync(prdFull)) return;
+      const currentText = fs.readFileSync(targetReportPath, 'utf8');
+      const linkedText = prependPrdLinkToReport(currentText, {
+        reportFullPath: targetReportPath,
+        prdFullPath: prdFull,
+        prdDisplayPath: state.publishedPrd.displayPath,
+      });
+      if (linkedText !== currentText) {
+        fs.writeFileSync(targetReportPath, linkedText, 'utf8');
+      }
+    };
+
+    if (fs.existsSync(reportPath)) {
+      linkPrdToReportFile(reportPath);
+      if (!state.steps.report?.fallback) {
+        const currentReport = fs.readFileSync(reportPath, 'utf8');
+        if (
+          !currentReport.includes(STATS_APPENDIX_MARKER) &&
+          !currentReport.includes('<!-- superorch-stats-appendix -->') &&
+          !currentReport.includes('<!-- duoflow-stats-appendix -->')
+        ) {
+          fs.writeFileSync(
+            reportPath,
+            `${currentReport.trimEnd()}\n\n${renderStatsAppendix(computeRunStats(state))}`,
+            'utf8',
+          );
+        }
+      }
+    }
+
     let formalReportPath = state.formalReportPath || null;
     if (config.reportDir && fs.existsSync(reportPath) && !isDone('publish')) {
       state.currentStep = 'publish';
@@ -6458,6 +7225,7 @@ export async function runPipeline({
         reportDir: config.reportDir,
         slug,
         reportPath,
+        now: finalizeNow,
       });
       if (published) {
         formalReportPath = published.displayPath;
@@ -6471,6 +7239,26 @@ export async function runPipeline({
     } else if (formalReportPath) {
       logger.info(`[finalize] Formal report already published at ${formalReportPath} — skipping duplicate publish.`);
     }
+
+    if (formalReportPath && state.publishedPrd) {
+      const formalFullPath = path.isAbsolute(formalReportPath)
+        ? formalReportPath
+        : path.resolve(cwd, formalReportPath);
+      if (fs.existsSync(formalFullPath)) {
+        linkPrdToReportFile(formalFullPath);
+      }
+    }
+
+    const finalPrdGateStatus = state.prdGateNeedsHuman
+      ? 'needs_human'
+      : state.prdGateApproved
+        ? 'approved'
+        : state.prdEnabled
+          ? 'not_required'
+          : 'n/a';
+    logger.info(
+      `[prd] enabled=${Boolean(state.prdEnabled)}, source=${state.prdSourcePath || 'none'}, gate=${finalPrdGateStatus} (${state.config?.prdGate || config?.prdGate || 'auto'}), published=${state.publishedPrd?.displayPath || 'none'}`,
+    );
 
     let archiveDir = state.archiveDir || null;
     if (config.archive !== false && !archiveDir && !isDone('archive')) {
@@ -6591,6 +7379,13 @@ export async function runPipeline({
       state.liveVerifyNeedsHuman &&
       typeof state.liveVerifyNeedsHuman === 'object' &&
       (err.stage7Human || state.liveVerifyNeedsHuman.kind);
+    const prdGateHuman = Boolean(
+      err.needsHuman &&
+        (err.prdGateHuman ||
+          (state.prdGateNeedsHuman &&
+            typeof state.prdGateNeedsHuman === 'object' &&
+            state.currentStep === 'prd_gate')),
+    );
     const inputGateHuman = Boolean(
       err.needsHuman &&
         (err.inputGateHuman ||
@@ -6622,6 +7417,57 @@ export async function runPipeline({
         expectedStatus: state.status,
         expectedErrorAt: state.error?.at || null,
       });
+    } else if (prdGateHuman) {
+      const gate = state.prdGateNeedsHuman || {};
+      const gateReason =
+        gate.reason ||
+        '请审阅或修改 .ai/prd.md，确认后运行 super-orch --resume 继续生成工程计划并实施。';
+      const gateComment = `🙋 [请确认产品文档] ${gateReason}`;
+      if (!err.prdGateAlreadyNotified) {
+        syncOrcaBadge({
+          icon: '🙋',
+          tag: '请确认产品文档',
+          comment: gateComment,
+          workspaceStatus: 'in-progress',
+          unread: true,
+        });
+        if (typeof orca.openFile === 'function') {
+          try {
+            orca.openFile('.ai/prd.md', { focus: false });
+          } catch {
+            // ignore Orca open failures
+          }
+        }
+        try {
+          if (typeof logger.bell === 'function') logger.bell();
+        } catch {
+          // ignore bell failures
+        }
+      }
+      const prdReportResult = await reportOrcaAgentStatus({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question: ensureResumeHint(gateComment),
+      });
+      if ((!prdReportResult || prdReportResult.ok !== true) && !err.prdGateAlreadyNotified) {
+        try {
+          if (typeof logger.bell === 'function') logger.bell();
+        } catch {
+          // ignore bell failures
+        }
+      }
+      scheduleOrcaStatusRepost({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question: ensureResumeHint(gateComment),
+        delayMs: 1500,
+        expectedStatus: state.status,
+        expectedErrorAt: state.error?.at || null,
+      });
+      logger.err(gateComment);
+      logger.info(
+        'Product documentation gate needs human confirmation: review or edit `.ai/prd.md`, then run `super-orch --resume` to generate the engineering plan and continue.',
+      );
     } else if (inputGateHuman) {
       const gate = state.inputGateNeedsHuman || {};
       const missingParts = [];

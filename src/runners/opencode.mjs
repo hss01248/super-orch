@@ -153,7 +153,10 @@ export function parseOpencodeNdjson(stdout) {
   let totalOutput = 0;
   let totalReasoning = 0;
   let totalCacheRead = 0;
+  let requestCount = 0;
   let toolCount = 0;
+  let retryCount = 0;
+  let eventCount = 0;
   const errors = [];
 
   for (const rawLine of (stdout || '').split(/\r?\n/)) {
@@ -165,6 +168,7 @@ export function parseOpencodeNdjson(stdout) {
     } catch {
       continue;
     }
+    eventCount += 1;
     if (evt.sessionID && !sessionId) {
       sessionId = evt.sessionID;
     }
@@ -172,12 +176,17 @@ export function parseOpencodeNdjson(stdout) {
       textParts.push(evt.part.text);
     } else if (evt.type === 'tool_use' || (evt.part && evt.part.type === 'tool')) {
       toolCount += 1;
-    } else if (evt.type === 'step_finish' && evt.part && evt.part.tokens) {
-      const t = evt.part.tokens;
-      totalInput += Number(t.input || 0);
-      totalOutput += Number(t.output || 0);
-      totalReasoning += Number(t.reasoning || 0);
-      totalCacheRead += Number(t.cache?.read || 0);
+    } else if (evt.type === 'step_finish') {
+      requestCount += 1;
+      if (evt.part && evt.part.tokens) {
+        const t = evt.part.tokens;
+        totalInput += Number(t.input || 0);
+        totalOutput += Number(t.output || 0);
+        totalReasoning += Number(t.reasoning || 0);
+        totalCacheRead += Number(t.cache?.read || 0);
+      }
+    } else if (evt.type === 'retry') {
+      retryCount += 1;
     } else if (evt.type === 'error') {
       errors.push(evt.error?.message || evt.message || JSON.stringify(evt));
     }
@@ -186,7 +195,10 @@ export function parseOpencodeNdjson(stdout) {
   return {
     sessionId,
     text: textParts.join('').trim(),
+    requestCount,
     toolCount,
+    retryCount,
+    eventCount,
     errors,
     usage: {
       input_tokens: totalInput,
@@ -411,46 +423,71 @@ export async function runOpencode({
       parsed.text = redact(parsed.text);
       parsed.errors = (parsed.errors || []).map((msg) => redact(msg));
       const finalSessionId = parsed.sessionId || detectedSessionId;
+      const attachCounts = (err) => {
+        if (parsed.eventCount > 0) {
+          err.requestCount = parsed.requestCount;
+          err.toolCount = parsed.toolCount;
+          err.retryCount = parsed.retryCount;
+        } else {
+          err.requestCount = null;
+          err.toolCount = null;
+          err.retryCount = null;
+        }
+        return err;
+      };
 
       if (idleTimedOut) {
         reject(
-          createTypedError(
-            `opencode stalled with no output for ${Math.round(idleTimeoutMs / 1000)}s`,
-            { kind: 'timeout_idle', retryable: true, sessionId: finalSessionId },
+          attachCounts(
+            createTypedError(
+              `opencode stalled with no output for ${Math.round(idleTimeoutMs / 1000)}s`,
+              { kind: 'timeout_idle', retryable: true, sessionId: finalSessionId },
+            ),
           ),
         );
         return;
       }
       if (hardTimedOut) {
         reject(
-          createTypedError(
-            `opencode reached max step timeout after ${Math.round(timeoutMs / 1000)}s`,
-            { kind: 'timeout_hard', retryable: true, sessionId: finalSessionId },
+          attachCounts(
+            createTypedError(
+              `opencode reached max step timeout after ${Math.round(timeoutMs / 1000)}s`,
+              { kind: 'timeout_hard', retryable: true, sessionId: finalSessionId },
+            ),
           ),
         );
         return;
       }
       if (code !== 0) {
         reject(
-          createTypedError(
-            redact(
-              `opencode exited with code ${code}: ${(parsed.errors.join('; ') || stderr || stdout).trim().slice(0, 800)}`,
+          attachCounts(
+            createTypedError(
+              redact(
+                `opencode exited with code ${code}: ${(parsed.errors.join('; ') || stderr || stdout).trim().slice(0, 800)}`,
+              ),
+              { sessionId: finalSessionId },
             ),
-            { sessionId: finalSessionId },
           ),
         );
         return;
       }
       if (parsed.errors.length > 0 && !parsed.text) {
         reject(
-          createTypedError(redact(`opencode error event: ${parsed.errors.join('; ')}`), {
-            sessionId: finalSessionId,
-          }),
+          attachCounts(
+            createTypedError(redact(`opencode error event: ${parsed.errors.join('; ')}`), {
+              sessionId: finalSessionId,
+            }),
+          ),
         );
         return;
       }
+      const zeroEventCounts =
+        parsed.eventCount > 0
+          ? {}
+          : { requestCount: null, toolCount: null, retryCount: null };
       resolve({
         ...parsed,
+        ...zeroEventCounts,
         sessionId: finalSessionId,
         durationSec,
       });

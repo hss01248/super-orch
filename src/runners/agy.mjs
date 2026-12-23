@@ -57,6 +57,40 @@ export function parseAgyJsonOutput(stdout) {
   }
 }
 
+export function extractAgyStreamStats(stdout) {
+  let hasStreamEvents = false;
+  let requestCount = 0;
+  let toolCount = 0;
+
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+    let evt;
+    try {
+      evt = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (evt.event === 'init' || evt.event === 'step_update') {
+      hasStreamEvents = true;
+    }
+    if (evt.event === 'step_update' && evt.step_update) {
+      const step = evt.step_update;
+      if (step.step_type === 'agent_response' && step.state === 'DONE') {
+        requestCount += 1;
+      } else if (step.step_type === 'tool' && (step.state === 'DONE' || step.state === 'ERROR')) {
+        toolCount += 1;
+      }
+    }
+  }
+
+  return {
+    hasStreamEvents,
+    requestCount: hasStreamEvents ? requestCount : null,
+    toolCount: hasStreamEvents ? toolCount : null,
+  };
+}
+
 export function parseAgyStreamJson(stdout) {
   const trimmed = (stdout || '').trim();
   if (!trimmed) {
@@ -165,25 +199,44 @@ export async function runAgyPrint({
   reporter.flush({ includeSummary: false });
 
   const durationSec = (Date.now() - startedAt) / 1000;
+  const streamStats = extractAgyStreamStats(stdout);
+  const attachCounts = (err) => {
+    err.requestCount = streamStats.requestCount;
+    err.toolCount = streamStats.toolCount;
+    return err;
+  };
   if (idleTimedOut) {
-    throw createTypedError(`agy stalled with no output for ${Math.round(effectiveIdleMs / 1000)}s`, {
-      kind: 'timeout_idle',
-      retryable: true,
-    });
+    throw attachCounts(
+      createTypedError(`agy stalled with no output for ${Math.round(effectiveIdleMs / 1000)}s`, {
+        kind: 'timeout_idle',
+        retryable: true,
+      }),
+    );
   }
   if (hardTimedOut) {
-    throw createTypedError(`agy timed out after ${Math.round(timeoutMs / 1000)}s`, {
-      kind: 'timeout_hard',
-      retryable: true,
-    });
+    throw attachCounts(
+      createTypedError(`agy timed out after ${Math.round(timeoutMs / 1000)}s`, {
+        kind: 'timeout_hard',
+        retryable: true,
+      }),
+    );
   }
   if (code !== 0) {
-    throw new Error(`agy exited with code ${code}: ${(stderr || stdout).trim().slice(0, 800)}`);
+    throw attachCounts(
+      new Error(`agy exited with code ${code}: ${(stderr || stdout).trim().slice(0, 800)}`),
+    );
   }
 
-  const parsed = parseAgyStreamJson(stdout);
+  let parsed;
+  try {
+    parsed = parseAgyStreamJson(stdout);
+  } catch (err) {
+    throw attachCounts(err);
+  }
   if (parsed.status && parsed.status !== 'SUCCESS') {
-    throw new Error(`agy status=${parsed.status}: ${parsed.error || parsed.response || ''}`);
+    throw attachCounts(
+      new Error(`agy status=${parsed.status}: ${parsed.error || parsed.response || ''}`),
+    );
   }
 
   let structuredOutput = parsed.structured_output ?? null;
@@ -200,6 +253,8 @@ export async function runAgyPrint({
     structuredOutput,
     conversationId: parsed.conversation_id || null,
     usage: parsed.usage || null,
+    requestCount: streamStats.requestCount,
+    toolCount: streamStats.toolCount,
     durationSec: parsed.duration_seconds || durationSec,
     raw: parsed,
   };
