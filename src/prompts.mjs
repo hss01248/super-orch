@@ -458,7 +458,7 @@ export const PROMPTS = {
       ...(steeringContext ? [steeringContext] : []),
       'Follow existing repository conventions and formatting. Do not touch unrelated files or leave placeholder TODOs.',
       'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.ai/blocker.md` and put `NEED_REPLAN` on its own standalone line so Neo can revise the plan. When completing normally, do NOT create `.ai/blocker.md` and do NOT mention the token `NEED_REPLAN` in your summary.',
-      'Run relevant local checks if helpful and ensure your changes compile cleanly.',
+      'Run ONLY fast, targeted checks for the files/tests you actually changed (e.g. a single test file or syntax check). Do NOT run the full `## Verify Commands` suite yourself—the harness automatically runs it once right after your turn finishes.',
     ].join(' ');
   },
 
@@ -499,7 +499,7 @@ export const PROMPTS = {
       steeringContext,
       'Follow existing repository conventions and formatting. Do not touch unrelated files or leave placeholder TODOs.',
       'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.ai/blocker.md` and put `NEED_REPLAN` on its own standalone line so Neo can revise the plan. When completing normally, do NOT create `.ai/blocker.md` and do NOT mention the token `NEED_REPLAN` in your summary.',
-      'Run relevant local checks if helpful and ensure your changes compile cleanly.',
+      'Run ONLY fast, targeted checks for the files/tests you actually changed (e.g. a single test file or syntax check). Do NOT run the full `## Verify Commands` suite yourself—the harness automatically runs it once right after your turn finishes.',
     ]
       .filter(Boolean)
       .join(' ');
@@ -622,7 +622,7 @@ export const PROMPTS = {
           ]
         : []),
       'Live verification drift check (when a Live Verification Plan exists): compare the actual `.ai/self.diff` affected surfaces against `Affected Surfaces` (including any Android/Web/Desktop files added outside the plan), check every new/modified route, Android Activity, UI label/control, assertion, and data precondition has a matching E2E case, check existing E2E Steps/Assertions are not stale after implementation changes, and check `Required Human Inputs` are still accurate. When `.live-tests/` exists, also verify L0-L3 suite selection (`Selected Suites`/`Suite Exemptions`), `Account:`/`DataMode:` redlines, `Fixtures:` manifest registration, and `Promote:`/`Tier:` annotations remain valid. Report cases-file drift/cases file findings in `.ai/self-review.md` with stable ID, `path:line`, `[blocking]`/`[recommended]`, and suggested fix; do NOT edit the cases file itself.',
-      'Directly fix any real defects you find in the codebase. Do not make cosmetic churn if code is already correct.',
+      'Directly fix any real defects you find in the codebase. Do not make cosmetic churn if code is already correct. Run ONLY targeted checks for files you actually edited (do NOT run the full `## Verify Commands` suite before or after editing—the harness runs it automatically once right after your turn when code changed).',
       'Write a concise `.ai/self-review.md` with sections `## Findings` (each with `path:line` and severity), `## Fixes Applied` (what changed and why), and `## Not Changed (Rationale)` (suspicious findings intentionally left as-is).',
       `Do NOT edit \`.ai/plan.md\`, the independent live cases file, \`.ai/review-*.md\`, or \`.ai/self.diff\`—they are protected harness inputs.${prdEnabled ? ' `.ai/prd.md` is also protected and must not be edited.' : ''}`,
     ].join(' ');
@@ -663,7 +663,7 @@ export const PROMPTS = {
       ...(steeringContext ? [steeringContext] : []),
       'Fix all Blocking Issues (`B*`) and worthwhile Recommended Improvements (`R*`) listed in `.ai/review-1.md`.',
       'Only when `.ai/review-1.md` explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + ', do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-1-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
-      'Keep changes minimal, clean, and consistent with existing code style.',
+      'Keep changes minimal, clean, and consistent with existing code style. Run ONLY targeted checks for the items you changed; do NOT run the full `## Verify Commands` suite yourself—the harness runs it once right after your turn.',
       'Do NOT edit `.ai/review-1.md`, `.ai/review-1.diff`, or `.ai/plan.md`; they are protected harness inputs.',
       'Write `.ai/fix-1-response.md` listing every review item by its stable ID as `- [fixed|not_fixed|conflict] B1 — <files changed / reason>` so Audit 2 can verify your work (include a `cases-updated` item when the cases file was legitimately updated).',
       'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
@@ -712,7 +712,7 @@ export const PROMPTS = {
       'Apply only the remaining fixes requested there, prioritizing `[blocking]` items.',
       ...(steeringContext ? [steeringContext] : []),
       'Only when the corresponding review file explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + '; do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-' + round + '-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
-      'Keep changes surgical and ensure everything builds and passes verification.',
+      'Keep changes surgical and run ONLY targeted checks for the items you changed; do NOT run the full `## Verify Commands` suite yourself—the harness runs it once right after your turn.',
       `Do NOT edit ${prevReviews}, \`.ai/review-${round}.diff\`, or \`.ai/plan.md\`; they are protected harness inputs.`,
       `Write \`.ai/fix-${round}-response.md\` listing each requested item by its stable ID as \`- [fixed|not_fixed|conflict] <ID> — <files changed / reason>\` (include a \`cases-updated\` item if the cases file was legitimately updated).`,
       'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',

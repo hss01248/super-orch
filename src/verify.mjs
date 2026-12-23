@@ -200,7 +200,11 @@ export function resolveVerifyCommands({ cwd, config, planText = '' }) {
   return { source: 'none', commands: [] };
 }
 
-export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000, logger = null } = {}) {
+export async function runSingleCommand(
+  cwd,
+  command,
+  { timeoutMs = 5 * 60 * 1000, logger = null, closeGraceMs = 1500 } = {},
+) {
   const isWin = process.platform === 'win32';
   const shellBin = isWin ? 'powershell.exe' : '/bin/sh';
   const shellArgs = isWin ? ['-NoProfile', '-Command', command] : ['-lc', command];
@@ -216,14 +220,57 @@ export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000
 
     let output = '';
     let timedOut = false;
+    let settled = false;
+    let exitCodeSeen = null;
+    let closeGraceTimer = null;
 
     const timer =
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
             killProcessTree(child);
+            // If an orphaned grandchild daemon (e.g. adb fork-server) keeps inherited stdio pipes
+            // open after the shell is killed, destroy the pipes after a short grace window so we
+            // never hang forever waiting for `close`.
+            if (!closeGraceTimer && closeGraceMs >= 0) {
+              closeGraceTimer = setTimeout(() => {
+                destroyPipes();
+                finish(exitCodeSeen ?? 124);
+              }, closeGraceMs);
+              if (typeof closeGraceTimer.unref === 'function') closeGraceTimer.unref();
+            }
           }, timeoutMs)
         : null;
+
+    const destroyPipes = () => {
+      try {
+        if (child.stdout && !child.stdout.destroyed) child.stdout.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        if (child.stderr && !child.stderr.destroyed) child.stderr.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const finish = (code, extraOutput = '') => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (closeGraceTimer) clearTimeout(closeGraceTimer);
+      unregisterActiveChild(child);
+      const exitCode = timedOut ? 124 : (code ?? 1);
+      resolve({
+        ok: !timedOut && exitCode === 0,
+        command,
+        exitCode,
+        timedOut,
+        durationSec: (Date.now() - startedAt) / 1000,
+        output: `${output}${extraOutput}`.trim(),
+      });
+    };
 
     const append = (chunk) => {
       const s = chunk.toString('utf8');
@@ -235,30 +282,22 @@ export async function runSingleCommand(cwd, command, { timeoutMs = 5 * 60 * 1000
     child.stderr.on('data', append);
 
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
-      unregisterActiveChild(child);
-      resolve({
-        ok: false,
-        command,
-        exitCode: 1,
-        timedOut: false,
-        durationSec: (Date.now() - startedAt) / 1000,
-        output: `${output}\n${err.message}`.trim(),
-      });
+      finish(1, `\n${err.message}`);
+    });
+
+    child.on('exit', (code) => {
+      exitCodeSeen = code ?? 1;
+      if (!closeGraceTimer && closeGraceMs >= 0) {
+        closeGraceTimer = setTimeout(() => {
+          destroyPipes();
+          finish(exitCodeSeen);
+        }, closeGraceMs);
+        if (typeof closeGraceTimer.unref === 'function') closeGraceTimer.unref();
+      }
     });
 
     child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
-      unregisterActiveChild(child);
-      const exitCode = timedOut ? 124 : (code ?? 1);
-      resolve({
-        ok: !timedOut && exitCode === 0,
-        command,
-        exitCode,
-        timedOut,
-        durationSec: (Date.now() - startedAt) / 1000,
-        output: output.trim(),
-      });
+      finish(code ?? exitCodeSeen ?? 1);
     });
   });
 }

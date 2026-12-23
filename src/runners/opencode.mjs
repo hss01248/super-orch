@@ -246,6 +246,57 @@ function redactErrorMessage(err, values) {
   }
 }
 
+const LOG_TRUNCATE_DEFAULT_MAX = 1500;
+
+function truncateLogString(value, maxChars = LOG_TRUNCATE_DEFAULT_MAX) {
+  if (typeof value !== 'string' || value.length <= maxChars) return value;
+  const head = Math.max(0, Math.min(1000, Math.floor(maxChars * 0.7)));
+  const tail = Math.max(0, Math.min(200, maxChars - head));
+  const omitted = Math.max(0, value.length - head - tail);
+  return `${value.slice(0, head)}\n... [truncated ${omitted} chars in run.log] ...\n${tail > 0 ? value.slice(value.length - tail) : ''}`;
+}
+
+export function formatOpencodeLogEvent(evt, { maxChars = LOG_TRUNCATE_DEFAULT_MAX } = {}) {
+  if (!evt || typeof evt !== 'object' || evt.type !== 'tool_use' || !evt.part?.state) {
+    return evt;
+  }
+  const state = evt.part.state;
+  const nextState = { ...state };
+  if (typeof nextState.output === 'string') {
+    nextState.output = truncateLogString(nextState.output, maxChars);
+  }
+  if (typeof nextState.rawInput === 'string') {
+    nextState.rawInput = truncateLogString(nextState.rawInput, maxChars);
+  }
+  if (nextState.input && typeof nextState.input === 'object') {
+    const nextInput = { ...nextState.input };
+    for (const key of ['content', 'text', 'oldString', 'old_string', 'newString', 'new_string']) {
+      if (typeof nextInput[key] === 'string') {
+        nextInput[key] = truncateLogString(nextInput[key], maxChars);
+      }
+    }
+    nextState.input = nextInput;
+  }
+  if (nextState.metadata && typeof nextState.metadata === 'object') {
+    const nextMeta = { ...nextState.metadata };
+    if (Array.isArray(nextMeta.content)) {
+      nextMeta.content = nextMeta.content.map((item) =>
+        item && typeof item === 'object' && typeof item.text === 'string'
+          ? { ...item, text: truncateLogString(item.text, Math.min(maxChars, 400)) }
+          : item,
+      );
+    }
+    nextState.metadata = nextMeta;
+  }
+  return {
+    ...evt,
+    part: {
+      ...evt.part,
+      state: nextState,
+    },
+  };
+}
+
 export async function runOpencode({
   cwd,
   prompt,
@@ -363,9 +414,12 @@ export async function runOpencode({
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        if (logger) logger.raw(redact(`[opencode:out] ${trimmed}\n`));
         try {
           const evt = JSON.parse(trimmed);
+          if (logger) {
+            const logEvt = evt.type === 'tool_use' ? formatOpencodeLogEvent(evt) : evt;
+            logger.raw(redact(`[opencode:out] ${JSON.stringify(logEvt)}\n`));
+          }
           if (evt.sessionID && evt.sessionID !== detectedSessionId) {
             detectedSessionId = evt.sessionID;
             if (onSessionId) {
@@ -386,7 +440,7 @@ export async function runOpencode({
             reporter.recordMessage(redact(evt.part.text));
           }
         } catch {
-          // ignore non-json line
+          if (logger) logger.raw(redact(`[opencode:out] ${truncateLogString(trimmed, 4000)}\n`));
         }
       }
     });

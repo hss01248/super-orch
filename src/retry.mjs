@@ -17,6 +17,15 @@ const TRANSIENT_NETWORK_PATTERNS = [
   /\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE)\b/i,
   /socket hang up|fetch failed|network error|connection (reset|closed|refused|timed out)/i,
   /stream.*(closed|aborted|interrupted|terminated)|unexpected end of json/i,
+  // Go net/http, TLS, HTTP/2 and proxy transport failures (e.g. agy CLI)
+  /:\s*(?:unexpected\s+)?EOF\b/i,
+  /\btls\s+handshake\s+timeout\b/i,
+  /\bi\/o\s+timeout\b/i,
+  /\bcontext\s+deadline\s+exceeded\b/i,
+  /\bproxyconnect\s+tcp\b/i,
+  /http2:\s*(?:client|server)\s+connection\s+lost/i,
+  /\bwsarecv\b.*forcibly\s+closed/i,
+  /\bwebsocket\s+closed\s+with\s+code\s+1006\b/i,
 ];
 
 export function createTypedError(message, { kind = null, retryable = undefined, sessionId = null } = {}) {

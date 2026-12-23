@@ -263,6 +263,29 @@ export function formatLocalTime(input = new Date(), { withOffset = false } = {})
   return `${base} (${sign}${offH}:${offM})`;
 }
 
+export function rotateRunLog(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
+  const aiDir = getAiDir(cwd);
+  const logFile = getLogPath(cwd);
+  if (!fs.existsSync(logFile)) return { rotated: false, prevPath: null };
+  try {
+    const stat = fs.statSync(logFile);
+    if (!stat.isFile() || stat.size === 0) return { rotated: false, prevPath: null };
+    ensureAiDir(cwd, { liveTestsDir });
+    const prevPath = path.join(aiDir, 'run.log.prev');
+    if (fs.existsSync(prevPath)) {
+      try {
+        fs.unlinkSync(prevPath);
+      } catch {
+        // ignore stale prev cleanup errors
+      }
+    }
+    fs.renameSync(logFile, prevPath);
+    return { rotated: true, prevPath, previousBytes: stat.size };
+  } catch {
+    return { rotated: false, prevPath: null };
+  }
+}
+
 export function createLogger(cwd, { silent = false, liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
   ensureAiDir(cwd, { liveTestsDir });
   const logFile = getLogPath(cwd);
