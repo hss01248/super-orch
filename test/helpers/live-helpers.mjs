@@ -244,8 +244,9 @@ export function liveResult(overrides = {}) {
 
 export function writeLiveReport(dir, obj, { topText = '' } = {}) {
   const content = `${topText ? `${topText}\n\n` : ''}# Live Verify Report\n\n${liveFence(obj)}\n`;
-  fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
-  fs.writeFileSync(path.join(dir, '.ai', 'e2e-report.md'), content, 'utf8');
+  const reportPath = getRuntimePath(dir, 'e2e-report.md');
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+  fs.writeFileSync(reportPath, content, 'utf8');
   return content;
 }
 
@@ -253,6 +254,7 @@ export function makeLiveReply(obj, text = 'Live verification complete.') {
   return `${text}\n\n${liveFence(obj)}`;
 }
 
+import { getRuntimePath } from '../../src/paths.mjs';
 export function makeLiveDeps({
   dir,
   git,
@@ -319,7 +321,8 @@ export function makeLiveDeps({
   const agy = async (opts) => {
     agyCalls.push(opts);
     if (opts.schemaName === 'audit-1-verdict') {
-      fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# Audit 1\nLGTM\n', 'utf8');
+      fs.mkdirSync(path.dirname(getRuntimePath(dir, 'review-1.md')), { recursive: true });
+      fs.writeFileSync(getRuntimePath(dir, 'review-1.md'), '# Audit 1\nLGTM\n', 'utf8');
       return {
         text: 'ok',
         structuredOutput: {

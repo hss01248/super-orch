@@ -255,7 +255,7 @@ export function renderStatsAppendix(stats) {
 
 export function renderHistoricalStats(hist) {
   if (!hist || !hist.runs || hist.runs.length === 0) {
-    return 'No archived Super-Orch runs found under .ai/archive/.';
+    return 'No archived Super-Orch runs found under .super-orch/runtime/archive/.';
   }
   const u = hist.totals.usage;
   const modelHeaders = ['模型', '调用', '请求', '工具', '总耗时 & 占比', '输入(新)', '缓存命中', '输出', '思考'];

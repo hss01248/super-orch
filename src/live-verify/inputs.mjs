@@ -6,6 +6,7 @@ import {
   mergeRequiredHumanInputsWithAccounts,
 } from '../live-assets.mjs';
 import { LIVE_VERIFY_PLACEHOLDER_RE } from './constants.mjs';
+import { getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 
 export function normalizeManualTaskId(taskId) {
   return String(taskId || '')
@@ -181,11 +182,11 @@ export function parseRequiredHumanInputs(text) {
 }
 
 export function getLiveInputsFilePath(cwd) {
-  return path.join(path.resolve(cwd || process.cwd()), '.ai', 'live-inputs.local.env');
+  return getRuntimePath(path.resolve(cwd || process.cwd()), 'live-inputs.local.env');
 }
 
 /**
- * Create `.ai/live-inputs.local.env` once. Never overwrites or rewrites an existing file.
+ * Create `<runtime>/live-inputs.local.env` once. Never overwrites or rewrites an existing file.
  */
 export function generateLiveInputsTemplate(cwdOrInputs, maybeInputs = null, options = {}) {
   let cwd = null;
@@ -222,11 +223,11 @@ export function generateLiveInputsTemplate(cwdOrInputs, maybeInputs = null, opti
   const resolvedCwd = cwd ? path.resolve(cwd) : null;
   const resolvedFile = filePath
     ? path.resolve(filePath)
-    : path.join(resolvedCwd || process.cwd(), '.ai', 'live-inputs.local.env');
+    : getRuntimePath(resolvedCwd || process.cwd(), 'live-inputs.local.env');
   const relPath =
     resolvedCwd && !path.relative(resolvedCwd, resolvedFile).startsWith('..')
       ? path.relative(resolvedCwd, resolvedFile).replace(/\\/g, '/')
-      : '.ai/live-inputs.local.env';
+      : getRuntimeRelPath(resolvedCwd || process.cwd(), 'live-inputs.local.env');
   if (fs.existsSync(resolvedFile)) {
     return { created: false, skipped: true, exists: true, path: resolvedFile, relPath };
   }
@@ -242,7 +243,7 @@ export function generateLiveInputsTemplate(cwdOrInputs, maybeInputs = null, opti
       : [];
   const lines = [
     '# Super-Orch Live Verify local human inputs (PRIVATE — do not commit)',
-    '# This file is local-only and lives under .ai/ (excluded from git).',
+    '# This file is local-only and lives under .super-orch/runtime/ (excluded from git).',
     '# OS environment variables take precedence over values in this file.',
     '# Fill required entries below; secret values are redacted from logs/summary/notifications.',
     '',

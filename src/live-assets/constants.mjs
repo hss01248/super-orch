@@ -1,8 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import {
+  DEFAULT_LIVE_TESTS_DIR,
+  getReservedLiveTestsReason,
+} from '../paths.mjs';
 
-export const DEFAULT_LIVE_TESTS_DIR = '.live-tests';
+export { DEFAULT_LIVE_TESTS_DIR };
 export const DEFAULT_LIVE_FIXTURE_MAX_BYTES = 1024 * 1024;
 export const LIVE_SUITE_TIERS = ['smoke', 'core', 'branch', 'regression'];
 export const LIVE_TIER_LABELS = {
@@ -115,8 +119,9 @@ export function validateLiveTestsDir(cwd, rawDir) {
   if (segments.length === 0) {
     return invalidLiveTestsDirResult('path is empty');
   }
-  if (RESERVED_LIVE_TESTS_TOP_SEGMENTS.has(segments[0].toLowerCase())) {
-    return invalidLiveTestsDirResult(`path is reserved for harness artifacts: ${posixNorm}`);
+  const reservedReason = getReservedLiveTestsReason(posixNorm);
+  if (reservedReason) {
+    return invalidLiveTestsDirResult(reservedReason);
   }
   if (segments.some((seg) => seg === '.' || seg === '..')) {
     return invalidLiveTestsDirResult('path contains invalid segment');

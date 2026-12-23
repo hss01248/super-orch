@@ -88,8 +88,8 @@ test('P2 log rotation: rotateRunLog moves existing run.log to run.log.prev', () 
   try {
     const logger = createLogger(dir, { silent: true });
     logger.info('old-run-entry');
-    const logPath = path.join(dir, '.ai', 'run.log');
-    const prevPath = path.join(dir, '.ai', 'run.log.prev');
+    const logPath = path.join(dir, '.super-orch', 'runtime', 'run.log');
+    const prevPath = path.join(dir, '.super-orch', 'runtime', 'run.log.prev');
     assert.equal(fs.existsSync(logPath), true);
 
     const res = rotateRunLog(dir);

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isInsideRuntimeDir } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -98,7 +99,7 @@ export async function runStage2BtwRefine(ctx) {
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
           throw createTypedError(
-            'DeepSeek modified repository files outside .ai/ during btw_refine; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+            'DeepSeek modified repository files outside .super-orch/runtime/ during btw_refine; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
@@ -164,7 +165,7 @@ export async function runStage2BtwRefine(ctx) {
               const planAfter = getPlanText();
               const info = inspectPlan(planAfter);
               const rel = info.casesFileRelPath || info.casesFile?.relPath;
-              if (rel && !rel.startsWith('.ai/') && !set.has(rel)) set.add(rel);
+              if (rel && !isInsideRuntimeDir(rel) && !set.has(rel)) set.add(rel);
             } catch {
               // fall back to pre-answer excludes
             }
@@ -183,7 +184,7 @@ export async function runStage2BtwRefine(ctx) {
             ensureReviewMetrics().sourceGuardTriggered += 1;
             saveState(cwd, state);
             throw createTypedError(
-              'Neo modified repository files outside .ai/ during btw_refine; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+              'Neo modified repository files outside .super-orch/runtime/ during btw_refine; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
               { kind: 'non_retryable', retryable: false },
             );
           }

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 import {
   evaluateLiveCoverage,
   inspectLiveVerificationPlan,
@@ -172,7 +173,7 @@ export function computeBtwRoutingPlan({
   processedId = null,
   wasCompleted = false,
 }) {
-  const planPath = path.join(cwd, '.ai', 'plan.md');
+  const planPath = getRuntimePath(cwd, 'plan.md');
   const oldPlan = oldPlanText !== null ? oldPlanText : readTextIfExists(planPath) || '';
   const newPlan = newPlanText !== null ? newPlanText : oldPlan;
   let oldCases = oldCasesText;
@@ -299,6 +300,7 @@ export function computeBtwRoutingPlan({
     restart = true;
   }
 
+  const runtimeRel = getRuntimeRelPath(cwd);
   const finishedStep = justFinishedStep || null;
   if (action === 'delta_implement' && finishedStep) {
     const plainAuditMatch = /^audit_(\d+)$/.exec(finishedStep);
@@ -311,7 +313,7 @@ export function computeBtwRoutingPlan({
       const info = state?.steps?.[stepName] || {};
       const blockingCount = Number(info.blockingCount || 0);
       const actionItemsCount = Number(info.actionItemsCount || 0);
-      const sourceFile = isPostLiveAudit ? '.ai/review-post-live.md' : `.ai/review-${round}.md`;
+      const sourceFile = isPostLiveAudit ? `${runtimeRel}/review-post-live.md` : `${runtimeRel}/review-${round}.md`;
       if (!fixDone && (blockingCount > 0 || actionItemsCount > 0)) {
         const resolvedProcessedId =
           processedId || bundle?.primaryId || bundle?.id || bundle?.ids?.at(-1) || 'merged';
@@ -321,7 +323,7 @@ export function computeBtwRoutingPlan({
           ...(isPostLiveAudit ? { kind: 'audit_post_live' } : {}),
           sourceFile,
           processedId: resolvedProcessedId,
-          targetRelative: `.ai/btw/processed/${resolvedProcessedId}/merged-review.md`,
+          targetRelative: `${runtimeRel}/btw/processed/${resolvedProcessedId}/merged-review.md`,
           blockingCount,
           actionItemsCount,
         };
@@ -402,7 +404,7 @@ export function buildBtwRoutingPlan(...args) {
     }
   }
   const { config } = resolveStateAndConfig(cwd, { state: state === null ? undefined : state, config: ctx.config });
-  const planPath = path.join(cwd, '.ai', 'plan.md');
+  const planPath = getRuntimePath(cwd, 'plan.md');
   const oldPlanText = ctx.oldPlanText !== undefined ? ctx.oldPlanText : readTextIfExists(planPath) || '';
   const newPlanText =
     ctx.newPlanText !== undefined

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { getRuntimeRelPath } from '../../paths.mjs';
 import {
   saveState,
 } from '../../state.mjs';
@@ -383,11 +384,12 @@ export async function runStage7VerifyPhase(ctx, s7) {
               Number.isFinite(configuredWaitTimeout) && configuredWaitTimeout >= 0
                 ? Math.trunc(configuredWaitTimeout)
                 : 600000;
+            const liveInputsRel = getRuntimeRelPath(cwd, 'live-inputs.local.env');
             state.liveVerifyWait = {
               active: true,
               startedAt: new Date().toISOString(),
               timeoutMs: waitTimeoutMs,
-              inputsFile: '.ai/live-inputs.local.env',
+              inputsFile: liveInputsRel,
               humanAction: waitRecord.humanAction,
               missingEnvKeys: [...waitReadiness.missingEnvKeys],
               missingManualTasks: [...waitReadiness.missingManualTasks],
@@ -410,7 +412,7 @@ export async function runStage7VerifyPhase(ctx, s7) {
             await notifyStage7HumanOnce(waitRecord);
             if (waitUsesTty) {
               logger.info(
-                `[Stage 7] 正在终端等待人工操作：${waitRecord.humanAction}。本地输入文件：.ai/live-inputs.local.env；缺失项：${
+                `[Stage 7] 正在终端等待人工操作：${waitRecord.humanAction}。本地输入文件：${liveInputsRel}；缺失项：${
                   [
                     ...waitReadiness.missingEnvKeys,
                     ...waitReadiness.missingManualTasks,
@@ -426,7 +428,7 @@ export async function runStage7VerifyPhase(ctx, s7) {
             try {
               waitRes = await liveWaitFn({
                 humanAction: waitRecord.humanAction,
-                inputsFile: '.ai/live-inputs.local.env',
+                inputsFile: liveInputsRel,
                 missingItems: waitReadiness.missingItems,
                 timeoutMs: waitTimeoutMs,
                 stdin: waitStdin,
@@ -467,7 +469,7 @@ export async function runStage7VerifyPhase(ctx, s7) {
                 state.liveVerifyNeedsHuman = normalizeStage7HumanRecord({
                   ...waitRecord,
                   comment: null,
-                  humanAction: `${waitRecord.humanAction}（仍缺少输入: ${stillMissing.join(', ') || 'required inputs'}；请补充 .ai/live-inputs.local.env 后运行 super-orch --resume）`,
+                  humanAction: `${waitRecord.humanAction}（仍缺少输入: ${stillMissing.join(', ') || 'required inputs'}；请补充 ${liveInputsRel} 后运行 super-orch --resume）`,
                 });
                 state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
                 saveState(cwd, state);

@@ -146,7 +146,7 @@ export function formatLiveVerifyPreflightNotes(info) {
   }
   if (info.casesFileMissing || info.casesFileUnreadable) {
     notes.push(
-      `Live Verification Plan Test Cases File missing or unreadable: ${info.casesFileRelPath || info.testCasesFileRaw || '.ai/live-verify-cases.md'}`,
+      `Live Verification Plan Test Cases File missing or unreadable: ${info.casesFileRelPath || info.testCasesFileRaw || '.super-orch/runtime/live-verify-cases.md'}`,
     );
   }
   if ((info.duplicateCaseIds || []).length > 0) {

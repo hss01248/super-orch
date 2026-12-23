@@ -398,7 +398,7 @@ test('pipeline: refine-ask fails fast if DeepSeek edits business files', async (
 
     await assert.rejects(
       () => runPipeline({ cwd: dir, config: resolveConfig(dir), mode: 'from-plan', deps }),
-      /modified repository files outside \.ai\/ during refine-ask/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during refine-ask/,
     );
     assert.ok(fs.readFileSync(path.join(dir, 'app.js'), 'utf8').includes('HACKED_DURING_REFINE'));
     assert.equal(loadState(dir).status, 'failed');
@@ -871,7 +871,7 @@ test('pipeline: refine-ask restores plan.md on code-edit fail-fast and refine-an
             },
           },
         }),
-      /modified repository files outside \.ai\/ during refine-ask/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during refine-ask/,
     );
     const restoredPlan = fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8');
     assert.ok(!restoredPlan.includes('CORRUPTED PLAN'));
@@ -910,7 +910,7 @@ test('pipeline: refine-ask restores plan.md on code-edit fail-fast and refine-an
             },
           },
         }),
-      /modified repository files outside \.ai\/ during refine-answer/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during refine-answer/,
     );
     assert.ok(!fs.readFileSync(path.join(dir, '.ai', 'plan.md'), 'utf8').includes('NEO CORRUPTED PLAN'));
 
@@ -1180,7 +1180,7 @@ test('pipeline: Neo audit source edits fail fast and restore workspace to checkp
             },
           },
         }),
-      /modified repository files outside \.ai\/ during audit_1/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during audit_1/,
     );
 
     const app = fs.readFileSync(path.join(dir, 'app.js'), 'utf8');
@@ -1241,7 +1241,7 @@ test('pipeline: Neo replan source edits fail fast without auto-resetting coder w
             },
           },
         }),
-      /modified repository files outside \.ai\/ during replan/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during replan/,
     );
 
     const app = fs.readFileSync(path.join(dir, 'app.js'), 'utf8');
@@ -1379,7 +1379,7 @@ test('audit/review prompts declare output contract, evidence format, and protect
 
   const fix1 = PROMPTS.coderFixAudit1();
   assert.ok(fix1.includes('fix-1-response.md'));
-  assert.ok(fix1.includes('Do NOT edit `.ai/review-1.md`, `.ai/review-1.diff`, or `.ai/plan.md`'));
+  assert.ok(fix1.includes('Do NOT edit `.super-orch/runtime/review-1.md`, `.super-orch/runtime/review-1.diff`, or `.super-orch/runtime/plan.md`'));
 
   const fix2 = PROMPTS.coderFixAudit2();
   assert.ok(fix2.includes('fix-2-response.md'));
@@ -1387,7 +1387,7 @@ test('audit/review prompts declare output contract, evidence format, and protect
 
   const selfReview = PROMPTS.coderSelfReviewFresh();
   assert.ok(selfReview.includes('self-review.md'));
-  assert.ok(selfReview.includes('Do NOT edit `.ai/plan.md`'));
+  assert.ok(selfReview.includes('Do NOT edit `.super-orch/runtime/plan.md`'));
 });
 
 test('verify suite clears stale verify-error.log on a passing run', async () => {
@@ -1814,7 +1814,7 @@ test('pipeline: fix_1 replan forces audit_2 and maxAuditRounds=3 + strictAudit g
       },
       agy: async (opts) => {
         if (opts.schemaName === 'replan-decision-1') {
-          sawReview1InReplan = opts.prompt.includes('.ai/review-1.md');
+          sawReview1InReplan = opts.prompt.includes('.super-orch/runtime/review-1.md');
           return {
             text: 'patch',
             structuredOutput: { decision: 'PATCH_PLAN', root_cause: 'conflict', scope_changed: false, handoff_note: 'fix cleanly' },
@@ -1920,7 +1920,7 @@ test('pipeline: report source-edit guard fails fast and replan does not burn bud
             }),
           },
         }),
-      /modified repository files outside \.ai\/ during report generation/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during report generation/,
     );
     assert.equal(loadState(dir1).status, 'failed');
     assert.equal(loadState(dir1).reviewMetrics.sourceGuardTriggered, 1);
@@ -1962,7 +1962,7 @@ test('pipeline: report source-edit guard fails fast and replan does not burn bud
             },
           },
         }),
-      /modified repository files outside \.ai\/ during replan/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during replan/,
     );
     assert.equal(loadState(dir2).replanCount, 0, 'failed/tampered replan must not burn replan budget');
     assert.ok(!fs.readFileSync(path.join(dir2, '.ai', 'plan.md'), 'utf8').includes('CORRUPTED'));

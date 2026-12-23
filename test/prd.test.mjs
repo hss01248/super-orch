@@ -237,6 +237,7 @@ function makePrdPipelinePlan({
   ].join('\n');
 }
 
+import { getRuntimePath } from '../src/paths.mjs';
 function createPrdPipelineDeps({
   dir,
   git = createGitGuard(),
@@ -289,15 +290,15 @@ function createPrdPipelineDeps({
     if (!opts.schemaName) {
       fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
       if (/pure-business Product Requirements Document/i.test(opts.prompt)) {
-        fs.writeFileSync(path.join(dir, '.ai', 'prd.md'), makePrdDoc(), 'utf8');
+        fs.writeFileSync(getRuntimePath(dir, 'prd.md'), makePrdDoc(), 'utf8');
         return { text: 'prd', structuredOutput: null, conversationId: 'c_prd', durationSec: 1, usage: { total_tokens: 10 } };
       }
       if (/confirmed product documentation/i.test(opts.prompt)) {
-        fs.writeFileSync(path.join(dir, '.ai', 'plan.md'), makePrdPipelinePlan(), 'utf8');
+        fs.writeFileSync(getRuntimePath(dir, 'plan.md'), makePrdPipelinePlan(), 'utf8');
         return { text: 'plan', structuredOutput: null, conversationId: 'c_plan', durationSec: 1, usage: { total_tokens: 10 } };
       }
-      if (/Read `\.ai\/task\.md`/.test(opts.prompt)) {
-        fs.writeFileSync(path.join(dir, '.ai', 'plan.md'), makePrdPipelinePlan(), 'utf8');
+      if (/Read `(?:\.super-orch\/runtime|\.ai)\/task\.md`/.test(opts.prompt)) {
+        fs.writeFileSync(getRuntimePath(dir, 'plan.md'), makePrdPipelinePlan(), 'utf8');
         return { text: 'plan', structuredOutput: null, conversationId: 'c_plan2', durationSec: 1, usage: { total_tokens: 10 } };
       }
     }
@@ -353,8 +354,8 @@ function extractReportLinkTarget(text) {
 
 test('prd module: pure-business inspection, source resolution, formal publish, and idempotent report linking', () => {
   assert.equal(DEFAULT_PRD_DIR, 'docs/prd');
-  assert.equal(DEFAULT_PRD_FILE, '.ai/prd.md');
-  assert.equal(DEFAULT_PRD_INITIAL_FILE, '.ai/prd-initial.md');
+  assert.equal(DEFAULT_PRD_FILE, '.super-orch/runtime/prd.md');
+  assert.equal(DEFAULT_PRD_INITIAL_FILE, '.super-orch/runtime/prd-initial.md');
   for (const heading of [
     '## 1. 需求背景与目标',
     '## 2. 业务核心改动',
@@ -472,17 +473,17 @@ test('prd module: pure-business inspection, source resolution, formal publish, a
 
     const staged = loadAndStageFromPrd(dir, 'notes/product.md', { prdDir: 'docs/prd' });
     assert.equal(staged.insidePrdDir, false);
-    assert.equal(fs.readFileSync(path.join(dir, '.ai', 'prd.md'), 'utf8'), validText);
-    assert.equal(fs.readFileSync(path.join(dir, '.ai', 'prd-initial.md'), 'utf8'), validText);
-    fs.writeFileSync(path.join(dir, '.ai', 'prd.md'), `${validText}\n<!-- edited -->\n`, 'utf8');
+    assert.equal(fs.readFileSync(path.join(dir, '.super-orch', 'runtime', 'prd.md'), 'utf8'), validText);
+    assert.equal(fs.readFileSync(path.join(dir, '.super-orch', 'runtime', 'prd-initial.md'), 'utf8'), validText);
+    fs.writeFileSync(path.join(dir, '.super-orch', 'runtime', 'prd.md'), `${validText}\n<!-- edited -->\n`, 'utf8');
     assert.equal(snapshotInitialPrdIfMissing(dir), false, 'existing prd-initial.md must not be overwritten');
-    assert.equal(fs.readFileSync(path.join(dir, '.ai', 'prd-initial.md'), 'utf8'), validText);
+    assert.equal(fs.readFileSync(path.join(dir, '.super-orch', 'runtime', 'prd-initial.md'), 'utf8'), validText);
 
     const fixedNow = new Date(2026, 11, 23, 10, 0, 0);
     const published = publishFormalPrd(dir, {
       prdDir: 'docs/prd',
       slug: 'My Feature',
-      prdPath: '.ai/prd.md',
+      prdPath: '.super-orch/runtime/prd.md',
       now: fixedNow,
     });
     assert.equal(published.inPlace, false);
@@ -490,11 +491,11 @@ test('prd module: pure-business inspection, source resolution, formal publish, a
     assert.ok(fs.existsSync(published.fullPath));
 
     const firstPublishedText = fs.readFileSync(published.fullPath, 'utf8');
-    fs.writeFileSync(path.join(dir, '.ai', 'prd.md'), `${validText}\n<!-- second publish -->\n`, 'utf8');
+    fs.writeFileSync(path.join(dir, '.super-orch', 'runtime', 'prd.md'), `${validText}\n<!-- second publish -->\n`, 'utf8');
     const secondPublished = publishFormalPrd(dir, {
       prdDir: 'docs/prd',
       slug: 'My Feature',
-      prdPath: '.ai/prd.md',
+      prdPath: '.super-orch/runtime/prd.md',
       now: fixedNow,
     });
     assert.equal(secondPublished.inPlace, false);
@@ -509,19 +510,19 @@ test('prd module: pure-business inspection, source resolution, formal publish, a
     const inPlace = publishFormalPrd(dir, {
       prdDir: 'docs/prd',
       slug: 'ignored',
-      prdPath: '.ai/prd.md',
+      prdPath: '.super-orch/runtime/prd.md',
       sourcePath: 'docs/prd/existing.md',
       sourceInsidePrdDir: true,
       now: fixedNow,
     });
     assert.equal(inPlace.inPlace, true);
     assert.equal(inPlace.displayPath, 'docs/prd/existing.md');
-    assert.equal(fs.readFileSync(inside, 'utf8'), fs.readFileSync(path.join(dir, '.ai', 'prd.md'), 'utf8'));
+    assert.equal(fs.readFileSync(inside, 'utf8'), fs.readFileSync(path.join(dir, '.super-orch', 'runtime', 'prd.md'), 'utf8'));
 
     const traversal = publishFormalPrd(dir, {
       prdDir: 'docs/prd',
       slug: 'safe-fallback',
-      prdPath: '.ai/prd.md',
+      prdPath: '.super-orch/runtime/prd.md',
       sourcePath: '../escape.md',
       sourceInsidePrdDir: true,
       now: fixedNow,
@@ -530,12 +531,12 @@ test('prd module: pure-business inspection, source resolution, formal publish, a
     assert.equal(traversal.displayPath, 'docs/prd/2026-12-23-safe-fallback.md');
     assert.equal(fs.existsSync(path.join(dir, '..', 'escape.md')), false);
 
-    fs.writeFileSync(path.join(dir, '.ai', 'prd.md'), makePrdDoc({ secret: true }), 'utf8');
+    fs.writeFileSync(path.join(dir, '.super-orch', 'runtime', 'prd.md'), makePrdDoc({ secret: true }), 'utf8');
     assert.equal(
       publishFormalPrd(dir, {
         prdDir: 'docs/prd',
         slug: 'secret-blocked',
-        prdPath: '.ai/prd.md',
+        prdPath: '.super-orch/runtime/prd.md',
         now: fixedNow,
       }),
       null,
@@ -547,7 +548,7 @@ test('prd module: pure-business inspection, source resolution, formal publish, a
       publishFormalPrd(dir, {
         prdDir: null,
         slug: 'disabled',
-        prdPath: '.ai/prd.md',
+        prdPath: '.super-orch/runtime/prd.md',
         now: fixedNow,
       }),
       null,
@@ -625,7 +626,7 @@ test('config/CLI: PRD defaults, validation, resume snapshot, --init-prd, flags, 
     const cli = path.resolve('bin/super-orch.mjs');
     const initOut = execFileSync(process.execPath, [cli, '--init-prd'], { cwd: dir, encoding: 'utf8' });
     assert.match(initOut, /Created/);
-    const prdPath = path.join(dir, '.ai', 'prd.md');
+    const prdPath = path.join(dir, '.super-orch', 'runtime', 'prd.md');
     assert.equal(fs.readFileSync(prdPath, 'utf8'), PRD_TEMPLATE);
     fs.writeFileSync(prdPath, '# CUSTOM PRD MARKER\n', 'utf8');
     const initAgain = execFileSync(process.execPath, [cli, '--init-prd'], { cwd: dir, encoding: 'utf8' });
@@ -716,7 +717,7 @@ test('config/CLI: PRD defaults, validation, resume snapshot, --init-prd, flags, 
       calls: [],
       updatedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(path.join(dir, '.ai', 'state.json'), JSON.stringify(statusState), 'utf8');
+    fs.writeFileSync(path.join(dir, '.super-orch', 'runtime', 'state.json'), JSON.stringify(statusState), 'utf8');
     const statusOut = execFileSync(process.execPath, [cli, '--status'], { cwd: dir, encoding: 'utf8' });
     const statusJson = JSON.parse(statusOut.trim());
     assert.equal(statusJson.prdEnabled, true);
@@ -731,6 +732,7 @@ test('config/CLI: PRD defaults, validation, resume snapshot, --init-prd, flags, 
 
 test('pipeline: --task generates PRD, pauses at prd_gate, resumes from human-edited PRD, publishes linked docs and archives PRD files', async () => {
   const dir = makeTempGitRepo();
+  fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
   try {
     const harness = createPrdPipelineDeps({
       dir,
@@ -773,7 +775,7 @@ test('pipeline: --task generates PRD, pauses at prd_gate, resumes from human-edi
     assert.ok(paused.prdGateNeedsHuman);
     assert.equal(paused.prdGateNeedsHuman.prdFile, '.ai/prd.md');
     assert.equal(paused.prdGateNeedsHuman.mode, 'task');
-    assert.match(paused.prdGateNeedsHuman.reason, /\.ai\/prd\.md/);
+    assert.match(paused.prdGateNeedsHuman.reason, /(?:\.super-orch\/runtime|\.ai)\/prd\.md/);
     assert.ok(paused.completedSteps.includes('prd'));
     assert.ok(!paused.completedSteps.includes('prd_gate'));
     assert.ok(!paused.completedSteps.includes('plan'));
@@ -821,7 +823,7 @@ test('pipeline: --task generates PRD, pauses at prd_gate, resumes from human-edi
     assert.equal(harness.agyCalls.filter((c) => /pure-business Product Requirements Document/.test(c.prompt || '')).length, 1);
     const planPromptCall = harness.agyCalls.find((c) => /confirmed product documentation/.test(c.prompt || ''));
     assert.ok(planPromptCall, 'resumed plan step should call neoPlanFromPrd');
-    assert.equal(planPromptCall.prompt.includes('`.ai/prd.md`'), true);
+    assert.equal(planPromptCall.prompt.includes('`.super-orch/runtime/prd.md`'), true);
 
     const finalPrd = fs.readFileSync(path.join(dir, '.ai', 'prd.md'), 'utf8');
     assert.ok(finalPrd.includes('人工确认补充'));
@@ -829,8 +831,8 @@ test('pipeline: --task generates PRD, pauses at prd_gate, resumes from human-edi
     assert.equal(fs.readFileSync(path.join(dir, '.ai', 'prd-initial.md'), 'utf8'), initialPrd);
     assert.equal(fs.existsSync(path.join(dir, '.ai', 'prd-sync.diff')), false);
     const syncPromptCall = harness.opencodeCalls.find((c) => c.title === 'Super-Orch sync-prd');
-    assert.ok(syncPromptCall.prompt.includes('.ai/prd-sync.diff'));
-    assert.ok(syncPromptCall.prompt.includes('.ai/prd.md'));
+    assert.ok(syncPromptCall.prompt.includes('.super-orch/runtime/prd-sync.diff'));
+    assert.ok(syncPromptCall.prompt.includes('.super-orch/runtime/prd.md'));
 
     assert.ok(state.publishedPrd);
     assert.equal(state.publishedPrd.inPlace, false);
@@ -908,6 +910,7 @@ test('pipeline: --task generates PRD, pauses at prd_gate, resumes from human-edi
 
 test('pipeline: --from-prd updates in place when source lives in prdDir and publishes outside sources into docs/prd', async () => {
   const dir1 = makeTempGitRepo();
+  fs.mkdirSync(path.join(dir1, '.ai'), { recursive: true });
   const dir2 = makeTempGitRepo();
   try {
     fs.mkdirSync(path.join(dir1, 'docs', 'prd'), { recursive: true });
@@ -968,9 +971,9 @@ test('pipeline: --from-prd updates in place when source lives in prdDir and publ
       dir: dir2,
       onOpencode: async (opts) => {
         if (opts.title === 'Super-Orch sync-prd') {
-          const current = fs.readFileSync(path.join(dir2, '.ai', 'prd.md'), 'utf8');
+          const current = fs.readFileSync(path.join(dir2, '.super-orch', 'runtime', 'prd.md'), 'utf8');
           fs.writeFileSync(
-            path.join(dir2, '.ai', 'prd.md'),
+            path.join(dir2, '.super-orch', 'runtime', 'prd.md'),
             current.replace('## 6. 变更记录\n', '## 6. 变更记录\n- 2026-12-23: 终版校准发布到 docs/prd\n'),
             'utf8',
           );
@@ -1044,14 +1047,14 @@ test('pipeline: PRD protection in refine-ask/coder stages, refine-answer update 
     assert.ok(res1.state.reviewMetrics.protectedAiRestoredCount >= 2);
     assert.ok((res1.state.steps.implement.protectedAiRestored || []).includes('prd.md'));
     const refineAskPrompt = h1.opencodeCalls.find((c) => c.title.startsWith('Super-Orch refine-ask')).prompt;
-    assert.match(refineAskPrompt, /\.ai\/prd\.md/);
+    assert.match(refineAskPrompt, /\.super-orch\/runtime\/prd\.md/);
     assert.match(refineAskPrompt, /READ-ONLY/);
     const selfReviewPrompt = h1.opencodeCalls.find((c) => c.title.startsWith('Super-Orch self-review')).prompt;
     assert.match(selfReviewPrompt, /Requirement compliance audit/);
-    assert.match(selfReviewPrompt, /\.ai\/prd\.md/);
+    assert.match(selfReviewPrompt, /\.super-orch\/runtime\/prd\.md/);
     const auditPrompt = h1.agyCalls.find((c) => c.schemaName === 'audit-1-verdict').prompt;
     assert.match(auditPrompt, /Requirement compliance audit/);
-    assert.match(auditPrompt, /\.ai\/prd\.md/);
+    assert.match(auditPrompt, /\.super-orch\/runtime\/prd\.md/);
     const reportPrompt = h1.opencodeCalls.find((c) => c.title === 'Super-Orch report').prompt;
     assert.match(reportPrompt, /published PRD link/);
     const summary1 = fs.readFileSync(path.join(dir1, '.ai', 'summary.md'), 'utf8');
@@ -1150,7 +1153,7 @@ test('pipeline: PRD protection in refine-ask/coder stages, refine-answer update 
           mode: 'from-plan',
           deps: h3.deps,
         }),
-      /outside \.ai\/ during refine-answer/,
+      /outside (?:\.super-orch\/runtime|\.ai)\/ during refine-answer/,
     );
     const failed3 = loadState(dir3);
     assert.equal(failed3.status, 'failed');
@@ -1556,7 +1559,7 @@ test('pipeline: --task PRD generation source guard protects plan.md and removes 
           task: '实现业务能力',
           deps: h.deps,
         }),
-      /outside \.ai\/ during PRD generation/,
+      /outside (?:\.super-orch\/runtime|\.ai)\/ during PRD generation/,
     );
     const failed = loadState(dir);
     assert.equal(failed.status, 'failed');
@@ -1620,7 +1623,7 @@ test('pipeline: --from-prd fails fast for none/empty PRD sources or --no-prd wit
           deps: h.deps,
         }),
       (err) =>
-        /--from-prd requires a non-empty enabled \.ai\/prd\.md/.test(err.message) &&
+        /--from-prd requires a non-empty enabled (?:\.super-orch\/runtime|\.ai)\/prd\.md/.test(err.message) &&
         /cannot be combined with --no-prd/.test(err.message),
     );
     assert.equal(h.agyCalls.length, 0);

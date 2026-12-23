@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -83,7 +84,7 @@ export async function runFinalize(ctx) {
     const gitStat = git.isGitRepo(cwd)
       ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
       : '';
-    const finalStatPath = path.join(cwd, '.ai', 'final-stat.txt');
+    const finalStatPath = getRuntimePath(cwd, 'final-stat.txt');
     if (typeof git.writeDiffStatFile === 'function') {
       git.writeDiffStatFile(cwd, {
         fromRef: state.baseCommit,
@@ -109,9 +110,9 @@ export async function runFinalize(ctx) {
       redactValues: getCurrentRedactionValues(),
     });
 
-    const reportPath = path.join(cwd, '.ai', 'report.md');
+    const reportPath = getRuntimePath(cwd, 'report.md');
     if (config.report !== false && !isDone('report')) {
-      setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.ai/report.md)', { icon: '📝' });
+      setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.super-orch/runtime/report.md)', { icon: '📝' });
       try {
         const reportCasesInfo = getLiveCasesResolution(getPlanText());
         const reportCasesRel =
@@ -171,7 +172,7 @@ export async function runFinalize(ctx) {
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
           throw createTypedError(
-            'DeepSeek modified repository files outside .ai/ during report generation; refusing to mark completed. Inspect `git status` and restore unintended edits.',
+            'DeepSeek modified repository files outside .super-orch/runtime/ during report generation; refusing to mark completed. Inspect `git status` and restore unintended edits.',
             { kind: 'non_retryable', retryable: false },
           );
         }
@@ -401,7 +402,7 @@ export async function runFinalize(ctx) {
         const archiveAbsDir = path.isAbsolute(archiveDir) ? archiveDir : path.join(cwd, archiveDir);
         fs.mkdirSync(archiveAbsDir, { recursive: true });
         fs.copyFileSync(summaryPath, path.join(archiveAbsDir, 'summary.md'));
-        fs.copyFileSync(path.join(cwd, '.ai', 'state.json'), path.join(archiveAbsDir, 'state.json'));
+        fs.copyFileSync(getRuntimePath(cwd, 'state.json'), path.join(archiveAbsDir, 'state.json'));
       } catch (archiveErr) {
         logger.warn(`[finalize] Failed to refresh archive copies under ${archiveDir}: ${archiveErr.message}`);
       }
@@ -419,13 +420,13 @@ export async function runFinalize(ctx) {
     const doneComment =
       (unresolvedReview
         ? unresolvedHasBlocking
-          ? `⚠️ Super-Orch 完成但终审仍有 ${unresolvedReview.blockingCount} 个 blocking 未复审 · 请查看 .ai/review-${unresolvedRound}.md 与 .ai/report.md`
+          ? `⚠️ Super-Orch 完成但终审仍有 ${unresolvedReview.blockingCount} 个 blocking 未复审 · 请查看 .super-orch/runtime/review-${unresolvedRound}.md 与 .super-orch/runtime/report.md`
           : formalReportPath
             ? `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 报告已写入 ${formalReportPath}`
-            : `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 请查看 .ai/review-${unresolvedRound}.md 与 .ai/report.md`
+            : `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 请查看 .super-orch/runtime/review-${unresolvedRound}.md 与 .super-orch/runtime/report.md`
         : formalReportPath
           ? `✅ Super-Orch 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
-          : `✅ Super-Orch 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`) + steeringCommentSuffix;
+          : `✅ Super-Orch 完成 (${finalVerdict}) · 请查收 .super-orch/runtime/report.md 与 git diff`) + steeringCommentSuffix;
     syncOrcaBadge({
       icon: doneIcon,
       comment: doneComment,
@@ -434,7 +435,7 @@ export async function runFinalize(ctx) {
     });
     if (unresolvedReview) {
       logger.warn(
-        `Super-Orch completed with Review Unresolved Warning: ${finalVerdict} (blocking=${unresolvedReview.blockingCount ?? 0}, fix attempt not re-audited). See .ai/review-${unresolvedRound}.md and .ai/summary.md.`,
+        `Super-Orch completed with Review Unresolved Warning: ${finalVerdict} (blocking=${unresolvedReview.blockingCount ?? 0}, fix attempt not re-audited). See .super-orch/runtime/review-${unresolvedRound}.md and .super-orch/runtime/summary.md.`,
       );
     }
     logger.ok(`Super-Orch completed! Summary written to ${summaryPath}`);

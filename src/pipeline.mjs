@@ -1,5 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  DEFAULT_LIVE_CASES_FILE,
+  DEFAULT_LIVE_TESTS_DIR,
+  getRuntimePath,
+  getRuntimeRelPath,
+  isInsideRuntimeDir,
+} from './paths.mjs';
 import { diffConfigs, pickSavedConfig } from './config.mjs';
 import {
   createInitialState,
@@ -188,12 +195,12 @@ export async function runPipeline({
   deps,
 }) {
   const { agy, opencode, orca, git, verify = runVerifySuite, logger, sleep } = deps;
-  ensureAiDir(cwd, { liveTestsDir: config?.liveTestsDir || '.live-tests' });
+  ensureAiDir(cwd, { liveTestsDir: config?.liveTestsDir || DEFAULT_LIVE_TESTS_DIR });
 
-  const planPath = path.join(cwd, '.ai', 'plan.md');
-  const taskPath = path.join(cwd, '.ai', 'task.md');
-  const prdPath = path.resolve(cwd, DEFAULT_PRD_FILE);
-  const prdInitialPath = path.resolve(cwd, DEFAULT_PRD_INITIAL_FILE);
+  const planPath = getRuntimePath(cwd, 'plan.md');
+  const taskPath = getRuntimePath(cwd, 'task.md');
+  const prdPath = getRuntimePath(cwd, 'prd.md');
+  const prdInitialPath = getRuntimePath(cwd, 'prd-initial.md');
   const prdFileExists = () => {
     try {
       return fs.existsSync(prdPath) && fs.statSync(prdPath).isFile();
@@ -254,7 +261,7 @@ export async function runPipeline({
   };
   let cachedPlanKey = null;
   let cachedPlanInfo = null;
-  const liveTestsDirRel = config?.liveTestsDir || '.live-tests';
+  const liveTestsDirRel = config?.liveTestsDir || DEFAULT_LIVE_TESTS_DIR;
   const hasLiveTestsDir = () => {
     try {
       return fs.existsSync(path.resolve(cwd, liveTestsDirRel));
@@ -277,7 +284,7 @@ export async function runPipeline({
       return inspectLiveVerificationPlan(text, { cwd, config, ...extra });
     }
     const casesHintMatch = text.match(/Test\s+Cases\s+File\s*:\s*`?([^\r\n`]+)`?/i);
-    const casesHint = casesHintMatch ? casesHintMatch[1].trim() : config?.liveCasesFile || '.ai/live-verify-cases.md';
+    const casesHint = casesHintMatch ? casesHintMatch[1].trim() : config?.liveCasesFile || DEFAULT_LIVE_CASES_FILE;
     const casesAbs = path.isAbsolute(casesHint) ? casesHint : path.resolve(cwd, casesHint);
     const liveRoot = path.resolve(cwd, liveTestsDirRel);
     const key = [
@@ -321,7 +328,7 @@ export async function runPipeline({
     extra.push(localRel);
     const info = inspectPlan(planText);
     const rel = info.casesFileRelPath || info.casesFile?.relPath;
-    if (rel && !rel.startsWith('.ai/') && !extra.includes(rel)) extra.push(rel);
+    if (rel && !isInsideRuntimeDir(rel) && !extra.includes(rel)) extra.push(rel);
     return extra;
   };
   const getProtectedRollbackExcludes = (planText = getPlanText()) => {
@@ -395,7 +402,7 @@ export async function runPipeline({
   };
   const stageTag = (n) => `[${n}/${liveVerifyPlanEnabled() ? 7 : 6}]`;
   const clearStaleLiveVerifyBlocker = () => {
-    const blockerPath = path.join(cwd, '.ai', 'blocker.md');
+    const blockerPath = getRuntimePath(cwd, 'blocker.md');
     if (!fs.existsSync(blockerPath)) return false;
     try {
       fs.unlinkSync(blockerPath);
@@ -742,9 +749,10 @@ export async function runPipeline({
       });
     } else if (prdGateHuman) {
       const gate = state.prdGateNeedsHuman || {};
+      const prdRel = getRuntimeRelPath(cwd, 'prd.md');
       const gateReason =
         gate.reason ||
-        '请审阅或修改 .ai/prd.md，确认后运行 super-orch --resume 继续生成工程计划并实施。';
+        `请审阅或修改 ${prdRel}，确认后运行 super-orch --resume 继续生成工程计划并实施。`;
       const gateComment = `🙋 [请确认产品文档] ${gateReason}`;
       if (!err.prdGateAlreadyNotified) {
         syncOrcaBadge({
@@ -756,7 +764,7 @@ export async function runPipeline({
         });
         if (typeof orca.openFile === 'function') {
           try {
-            orca.openFile('.ai/prd.md', { focus: false });
+            orca.openFile(prdRel, { focus: false });
           } catch {
             // ignore Orca open failures
           }
@@ -789,7 +797,7 @@ export async function runPipeline({
       });
       logger.err(gateComment);
       logger.info(
-        'Product documentation gate needs human confirmation: review or edit `.ai/prd.md`, then run `super-orch --resume` to generate the engineering plan and continue.',
+        `Product documentation gate needs human confirmation: review or edit \`${prdRel}\`, then run \`super-orch --resume\` to generate the engineering plan and continue.`,
       );
     } else if (inputGateHuman) {
       const gate = state.inputGateNeedsHuman || {};
@@ -814,7 +822,7 @@ export async function runPipeline({
         missingParts.push(`plan readiness: ${gate.missingCoverageNotes.join('; ')}`);
       }
       const gateFiles = [
-        gate.inputsFile ? `inputsFile=${gate.inputsFile}` : '.ai/live-inputs.local.env',
+        gate.inputsFile ? `inputsFile=${gate.inputsFile}` : getRuntimeRelPath(cwd, 'live-inputs.local.env'),
         gate.casesFile ? `casesFile=${gate.casesFile}` : null,
       ]
         .filter(Boolean)
@@ -846,7 +854,7 @@ export async function runPipeline({
       });
       logger.err(gateComment);
       logger.info(
-        `Pre-implement input gate needs human input: fill ${gate.inputsFile || '.ai/live-inputs.local.env'} (keys: ${(gate.missingEnvKeys || []).join(', ') || 'none'}; manual tasks: ${(gate.missingManualTasks || []).join(', ') || 'none'}) and run \`super-orch --resume\`. Secret values are never logged.`,
+        `Pre-implement input gate needs human input: fill ${gate.inputsFile || getRuntimeRelPath(cwd, 'live-inputs.local.env')} (keys: ${(gate.missingEnvKeys || []).join(', ') || 'none'}; manual tasks: ${(gate.missingManualTasks || []).join(', ') || 'none'}) and run \`super-orch --resume\`. Secret values are never logged.`,
       );
     } else {
       syncOrcaBadge({
@@ -876,7 +884,7 @@ export async function runPipeline({
       logger.err(`${label} at step "${state.currentStep}": ${safeErrMessage}`);
       logger.info(
         err.needsHuman
-          ? 'Resolve the requested human input (see .ai/plan.md / .ai/review-*.md) and run `super-orch --resume` to continue.'
+          ? `Resolve the requested human input (see ${getRuntimeRelPath(cwd, 'plan.md')} / ${getRuntimeRelPath(cwd, 'review-*.md')}) and run \`super-orch --resume\` to continue.`
           : 'Fix the issue and run `super-orch --resume` to continue from this checkpoint.',
       );
     }

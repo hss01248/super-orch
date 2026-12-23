@@ -264,7 +264,7 @@ export function parseInlineFrontmatterList(value) {
 }
 
 /**
- * Zero-dependency lightweight YAML-style frontmatter parser for `.live-tests` suites.
+ * Zero-dependency lightweight YAML-style frontmatter parser for `.super-orch/live-tests` suites.
  * Supports scalar key: value, inline lists `[a, b]` and multi-line `- item` lists.
  */
 export function parseSuiteFrontmatter(text) {

@@ -173,7 +173,7 @@ function createEmptyNormalizedLiveBlock() {
 }
 
 /**
- * Fail-closed parser + cross-validator for `.ai/e2e-report.md` and the final reply.
+ * Fail-closed parser + cross-validator for `.super-orch/runtime/e2e-report.md` and the final reply.
  * Both must carry a valid fenced `LIVE_VERIFY_SCHEMA` JSON block with identical core fields.
  */
 export function parseLiveVerifyResult(replyText, { reportPath = null } = {}) {

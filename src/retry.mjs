@@ -6,7 +6,7 @@ const NON_RETRYABLE_PATTERNS = [
   /quota[\s_-]*exceeded|insufficient[\s_-]*(balance|credits|quota)|billing|payment[\s_-]*required/i,
   /\b(ENOENT|EACCES|EPERM)\b/i,
   /unknown (option|flag)|invalid --|invalid model|model .* not found|is not recognized as/i,
-  /missing \.ai\/|not a git repository|invalid \.ai\/flow\.json/i,
+  /missing (?:\.super-orch\/runtime|\.ai)\/|not a git repository|invalid (?:\.super-orch\/runtime|\.ai)\/flow\.json/i,
   /\bSIGINT\b|aborted by user/i,
 ];
 

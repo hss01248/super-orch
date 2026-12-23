@@ -4,10 +4,14 @@ import path from 'node:path';
 import { loadState, getRunLockPath } from '../state.mjs';
 import { mergeResumeConfig, resolveConfig } from '../config.mjs';
 import { inspectLiveVerificationPlan } from '../live-verify.mjs';
+import {
+  DEFAULT_LIVE_CASES_FILE,
+  getRuntimePath,
+} from '../paths.mjs';
 import { BTW_CHANGE_TYPES, BTW_CHANGE_PRIORITY, BTW_ID_RE, BTW_PLACEHOLDER_RE } from './constants.mjs';
 
 export function getBtwDir(cwd) {
-  return path.join(cwd, '.ai', 'btw');
+  return getRuntimePath(cwd, 'btw');
 }
 export function getBtwStagingDir(cwd) {
   return path.join(getBtwDir(cwd), 'staging');
@@ -213,7 +217,7 @@ export function readResultFile(cwd, id) {
 }
 
 export function resolveCurrentCasesTarget(cwd, state, config) {
-  const planPath = path.join(cwd, '.ai', 'plan.md');
+  const planPath = getRuntimePath(cwd, 'plan.md');
   const planText = readTextIfExists(planPath) || '';
   try {
     const info = inspectLiveVerificationPlan(planText, { cwd, config });
@@ -226,7 +230,7 @@ export function resolveCurrentCasesTarget(cwd, state, config) {
   const fallbackRel =
     state?.liveVerifyCasesFile ||
     config?.liveCasesFile ||
-    '.ai/live-verify-cases.md';
+    DEFAULT_LIVE_CASES_FILE;
   return { relPath: fallbackRel, absPath: path.resolve(cwd, fallbackRel) };
 }
 
@@ -261,8 +265,8 @@ export function parseBundleFileEntry(bundleDir, value, key) {
 }
 
 export function computeEffectiveBaselinePaths(cwd, state, config, pendingBundles = listPendingBundles(cwd)) {
-  const planPath = path.join(cwd, '.ai', 'plan.md');
-  const prdPath = path.join(cwd, '.ai', 'prd.md');
+  const planPath = getRuntimePath(cwd, 'plan.md');
+  const prdPath = getRuntimePath(cwd, 'prd.md');
   const currentCases = resolveCurrentCasesTarget(cwd, state, config);
   const effectiveBaselinePaths = {
     plan: planPath,

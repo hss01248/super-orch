@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -92,8 +93,8 @@ export function createAuditFixHelpers(ctx) {
       checkpointKey = null,
     }) => {
       const stepName = `audit_${round}`;
-      const diffPath = path.join(cwd, '.ai', `review-${round}.diff`);
-      const reviewPath = path.join(cwd, '.ai', `review-${round}.md`);
+      const diffPath = getRuntimePath(cwd, `review-${round}.diff`);
+      const reviewPath = getRuntimePath(cwd, `review-${round}.md`);
       let effectiveToRef = toRef;
       let humanEditNote = null;
 
@@ -123,8 +124,8 @@ export function createAuditFixHelpers(ctx) {
       const auditPlanTextForDiff = getPlanText();
       const auditDiffExcludes = getDiffExcludes(auditPlanTextForDiff);
       const selfReviewExists =
-        round === 1 && fs.existsSync(path.join(cwd, '.ai', 'self-review.md'));
-      const selfDiffPath = path.join(cwd, '.ai', 'self.diff');
+        round === 1 && fs.existsSync(getRuntimePath(cwd, 'self-review.md'));
+      const selfDiffPath = getRuntimePath(cwd, 'self.diff');
       const canReuseSelfDiff = Boolean(
         round === 1 &&
           state.steps.self_review?.changedFiles === false &&
@@ -186,7 +187,7 @@ export function createAuditFixHelpers(ctx) {
           '# Diff Context',
           `- Range: ${rangeLabel}`,
           ...(diffNote ? [`- Note: ${diffNote}`] : []),
-          '- Reused unchanged `.ai/self.diff` (self_review made no business edits)',
+          '- Reused unchanged `.super-orch/runtime/self.diff` (self_review made no business edits)',
           ...preAuditLines.filter(Boolean).map((l) => `- ${l}`),
           '',
           '',
@@ -249,8 +250,8 @@ export function createAuditFixHelpers(ctx) {
             })
           : PROMPTS.neoAudit2({
               round,
-              prevReviewFile: prevReviewFile || `.ai/review-${round - 1}.md`,
-              prevResponseFile: prevResponseFile || `.ai/fix-${round - 1}-response.md`,
+              prevReviewFile: prevReviewFile || `.super-orch/runtime/review-${round - 1}.md`,
+              prevResponseFile: prevResponseFile || `.super-orch/runtime/fix-${round - 1}-response.md`,
               isFinalRound,
               casesFile: auditCasesRel,
               prdEnabled: state.prdEnabled,
@@ -289,7 +290,7 @@ export function createAuditFixHelpers(ctx) {
           }
         }
         throw createTypedError(
-          `Neo modified repository files outside .ai/ during ${stepName}; refusing to continue.${
+          `Neo modified repository files outside .super-orch/runtime/ during ${stepName}; refusing to continue.${
             restored
               ? ` Restored workspace to checkpoint ${effectiveToRef.slice(0, 8)}.`
               : ' Inspect `git status`, restore source files, and run `super-orch --resume`.'
@@ -316,7 +317,7 @@ export function createAuditFixHelpers(ctx) {
           verdict,
           blockingCount,
           actionItemsCount,
-          summary: audit.summary || `Human decision required (see .ai/review-${round}.md)`,
+          summary: audit.summary || `Human decision required (see .super-orch/runtime/review-${round}.md)`,
           at: new Date().toISOString(),
         };
         saveState(cwd, state);
@@ -324,7 +325,7 @@ export function createAuditFixHelpers(ctx) {
           logger.warn(`  [Neo audit-${round}] ${audit.summary}`);
         }
         const err = new Error(
-          `Neo requested human input during ${stepName}: ${state.auditNeedsHuman.summary}. Resolve the decision (see .ai/review-${round}.md and update .ai/plan.md or code if needed), then run \`super-orch --resume\`.`,
+          `Neo requested human input during ${stepName}: ${state.auditNeedsHuman.summary}. Resolve the decision (see .super-orch/runtime/review-${round}.md and update .super-orch/runtime/plan.md or code if needed), then run \`super-orch --resume\`.`,
         );
         err.needsHuman = true;
         err.retryable = false;
@@ -394,7 +395,7 @@ export function createAuditFixHelpers(ctx) {
         fixStep,
         round === 1 ? `${stageTag(5)} DeepSeek 按 Audit 1 意见修复` : `${stageTag(6)} DeepSeek 终审收尾修复 (Round ${round})`,
       );
-      const reviewPath = path.join(cwd, '.ai', `review-${round}.md`);
+      const reviewPath = getRuntimePath(cwd, `review-${round}.md`);
       const casesResolution = getLiveCasesResolution(getPlanText());
       const casesRelPath = casesResolution.info.casesFileRelPath || casesResolution.casesFile?.relPath || null;
       const reviewText = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, 'utf8') : '';
@@ -445,7 +446,7 @@ export function createAuditFixHelpers(ctx) {
               `[${fixStep}] Whitelisted cases-file update left ${casesRelPath} missing/invalid or reduced affected-surface coverage; restored pre-fix snapshot.`,
             );
           } else {
-            const responseFile = path.join(cwd, '.ai', `fix-${round}-response.md`);
+            const responseFile = getRuntimePath(cwd, `fix-${round}-response.md`);
             try {
               const existing = fs.existsSync(responseFile) ? fs.readFileSync(responseFile, 'utf8') : '';
               if (!/cases-updated/i.test(existing)) {
@@ -465,7 +466,7 @@ export function createAuditFixHelpers(ctx) {
 
       const auditInfo = state.steps[`audit_${round}`] || {};
       const requiredBlockingIds = Array.isArray(auditInfo.blockingIds) ? auditInfo.blockingIds : [];
-      const responsePath = path.join(cwd, '.ai', `fix-${round}-response.md`);
+      const responsePath = getRuntimePath(cwd, `fix-${round}-response.md`);
       const coverage =
         requiredBlockingIds.length > 0
           ? checkFixResponseCoverage(responsePath, requiredBlockingIds)

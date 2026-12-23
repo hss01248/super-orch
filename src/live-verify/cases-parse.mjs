@@ -122,11 +122,14 @@ export function parseTargetPreconditions(text) {
 export function isReservedHarnessCasesPath(relPath) {
   const p = String(relPath || '').toLowerCase();
   if (HARNESS_RESERVED_CASES_PATHS.has(p)) return true;
-  if (p === '.ai' || p === '.ai/') return true;
-  if (/^\.ai\/review-[^/]+\.(?:md|diff)$/.test(p)) return true;
-  if (/^\.ai\/fix-[^/]*-response\.md$/.test(p)) return true;
-  if (/^\.ai\/live-inputs[^/]*\.env$/.test(p)) return true;
-  if (/^\.ai\/(?:archive|e2e-artifacts)(?:\/|$)/.test(p)) return true;
+  for (const prefix of ['.super-orch/runtime', '.ai']) {
+    if (p === prefix || p === `${prefix}/`) return true;
+    const escaped = prefix.replace(/\./g, '\\.').replace(/\//g, '\\/');
+    if (new RegExp(`^${escaped}\\/review-[^/]+\\.(?:md|diff)$`).test(p)) return true;
+    if (new RegExp(`^${escaped}\\/fix-[^/]*-response\\.md$`).test(p)) return true;
+    if (new RegExp(`^${escaped}\\/live-inputs[^/]*\\.env$`).test(p)) return true;
+    if (new RegExp(`^${escaped}\\/(?:archive|e2e-artifacts|btw|live-fixtures-staging)(?:\\/|$)`).test(p)) return true;
+  }
   return false;
 }
 
@@ -259,9 +262,23 @@ export function resolveLiveCasesFile(
   }
 
   const defaultAbs = path.resolve(resolvedCwd, DEFAULT_LIVE_CASES_FILE);
+  const legacyRel = '.ai/live-verify-cases.md';
+  const legacyAbs = path.resolve(resolvedCwd, legacyRel);
   const defaultExists = fs.existsSync(defaultAbs);
-  if (allowDefault || planUsesNewFormat || defaultExists) {
+  const legacyExists = !defaultExists && fs.existsSync(legacyAbs);
+  if (defaultExists) {
     const defaultInfo = validateLiveCasesPath(resolvedCwd, DEFAULT_LIVE_CASES_FILE);
+    return { ...defaultInfo, conflict: false, source: 'default' };
+  }
+  if (legacyExists) {
+    const legacyInfo = validateLiveCasesPath(resolvedCwd, legacyRel);
+    return { ...legacyInfo, conflict: false, source: 'default' };
+  }
+  if (allowDefault || planUsesNewFormat) {
+    const fallbackRel = fs.existsSync(path.resolve(resolvedCwd, '.ai')) && !fs.existsSync(path.resolve(resolvedCwd, '.super-orch/runtime'))
+      ? legacyRel
+      : DEFAULT_LIVE_CASES_FILE;
+    const defaultInfo = validateLiveCasesPath(resolvedCwd, fallbackRel);
     return { ...defaultInfo, conflict: false, source: 'default' };
   }
   return legacy();

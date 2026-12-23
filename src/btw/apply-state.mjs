@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimeDir, getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 import {
   createGitGuard,
 } from '../git-guard.mjs';
@@ -43,9 +44,9 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
   state.steeringNotes = Array.isArray(state.steeringNotes) ? state.steeringNotes : [];
   state.deltaCycle = Number.isFinite(Number(state.deltaCycle)) ? Math.max(0, Math.trunc(Number(state.deltaCycle))) : 0;
   const wasCompleted = ctx.wasCompleted === true || state.status === 'completed';
-  const planPath = path.join(cwd, '.ai', 'plan.md');
-  const prdPath = path.join(cwd, '.ai', 'prd.md');
-  const aiDir = path.join(cwd, '.ai');
+  const planPath = getRuntimePath(cwd, 'plan.md');
+  const prdPath = getRuntimePath(cwd, 'prd.md');
+  const aiDir = getRuntimeDir(cwd);
   const oldPlanText = readTextIfExists(planPath) || '';
   const oldCasesRelCheck = (() => {
     try {
@@ -228,7 +229,7 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
 
   let deltaFile = null;
   if (effectiveActionFinal === 'delta_implement' || effectiveActionFinal === 'rollback_and_redo') {
-    deltaFile = `.ai/btw-delta-${seq}.md`;
+    deltaFile = getRuntimeRelPath(cwd, `btw-delta-${seq}.md`);
     const deltaBody = [
       `# Super-Orch Incremental Delta #${seq}`,
       '',
@@ -271,7 +272,7 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
       fs.mkdirSync(targetDir, { recursive: true });
       const dest = path.join(targetDir, 'merged-review.md');
       fs.copyFileSync(sourceReview, dest);
-      mergedAuditReviewPath = `.ai/btw/processed/${processedIdForReview}/merged-review.md`;
+      mergedAuditReviewPath = getRuntimeRelPath(cwd, 'btw', 'processed', processedIdForReview, 'merged-review.md');
       mergedAuditReviewRound = routing.mergedAuditReview.round;
       mergedAuditReviewBlockingCount = routing.mergedAuditReview.blockingCount;
     }

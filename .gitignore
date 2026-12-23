@@ -1,4 +1,6 @@
 node_modules/
+.super-orch/runtime/
+.super-orch/live-tests/local/
 .ai/
 *.log
 .DS_Store

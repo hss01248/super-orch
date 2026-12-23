@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { extractMarkdownSection } from './verify.mjs';
+import {
+  DEFAULT_RUNTIME_DIR,
+  getRuntimeDir,
+  getRuntimeDirRel,
+  isInsideRuntimeDir,
+  stripRuntimeDirPrefix,
+} from './paths.mjs';
 
 const ARCHIVE_FILES = [
   'task.md',
@@ -30,7 +37,7 @@ const ARCHIVE_FILES = [
 
 const ARCHIVE_EXCLUDED_LOCAL_INPUT_RE =
   /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$|\.local\.(?:env|json)$/i;
-const ARCHIVE_EXCLUDED_PRIVATE_PATH_RE = /(?:^|\/)\.live-tests\/local(?:\/|$)|(?:^|\/)profiles\.local\.env$|(?:^|\/)paths\.local\.json$/i;
+const ARCHIVE_EXCLUDED_PRIVATE_PATH_RE = /(?:^|\/)(?:\.super-orch\/live-tests|\.live-tests)\/local(?:\/|$)|(?:^|\/)profiles\.local\.env$|(?:^|\/)paths\.local\.json$/i;
 
 function isExcludedLocalInputFile(fileName) {
   const base = path.basename(String(fileName || ''));
@@ -128,7 +135,7 @@ export function pickUniquePath(basePath, isDir = false) {
 }
 
 export function cleanStaleRunArtifacts(cwd, { cleanPrd = false, preservePaths = [] } = {}) {
-  const aiDir = path.join(cwd, '.ai');
+  const aiDir = getRuntimeDir(cwd);
   if (!fs.existsSync(aiDir)) return;
   const preserved = new Set(
     (Array.isArray(preservePaths) ? preservePaths : [])
@@ -223,7 +230,7 @@ export function cleanStaleRunArtifacts(cwd, { cleanPrd = false, preservePaths = 
 }
 
 export function archiveRunArtifacts(cwd, { slug, now = new Date(), liveCasesFile = null } = {}) {
-  const aiDir = path.join(cwd, '.ai');
+  const aiDir = getRuntimeDir(cwd);
   const archiveRoot = path.join(aiDir, 'archive');
   fs.mkdirSync(archiveRoot, { recursive: true });
 
@@ -286,20 +293,22 @@ export function archiveRunArtifacts(cwd, { slug, now = new Date(), liveCasesFile
     // ignore btw processed archive failures
   }
 
-  // Archive a custom independent cases file only when it lives under .ai/
-  // (never archive .ai/live-inputs.local.env or any other local sensitive input file).
+  // Archive a custom independent cases file only when it lives under the runtime dir
+  // (never archive live-inputs.local.env or any other local sensitive input file).
   if (typeof liveCasesFile === 'string' && liveCasesFile.trim()) {
     const posixRel = path.posix.normalize(liveCasesFile.replace(/\\/g, '/').replace(/^\.\/+/, ''));
+    const runtimeRel = getRuntimeDirRel(cwd);
+    const insideAi = isInsideRuntimeDir(posixRel, runtimeRel)
+      ? stripRuntimeDirPrefix(posixRel, runtimeRel)
+      : null;
     if (
-      posixRel.startsWith('.ai/') &&
+      insideAi &&
       !posixRel.split('/').some((seg) => isExcludedLocalInputFile(seg)) &&
       !isExcludedPrivateLivePath(posixRel)
     ) {
-      const insideAi = posixRel.slice('.ai/'.length);
       const src = path.resolve(cwd, posixRel);
       const relInside = path.relative(cwd, src);
       if (
-        insideAi &&
         !path.posix.isAbsolute(insideAi) &&
         relInside &&
         !relInside.startsWith('..') &&

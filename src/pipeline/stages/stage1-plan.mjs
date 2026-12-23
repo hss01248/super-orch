@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimeRelPath, isInsideRuntimeDir } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -50,24 +51,24 @@ export async function runStage1Plan(ctx) {
     // =========================================================================
     if (!isDone('plan')) {
       if ((state.mode || mode) === 'from-plan' && fs.existsSync(planPath)) {
-        logger.step(`${stageTag(1)} Using existing .ai/plan.md from interactive alignment`);
+        logger.step(`${stageTag(1)} Using existing .super-orch/runtime/plan.md from interactive alignment`);
         recordStepResult(state, 'plan', { skipped: true, reason: 'existing_plan' });
         saveState(cwd, state);
       } else {
         if (!fs.existsSync(taskPath) && !(state.prdEnabled && prdFileExists())) {
           if ((state.mode || mode) === 'from-prd') {
             throw new Error(
-              '--from-prd requires a non-empty enabled .ai/prd.md (and cannot be combined with --no-prd). Provide a valid product document or create .ai/task.md / .ai/plan.md first.',
+              '--from-prd requires a non-empty enabled .super-orch/runtime/prd.md (and cannot be combined with --no-prd). Provide a valid product document or create .super-orch/runtime/task.md / .super-orch/runtime/plan.md first.',
             );
           }
-          throw new Error('Missing .ai/task.md and .ai/plan.md. Provide --task or create .ai/plan.md first.');
+          throw new Error('Missing .super-orch/runtime/task.md and .super-orch/runtime/plan.md. Provide --task or create .super-orch/runtime/plan.md first.');
         }
-        setProgress('plan', `${stageTag(1)} Neo 制定初始计划 (.ai/plan.md)`);
+        setProgress('plan', `${stageTag(1)} Neo 制定初始计划 (.super-orch/runtime/plan.md)`);
         const prePlanCasesExcludes = (() => {
           const localExcludes = getLocalLiveExcludes();
           try {
             const r = resolveLiveCasesFile(cwd, { config });
-            return r.invalid || r.conflict || !r.relPath || r.relPath.startsWith('.ai/')
+            return r.invalid || r.conflict || !r.relPath || isInsideRuntimeDir(r.relPath)
               ? localExcludes
               : [...localExcludes, r.relPath];
           } catch {
@@ -94,7 +95,7 @@ export async function runStage1Plan(ctx) {
         ) {
           fs.mkdirSync(path.dirname(prdPath), { recursive: true });
           fs.writeFileSync(prdPath, beforePlanPrdText, 'utf8');
-          logger.warn(`[plan] Neo modified ${DEFAULT_PRD_FILE} during planning; restored pre-plan PRD snapshot.`);
+          logger.warn(`[plan] Neo modified ${getRuntimeRelPath(cwd, 'prd.md')} during planning; restored pre-plan PRD snapshot.`);
         }
         const planTextAfterStage1 = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         const postPlanCasesExcludes = (() => {
@@ -103,7 +104,7 @@ export async function runStage1Plan(ctx) {
           try {
             const info = inspectPlan(planTextAfterStage1);
             const rel = info.casesFileRelPath || info.casesFile?.relPath;
-            if (rel && !rel.startsWith('.ai/') && !pathChangedBeforeCall(beforePlanChangedSnapshot, rel)) {
+            if (rel && !isInsideRuntimeDir(rel) && !pathChangedBeforeCall(beforePlanChangedSnapshot, rel)) {
               set.add(rel);
             }
           } catch {
@@ -119,12 +120,12 @@ export async function runStage1Plan(ctx) {
           ensureReviewMetrics().sourceGuardTriggered += 1;
           saveState(cwd, state);
           throw createTypedError(
-            'Neo modified repository files outside .ai/ during initial planning; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+            'Neo modified repository files outside .super-orch/runtime/ during initial planning; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
         if (!fs.existsSync(planPath)) {
-          throw new Error('Neo finished planning step but did not create .ai/plan.md');
+          throw new Error('Neo finished planning step but did not create .super-orch/runtime/plan.md');
         }
         recordStepResult(state, 'plan', {
           runner: 'agy',

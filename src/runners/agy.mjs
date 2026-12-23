@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath } from '../paths.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { createTypedError, killProcessTree, registerActiveChild, unregisterActiveChild } from '../retry.mjs';
 import { createActivityReporter } from '../activity-reporter.mjs';
@@ -164,7 +165,7 @@ export async function runAgyPrint({
   }
 
   if (schemaObj) {
-    const schemaDir = path.join(cwd, '.ai', 'schemas');
+    const schemaDir = getRuntimePath(cwd, 'schemas');
     fs.mkdirSync(schemaDir, { recursive: true });
     const schemaPath = path.join(schemaDir, `${schemaName || 'schema'}.json`);
     // Write UTF-8 without BOM; agy strictly rejects UTF-8 BOM in schema files.

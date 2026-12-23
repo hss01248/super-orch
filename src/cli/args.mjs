@@ -37,6 +37,7 @@ export function parseArgs(argv) {
     liveCasesFile: undefined,
     liveHumanWaitTimeoutMs: undefined,
     liveTestsDir: undefined,
+    liveAutoInit: undefined,
     liveAutoPromote: undefined,
     liveAssetRoots: {},
     liveFixtureMaxBytes: undefined,
@@ -82,6 +83,8 @@ export function parseArgs(argv) {
     else if (arg === '--no-post-live-audit') opts.postLiveAudit = false;
     else if (arg === '--live-promote') opts.liveAutoPromote = true;
     else if (arg === '--no-live-promote') opts.liveAutoPromote = false;
+    else if (arg === '--live-auto-init' && argv[i + 1]) opts.liveAutoInit = argv[++i];
+    else if (arg === '--no-live-auto-init') opts.liveAutoInit = 'never';
     else if (arg === '--no-standalone') opts.noStandalone = true;
     else if (arg === '--no-report') opts.report = false;
     else if (arg === '--no-archive') opts.archive = false;
@@ -157,19 +160,19 @@ export function printHelp() {
 Super-Orch - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for Orca
 
 USAGE
-  super-orch                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
-  super-orch --from-plan            Run full autonomous loop starting from existing .ai/plan.md
+  super-orch                        Interactive agy (grill-me) -> auto-handoff when plan.md exists
+  super-orch --from-plan            Run full autonomous loop starting from existing .super-orch/runtime/plan.md
   super-orch --from-prd <path>      Run full autonomous loop from an existing product document (PRD)
-  super-orch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/prd.md -> gate -> .ai/plan.md)
-  super-orch --resume               Resume from last .ai/state.json checkpoint (restores saved run config)
+  super-orch --task "<prompt>"      Run full autonomous loop from scratch (Neo writes prd.md -> gate -> plan.md)
+  super-orch --resume               Resume from last state.json checkpoint (restores saved run config)
   super-orch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
-  super-orch --init-plan            Scaffold a standard .ai/plan.md + .ai/live-verify-cases.md template
-  super-orch --init-prd             Idempotently scaffold a pure-business .ai/prd.md template
-  super-orch --init-live            Idempotently scaffold project-level .live-tests/ asset repository
-  super-orch --status               Show current .ai/state.json progress and live step/token stats
-  super-orch --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
+  super-orch --init-plan            Scaffold a standard .super-orch/runtime/plan.md + live-verify-cases.md template
+  super-orch --init-prd             Idempotently scaffold a pure-business .super-orch/runtime/prd.md template
+  super-orch --init-live            Idempotently scaffold project-level .super-orch/live-tests/ asset repository
+  super-orch --status               Show current state.json progress and live step/token stats
+  super-orch --stats                Aggregate per-model duration & token stats across archive/*/state.json
   super-orch btw <status|validate|submit|list|cancel> [--dir <path>] [--json]
-                                    Lock-free mid-run /super-orch-btw mailbox management (never acquires .ai/run.lock)
+                                    Lock-free mid-run /super-orch-btw mailbox management (never acquires run.lock)
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
@@ -177,7 +180,7 @@ OPTIONS
   --coder-model <id>              Coder/Refiner model (default: opencode-go/deepseek-v4.1-flash)
   --coder-effort <level>          Coder reasoning variant: low|high|max|default (default: max; skipped if model has #variant)
   --rounds <n>                    Max DeepSeek <-> Neo refine rounds (default: 2)
-  --verify "<cmd>"                Explicit verify command (overrides .ai/plan.md & auto-detect)
+  --verify "<cmd>"                Explicit verify command (overrides plan.md & auto-detect)
   --no-verify                     Disable verify circuit breaker
   --verify-retries <n>            Max auto-fix retries when verify fails (default: 2)
   --max-replans <n>               Max bounded Neo replans on blockers/verify exhaustion (default: 1)
@@ -198,10 +201,12 @@ OPTIONS
   --post-live-audit               Run one incremental Neo audit after live_fix changed code (default: enabled)
   --no-post-live-audit            Disable automatic post-live incremental audit
   --live-verify-timeout <seconds> Max duration per Stage 7 live_verify turn in seconds (default: 900)
-  --live-cases-file <path>        Repo-relative independent live cases file (default: .ai/live-verify-cases.md)
+  --live-cases-file <path>        Repo-relative independent live cases file (default: .super-orch/runtime/live-verify-cases.md)
   --live-human-wait-timeout <s>   Stage 7 TTY inline wait timeout in seconds (default: 600; 0 = no auto timeout)
-  --init-live                     Scaffold .live-tests/ config/accounts/fixtures/suites/local skeleton (idempotent)
-  --live-tests-dir <dir>          Repo-relative .live-tests directory (default .live-tests; rejects unsafe/reserved paths)
+  --init-live                     Scaffold .super-orch/live-tests/ config/accounts/fixtures/suites/local skeleton (idempotent)
+  --live-tests-dir <dir>          Repo-relative live-tests directory (default .super-orch/live-tests; rejects unsafe/reserved paths)
+  --live-auto-init <mode>         Auto-init live-tests scaffold: on-live|on-promote|never (default: on-live)
+  --no-live-auto-init             Disable automatic live-tests scaffold initialization
   --live-promote / --no-live-promote Enable/disable Stage 7 PASS post-live asset promotion (default enabled)
   --live-asset-root <name=path>   Local path for an external fixture root (repeatable)
   --live-fixture-max-bytes <n>    Max single generated fixture size before local/external routing (default 1048576)
@@ -212,11 +217,11 @@ OPTIONS
   --prd-dir <dir>                 Formal PRD docs dir (default: docs/prd)
   --no-prd-dir                    Skip publishing the formal PRD file into docs/prd
   --no-prd                        Disable PRD generation, gate, protection, sync and publishing
-  --prd-gate                      Always pause for human confirmation of .ai/prd.md before Plan/Refine
+  --prd-gate                      Always pause for human confirmation of prd.md before Plan/Refine
   --no-prd-gate                   Never pause for PRD confirmation (auto policy: --task triggers gate)
   --slug <name>                   Custom slug for archive folder, report and PRD filenames
-  --no-report                     Skip generating distilled .ai/report.md
-  --no-archive                    Skip archiving artifacts under .ai/archive/
+  --no-report                     Skip generating distilled report.md
+  --no-archive                    Skip archiving artifacts under archive/
   --verbose, -v                   Print every individual read/edit/shell tool call without collapsing
   --no-standalone                 Connect opencode to background service instead of --standalone
   --title "<tab title>"           Orca managed terminal tab title when using --spawn

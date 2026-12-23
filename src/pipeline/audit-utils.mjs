@@ -126,7 +126,7 @@ export function countReviewFindings(reviewText) {
 }
 
 /**
- * Verify that `.ai/fix-N-response.md` addresses every blocking finding ID from the prior audit.
+ * Verify that `.super-orch/runtime/fix-N-response.md` addresses every blocking finding ID from the prior audit.
  */
 export function checkFixResponseCoverage(responsePath, requiredIds = []) {
   const ids = (Array.isArray(requiredIds) ? requiredIds : []).filter(Boolean);
@@ -189,6 +189,7 @@ export function isFileMatchedByScope(relFile, scopePatterns) {
 /**
  * Zero-cost deterministic pre-audit context injected into `# Diff Context`.
  */
+import { getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 export function buildPreAuditContext({
   cwd,
   state,
@@ -219,14 +220,14 @@ export function buildPreAuditContext({
     lines.push(humanEditNote);
   }
   if (selfReviewExists) {
-    lines.push('Self-review artifact present: `.ai/self-review.md` (check `## Not Changed (Rationale)` for deferred risks)');
+    lines.push('Self-review artifact present: `.super-orch/runtime/self-review.md` (check `## Not Changed (Rationale)` for deferred risks)');
   }
   if (Array.isArray(missingResponseIds) && missingResponseIds.length > 0) {
     lines.push(
       `Fix response warning: missing explicit status for prior blocking ID(s): ${missingResponseIds.join(', ')} — verify each closely`,
     );
   }
-  const planPath = path.join(cwd, '.ai', 'plan.md');
+  const planPath = getRuntimePath(cwd, 'plan.md');
   const planTextForContext = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
   if (Array.isArray(changedFiles) && changedFiles.length > 0 && planTextForContext) {
     const scopePatterns = extractScopePatternsFromPlan(planTextForContext);
@@ -244,7 +245,7 @@ export function buildPreAuditContext({
   if (planTextForContext) {
     const liveInfo = inspectLiveVerificationPlan(planTextForContext, { cwd, config });
     if (liveInfo.enabled) {
-      const casesFile = liveInfo.casesFileRelPath || liveInfo.testCasesFileRaw || '.ai/live-verify-cases.md';
+      const casesFile = liveInfo.casesFileRelPath || liveInfo.testCasesFileRaw || getRuntimeRelPath(cwd, 'live-verify-cases.md');
       lines.push(`Live verification cases file: \`${casesFile}\``);
       const allCases = liveInfo.allCases || liveInfo.cases || [];
       const affected = Array.isArray(liveInfo.affectedSurfaces) ? liveInfo.affectedSurfaces : [];
@@ -465,7 +466,7 @@ export function parseAuditVerdict(res = {}, { reviewPath = null } = {}) {
 }
 
 /**
- * Ensure `.ai/review-N.md` matches the authoritative verdict: recreate when missing/empty,
+ * Ensure `.super-orch/runtime/review-N.md` matches the authoritative verdict: recreate when missing/empty,
  * or append a `## Harness Verdict` section when the model-written file disagrees.
  */
 export function reconcileAuditReviewFile(

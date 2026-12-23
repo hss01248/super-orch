@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath } from '../../paths.mjs';
+import { getRuntimeRelPath, isInsideRuntimeDir } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -75,8 +77,8 @@ export async function runStage2RefineMain(ctx) {
     // Stage 2: Challenge & Refine (DeepSeek <-> Neo, up to maxRefineRounds)
     // =========================================================================
     let preflightNotes = [];
-    const refinePrevPlanPath = path.join(cwd, '.ai', 'refine-prev-plan.md');
-    const refinePlanDiffPath = path.join(cwd, '.ai', 'refine-plan.diff');
+    const refinePrevPlanPath = getRuntimePath(cwd, 'refine-prev-plan.md');
+    const refinePlanDiffPath = getRuntimePath(cwd, 'refine-plan.diff');
     if (config.maxRefineRounds > 0 && !state.refineLocked && fs.existsSync(planPath)) {
       const preflight = preflightPlan(cwd, fs.readFileSync(planPath, 'utf8'), config, {
         ...(typeof deps.probeLiveEnv === 'function' ? { probeLiveEnv: deps.probeLiveEnv } : {}),
@@ -166,10 +168,10 @@ export async function runStage2RefineMain(ctx) {
           }
           if (beforePlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforePlan) {
             fs.writeFileSync(planPath, beforePlan, 'utf8');
-            logger.warn(`[${askStep}] Restored .ai/plan.md to pre-refine snapshot before halting.`);
+            logger.warn(`[${askStep}] Restored .super-orch/runtime/plan.md to pre-refine snapshot before halting.`);
           }
           throw createTypedError(
-            'DeepSeek modified repository files outside .ai/ during refine-ask; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+            'DeepSeek modified repository files outside .super-orch/runtime/ during refine-ask; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
@@ -327,7 +329,7 @@ export async function runStage2RefineMain(ctx) {
             const rel = info.casesFileRelPath || info.casesFile?.relPath;
             if (
               rel &&
-              !rel.startsWith('.ai/') &&
+              !isInsideRuntimeDir(rel) &&
               !set.has(rel) &&
               !pathChangedBeforeCall(beforeAnswerChangedSnapshot, rel)
             ) {
@@ -347,7 +349,7 @@ export async function runStage2RefineMain(ctx) {
           saveState(cwd, state);
           if (beforeAnswerPlan && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeAnswerPlan) {
             fs.writeFileSync(planPath, beforeAnswerPlan, 'utf8');
-            logger.warn(`[${ansStep}] Restored .ai/plan.md to pre-answer snapshot before halting.`);
+            logger.warn(`[${ansStep}] Restored .super-orch/runtime/plan.md to pre-answer snapshot before halting.`);
           }
           if (beforeAnswerCasesSnapshot.length > 0) {
             restoreProtectedAiFiles(cwd, beforeAnswerCasesSnapshot, {
@@ -358,16 +360,16 @@ export async function runStage2RefineMain(ctx) {
           try {
             if (beforeAnswerPrdText !== null) {
               fs.writeFileSync(prdPath, beforeAnswerPrdText, 'utf8');
-              logger.warn(`[${ansStep}] Restored ${DEFAULT_PRD_FILE} to pre-answer snapshot before halting.`);
+              logger.warn(`[${ansStep}] Restored ${getRuntimeRelPath(cwd, 'prd.md')} to pre-answer snapshot before halting.`);
             } else if (fs.existsSync(prdPath)) {
               fs.unlinkSync(prdPath);
-              logger.warn(`[${ansStep}] Removed ${DEFAULT_PRD_FILE} created during refine-answer before halting.`);
+              logger.warn(`[${ansStep}] Removed ${getRuntimeRelPath(cwd, 'prd.md')} created during refine-answer before halting.`);
             }
           } catch {
             // best-effort PRD restore
           }
           throw createTypedError(
-            'Neo modified repository files outside .ai/ during refine-answer; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+            'Neo modified repository files outside .super-orch/runtime/ during refine-answer; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
             { kind: 'non_retryable', retryable: false },
           );
         }
@@ -384,7 +386,7 @@ export async function runStage2RefineMain(ctx) {
               prdAfterAnswerExists = true;
               prdAfterAnswerText = beforeAnswerPrdText;
               logger.warn(
-                `[${ansStep}] Neo removed ${DEFAULT_PRD_FILE} during refine-answer; restored pre-answer snapshot.`,
+                `[${ansStep}] Neo removed ${getRuntimeRelPath(cwd, 'prd.md')} during refine-answer; restored pre-answer snapshot.`,
               );
             } catch {
               // best-effort PRD restore
@@ -403,7 +405,7 @@ export async function runStage2RefineMain(ctx) {
                 fs.writeFileSync(prdPath, beforeAnswerPrdText, 'utf8');
                 prdUpdatedByNeo = false;
                 logger.warn(
-                  `[${ansStep}] Neo attempted to disable confirmed ${DEFAULT_PRD_FILE} during refine-answer; restored pre-answer snapshot.`,
+                  `[${ansStep}] Neo attempted to disable confirmed ${getRuntimeRelPath(cwd, 'prd.md')} during refine-answer; restored pre-answer snapshot.`,
                 );
               } catch {
                 // best-effort PRD restore
@@ -415,7 +417,7 @@ export async function runStage2RefineMain(ctx) {
           }
           prdReady = !state.prdEnabled || isPrdFileReady();
           if (prdUpdatedByNeo) {
-            logger.info(`[${ansStep}] Neo updated ${DEFAULT_PRD_FILE} during refine-answer.`);
+            logger.info(`[${ansStep}] Neo updated ${getRuntimeRelPath(cwd, 'prd.md')} during refine-answer.`);
           }
         }
         const answerOut = res.structuredOutput || {};
@@ -454,7 +456,7 @@ export async function runStage2RefineMain(ctx) {
           state.refineNeedsHuman = {
             round,
             remainingOpenCount,
-            summary: answerOut.summary ?? 'Human decision required on open questions in .ai/plan.md',
+            summary: answerOut.summary ?? 'Human decision required on open questions in .super-orch/runtime/plan.md',
             at: new Date().toISOString(),
           };
           state.refineUnresolvedWarning = {
@@ -470,7 +472,7 @@ export async function runStage2RefineMain(ctx) {
             logger.warn(`  [Neo refine] ${answerOut.summary}`);
           }
           const err = new Error(
-            `Neo requested human input during refine round ${round}: ${state.refineNeedsHuman.summary}. Resolve [OPEN] items in .ai/plan.md and run \`super-orch --resume\`.`,
+            `Neo requested human input during refine round ${round}: ${state.refineNeedsHuman.summary}. Resolve [OPEN] items in .super-orch/runtime/plan.md and run \`super-orch --resume\`.`,
           );
           err.needsHuman = true;
           err.retryable = false;

@@ -2,18 +2,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pickSavedConfig } from './config.mjs';
-import { DEFAULT_LIVE_TESTS_DIR, validateLiveTestsDir } from './live-assets.mjs';
+import {
+  DEFAULT_LIVE_CASES_FILE,
+  DEFAULT_LIVE_TESTS_DIR,
+  getGitInfoExcludeEntries,
+  getRuntimeDir,
+  getRuntimeDirRel,
+  getRuntimePath,
+} from './paths.mjs';
 
 export function getAiDir(cwd) {
-  return path.join(cwd, '.ai');
+  return getRuntimeDir(cwd);
 }
 
 export function getStatePath(cwd) {
-  return path.join(getAiDir(cwd), 'state.json');
+  return getRuntimePath(cwd, 'state.json');
 }
 
 export function getLogPath(cwd) {
-  return path.join(getAiDir(cwd), 'run.log');
+  return getRuntimePath(cwd, 'run.log');
 }
 
 export function ensureAiDir(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
@@ -24,9 +31,10 @@ export function ensureAiDir(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {})
 }
 
 /**
- * Add .ai/ and `<liveTestsDir>/local/` to the repo's local .git/info/exclude
- * (supports worktrees via git rev-parse --git-common-dir) so workflow artifacts and
- * local-only test profiles/paths/fixtures never pollute `git status` or the tracked `.gitignore`.
+ * Add the runtime directory (`.super-orch/runtime/` or legacy `.ai/`) and
+ * `<liveTestsDir>/local/` to the repo's local .git/info/exclude (supports worktrees
+ * via git rev-parse --git-common-dir) so workflow artifacts and local-only test
+ * profiles/paths/fixtures never pollute `git status` or the tracked `.gitignore`.
  */
 export function ensureGitInfoExclude(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
   try {
@@ -41,12 +49,13 @@ export function ensureGitInfoExclude(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DI
     fs.mkdirSync(path.dirname(excludePath), { recursive: true });
     const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
     const lines = existing.split(/\r?\n/).map((l) => l.trim());
-    const dirCheck = validateLiveTestsDir(cwd, liveTestsDir);
-    const liveRel = dirCheck.valid ? dirCheck.relPath : DEFAULT_LIVE_TESTS_DIR;
-    const localEntry = `${liveRel}/local/`;
+    const entries = getGitInfoExcludeEntries(cwd, { liveTestsDir });
     const toAppend = [];
-    if (!lines.includes('.ai/') && !lines.includes('.ai')) toAppend.push('.ai/');
-    if (!lines.includes(localEntry) && !lines.includes(localEntry.slice(0, -1))) toAppend.push(localEntry);
+    for (const entry of entries) {
+      if (!lines.includes(entry) && !lines.includes(entry.slice(0, -1))) {
+        toAppend.push(entry);
+      }
+    }
     if (toAppend.length === 0) return;
     const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
     fs.appendFileSync(excludePath, `${prefix}${toAppend.join('\n')}\n`, 'utf8');
@@ -101,7 +110,7 @@ export function createInitialState(
     publishedPrd: null,
     inputGateNeedsHuman: null,
     inputGatePauseCount: 0,
-    liveVerifyCasesFile: config?.liveCasesFile || '.ai/live-verify-cases.md',
+    liveVerifyCasesFile: config?.liveCasesFile || DEFAULT_LIVE_CASES_FILE,
     liveVerifyCoverage: null,
     liveVerifyWait: null,
     replanCount: 0,
@@ -198,7 +207,7 @@ export function acquireRunLock(cwd, { mode = null, liveTestsDir = DEFAULT_LIVE_T
     }
     if (info && Number.isInteger(info.pid) && info.pid !== process.pid && isPidAlive(info.pid)) {
       const err = new Error(
-        `Another Super-Orch run is already active in this workspace (pid ${info.pid}${info.mode ? `, mode ${info.mode}` : ''}). Wait for it to finish, or remove ${path.relative(cwd, lockPath) || '.ai/run.lock'} if it is stale.`,
+        `Another Super-Orch run is already active in this workspace (pid ${info.pid}${info.mode ? `, mode ${info.mode}` : ''}). Wait for it to finish, or remove ${path.relative(cwd, lockPath) || `${getRuntimeDirRel(cwd)}/run.lock`} if it is stale.`,
       );
       err.code = 'ERUNLOCKED';
       throw err;

@@ -195,7 +195,7 @@ export function selectLiveSuitesForScope(
     return out;
   };
   const normalizedSelected = normalizeSelectionList(selectedSuites, []);
-  // Legacy `Base Suite` paths that point at `.live-tests/suites/...` count as explicit suite selection.
+  // Legacy `Base Suite` paths that point at `.super-orch/live-tests/suites/...` count as explicit suite selection.
   const normalizedBaseSuites = normalizeSelectionList(baseSuites, []);
   const exParsed = normalizeSuiteExemptions(suiteExemptions);
   const exemptions = exParsed.items;
@@ -272,7 +272,8 @@ export function selectLiveSuitesForScope(
     }
     if (tier === 'core') {
       const crossSurface = affected.length > 1;
-      if (matchedPathPatterns.length > 0 || crossSurface) {
+      const hasCases = Number(suite.validCaseCount || 0) > 0 || (Array.isArray(suite.cases) && suite.cases.length > 0);
+      if (matchedPathPatterns.length > 0 || (crossSurface && hasCases)) {
         const reason = matchedPathPatterns.length > 0
           ? `core paths matched: ${matchedPathPatterns.join(', ')}`
           : `cross-surface change (${affected.join(', ')})`;

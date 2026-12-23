@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimeRelPath } from '../../paths.mjs';
 import {
   diffConfigs,
   pickSavedConfig,
@@ -141,7 +142,7 @@ export function initializePipelineState(ctx) {
         state.prdEnabled = false;
       }
       logger.info(
-        `[resume] Product documentation gate approved — reloaded ${DEFAULT_PRD_FILE} (enabled=${state.prdEnabled}).`,
+        `[resume] Product documentation gate approved — reloaded ${getRuntimeRelPath(cwd, 'prd.md')} (enabled=${state.prdEnabled}).`,
       );
     }
     state.inputGateNeedsHuman =
@@ -150,7 +151,7 @@ export function initializePipelineState(ctx) {
         : null;
     state.inputGatePauseCount = Math.max(0, Number(state.inputGatePauseCount || 0) || 0);
     state.liveVerifyCasesFile =
-      state.liveVerifyCasesFile || state.config?.liveCasesFile || '.ai/live-verify-cases.md';
+      state.liveVerifyCasesFile || state.config?.liveCasesFile || getRuntimeRelPath(cwd, 'live-verify-cases.md');
     state.liveVerifyCoverage =
       state.liveVerifyCoverage && typeof state.liveVerifyCoverage === 'object'
         ? state.liveVerifyCoverage

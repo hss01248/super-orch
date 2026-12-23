@@ -509,7 +509,7 @@ test('live-verify: probeLiveVerifyEnvironment checks base suite, orca CLI, and a
 test('live-verify: parseLiveVerifyResult enforces dual-block cross-check and fail-closed rules', () => {
   const dir = makeTempGitRepo();
   try {
-    const reportPath = path.join(dir, '.ai', 'e2e-report.md');
+    const reportPath = path.join(dir, '.super-orch', 'runtime', 'e2e-report.md');
     const passObj = liveResult();
     writeLiveReport(dir, passObj);
     const ok = parseLiveVerifyResult(makeLiveReply(passObj), { reportPath });
@@ -1371,7 +1371,7 @@ test('pipeline: Stage 7 FAIL -> live_fix (no replan) -> static verify -> PASS ->
     assert.match(auditPrompt, /review-post-live\.diff/);
     assert.match(auditDiff, /\+.*live fix/);
     assert.match(auditDiff, /Live verify status: PASS/);
-    assert.match(auditDiff, /\.ai\/e2e-report\.md/);
+    assert.match(auditDiff, /\.super-orch\/runtime\/e2e-report\.md/);
     assert.equal(state.steps.live_fix.changedFiles, true);
     assert.equal(state.steps.audit_post_live.verdict, 'APPROVE');
     assert.equal(state.steps.fix_post_live, undefined);
@@ -1447,7 +1447,7 @@ test('pipeline: Stage 7 FAIL exhausts maxLiveFixRounds -> needs_human E2E失败,
     assert.equal(paused.status, 'needs_human');
     assert.equal(paused.liveVerifyNeedsHuman.kind, 'live_verify_failed');
     assert.equal(paused.liveVerifyNeedsHuman.tag, 'E2E失败');
-    assert.match(orca.calls.at(-1).comment, /^🙋 \[E2E失败\] 达修复上限，请查看 \.ai\/e2e-report\.md/);
+    assert.match(orca.calls.at(-1).comment, /^🙋 \[E2E失败\] 达修复上限，请查看 \.super-orch\/runtime\/e2e-report\.md/);
     assert.equal(orca.calls.at(-1).unread, true);
     assert.equal(bellCount, 0, 'native needs-input report replaces the terminal-bell fallback');
     assert.ok(orca.openedFiles.some((f) => f.filePath === '.ai/e2e-report.md' && f.options?.focus === false));

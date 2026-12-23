@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 import {
   detectSecretWarnings,
   evaluateLiveCoverage,
@@ -290,7 +291,7 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
   const effectivePlanText =
     planText !== null
       ? planText
-      : readTextIfExists(queuedBaselinePaths?.plan || path.join(resolvedCwd, '.ai', 'plan.md')) || '';
+      : readTextIfExists(queuedBaselinePaths?.plan || getRuntimePath(resolvedCwd, 'plan.md')) || '';
   let casesRelPath = null;
   if (filesObj.casesRelPath !== undefined && filesObj.casesRelPath !== null && filesObj.casesRelPath !== '') {
     if (typeof filesObj.casesRelPath !== 'string') {
@@ -337,7 +338,7 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
   let liveInfo = null;
   if (carriesPlanOrCases) {
     if (!effectivePlanText.trim()) {
-      errors.push('.ai/plan.md is missing');
+      errors.push(`${getRuntimeRelPath(resolvedCwd, 'plan.md')} is missing`);
     } else {
       if (!hasRealLockedPlan(effectivePlanText)) {
         errors.push('Effective plan Locked Plan is missing, incomplete, or contains placeholders');
@@ -349,7 +350,7 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
     let casesOverride = casesText !== null ? casesText : null;
     if (casesOverride === null && queuedBaselinePaths?.cases) {
       const baselineCasesAbs = path.resolve(queuedBaselinePaths.cases);
-      const inboxRoot = path.resolve(resolvedCwd, '.ai', 'btw', 'inbox');
+      const inboxRoot = getRuntimePath(resolvedCwd, 'btw', 'inbox');
       const relToInbox = path.relative(inboxRoot, baselineCasesAbs);
       if (relToInbox && !relToInbox.startsWith('..') && !path.isAbsolute(relToInbox)) {
         let targetCasesRelPath = null;

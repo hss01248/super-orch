@@ -180,38 +180,38 @@ test('live-assets: --init-live scaffolds idempotent .live-tests skeleton, git ex
     const out1 = execFileSync(process.execPath, [cli, '--init-live'], { cwd: dir, encoding: 'utf8' });
     assert.match(out1, /Live tests scaffold ready/);
     for (const rel of [
-      '.live-tests/.gitignore',
-      '.live-tests/config.json',
-      '.live-tests/accounts.json',
-      '.live-tests/profiles.example.env',
-      '.live-tests/fixtures/manifest.json',
-      '.live-tests/fixtures/reference/.gitkeep',
-      '.live-tests/fixtures/generated/.gitkeep',
-      '.live-tests/suites/smoke.md',
-      '.live-tests/suites/core-flows.md',
-      '.live-tests/suites/branches/.gitkeep',
-      '.live-tests/suites/regressions/.gitkeep',
-      '.live-tests/local/.gitkeep',
+      '.super-orch/live-tests/.gitignore',
+      '.super-orch/live-tests/config.json',
+      '.super-orch/live-tests/accounts.json',
+      '.super-orch/live-tests/profiles.example.env',
+      '.super-orch/live-tests/fixtures/manifest.json',
+      '.super-orch/live-tests/fixtures/reference/.gitkeep',
+      '.super-orch/live-tests/fixtures/generated/.gitkeep',
+      '.super-orch/live-tests/suites/smoke.md',
+      '.super-orch/live-tests/suites/core-flows.md',
+      '.super-orch/live-tests/suites/branches/.gitkeep',
+      '.super-orch/live-tests/suites/regressions/.gitkeep',
+      '.super-orch/live-tests/local/.gitkeep',
     ]) {
       assert.equal(fs.existsSync(path.join(dir, rel)), true, `${rel} should exist`);
     }
-    assert.match(fs.readFileSync(path.join(dir, '.live-tests', '.gitignore'), 'utf8'), /^local\/$/m);
-    assert.match(fs.readFileSync(path.join(dir, '.live-tests', '.gitignore'), 'utf8'), /\*\.local\.env/);
-    const configJson = JSON.parse(fs.readFileSync(path.join(dir, '.live-tests', 'config.json'), 'utf8'));
+    assert.match(fs.readFileSync(path.join(dir, '.super-orch/live-tests', '.gitignore'), 'utf8'), /^local\/$/m);
+    assert.match(fs.readFileSync(path.join(dir, '.super-orch/live-tests', '.gitignore'), 'utf8'), /\*\.local\.env/);
+    const configJson = JSON.parse(fs.readFileSync(path.join(dir, '.super-orch/live-tests', 'config.json'), 'utf8'));
     assert.equal(configJson.fixtureMaxBytes, 1048576);
-    const accountsJson = JSON.parse(fs.readFileSync(path.join(dir, '.live-tests', 'accounts.json'), 'utf8'));
+    const accountsJson = JSON.parse(fs.readFileSync(path.join(dir, '.super-orch/live-tests', 'accounts.json'), 'utf8'));
     assert.ok(accountsJson.accounts.some((a) => a.id === 'readonly-user' && a.dataMode === 'readonly'));
     const excludePath = path.join(dir, '.git', 'info', 'exclude');
     const exclude1 = fs.readFileSync(excludePath, 'utf8');
-    assert.match(exclude1, /^\.ai\/$/m);
-    assert.match(exclude1, /^\.live-tests\/local\/$/m);
+    assert.match(exclude1, /^\.super-orch\/runtime\/$/m);
+    assert.match(exclude1, /^\.super-orch\/live-tests\/local\/$/m);
 
-    fs.writeFileSync(path.join(dir, '.live-tests', 'config.json'), '# CUSTOM CONFIG MARKER\n', 'utf8');
+    fs.writeFileSync(path.join(dir, '.super-orch/live-tests', 'config.json'), '# CUSTOM CONFIG MARKER\n', 'utf8');
     const out2 = execFileSync(process.execPath, [cli, '--init-live'], { cwd: dir, encoding: 'utf8' });
     assert.match(out2, /Kept existing/);
-    assert.equal(fs.readFileSync(path.join(dir, '.live-tests', 'config.json'), 'utf8'), '# CUSTOM CONFIG MARKER\n');
+    assert.equal(fs.readFileSync(path.join(dir, '.super-orch/live-tests', 'config.json'), 'utf8'), '# CUSTOM CONFIG MARKER\n');
     const exclude2 = fs.readFileSync(excludePath, 'utf8');
-    assert.equal((exclude2.match(/^\.live-tests\/local\/$/gm) || []).length, 1, 'exclude entries must be idempotent');
+    assert.equal((exclude2.match(/^\.super-orch\/live-tests\/local\/$/gm) || []).length, 1, 'exclude entries must be idempotent');
 
     assert.throws(
       () =>
@@ -240,9 +240,9 @@ test('live-assets: --init-live scaffolds idempotent .live-tests skeleton, git ex
     }
 
     // --status exposes new config/state fields and input gate missing asset/fixture names without values.
-    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.super-orch', 'runtime'), { recursive: true });
     fs.writeFileSync(
-      path.join(dir, '.ai', 'state.json'),
+      path.join(dir, '.super-orch', 'runtime', 'state.json'),
       JSON.stringify({
         status: 'needs_human',
         currentStep: 'input_gate',
@@ -253,7 +253,7 @@ test('live-assets: --init-live scaffolds idempotent .live-tests skeleton, git ex
           missingManualTasks: ['qr-login'],
           missingAssetRoots: ['external_assets'],
           missingFixtures: ['login-sample'],
-          pathsFile: '.live-tests/local/paths.local.json',
+          pathsFile: '.super-orch/live-tests/local/paths.local.json',
         },
         livePromoteSummary: {
           skipped: false,
@@ -271,12 +271,12 @@ test('live-assets: --init-live scaffolds idempotent .live-tests skeleton, git ex
     );
     const statusOut = execFileSync(process.execPath, [cli, '--status'], { cwd: dir, encoding: 'utf8' });
     const statusJson = JSON.parse(statusOut.trim());
-    assert.equal(statusJson.liveTestsDir, '.live-tests');
+    assert.equal(statusJson.liveTestsDir, '.super-orch/live-tests');
     assert.equal(statusJson.liveAutoPromote, true);
     assert.equal(statusJson.livePromoteSummary.promotedCases.length, 1);
     assert.deepEqual(statusJson.inputGateNeedsHuman.missingAssetRoots, ['external_assets']);
     assert.deepEqual(statusJson.inputGateNeedsHuman.missingFixtures, ['login-sample']);
-    assert.equal(statusJson.inputGateNeedsHuman.pathsFile, '.live-tests/local/paths.local.json');
+    assert.equal(statusJson.inputGateNeedsHuman.pathsFile, '.super-orch/live-tests/local/paths.local.json');
     assert.ok(!statusOut.includes('GATE_KEY='));
 
     const help = execFileSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
@@ -299,12 +299,14 @@ test('live-assets config: liveTestsDir/liveAssetRoots/liveAutoPromote/liveFixtur
   const dir = makeTempGitRepo();
   try {
     const defaults = resolveConfig(dir);
-    assert.equal(defaults.liveTestsDir, '.live-tests');
+    assert.equal(defaults.liveTestsDir, '.super-orch/live-tests');
+    assert.equal(defaults.liveAutoInit, 'on-live');
     assert.equal(defaults.liveAutoPromote, true);
     assert.deepEqual(defaults.liveAssetRoots, {});
     assert.equal(defaults.liveFixtureMaxBytes, 1024 * 1024);
     const savedDefaults = pickSavedConfig(defaults);
-    assert.equal(savedDefaults.liveTestsDir, '.live-tests');
+    assert.equal(savedDefaults.liveTestsDir, '.super-orch/live-tests');
+    assert.equal(savedDefaults.liveAutoInit, 'on-live');
     assert.equal(savedDefaults.liveAutoPromote, true);
     assert.deepEqual(savedDefaults.liveAssetRoots, {});
     assert.equal(savedDefaults.liveFixtureMaxBytes, 1024 * 1024);
@@ -664,6 +666,12 @@ test('live-assets: suite frontmatter/glob parsing and Scope-driven L0-L3 selecti
         'paths: [src/core/**]',
         'surfaces: [web, backend]',
         '---',
+        '',
+        '- **E2E-12**: Core flow smoke',
+        '  - Surface: web',
+        '  - Driver: orca-browser',
+        '  - Steps: open core page',
+        '  - Assert: core ready',
         '',
       ].join('\n'),
       'utf8',
@@ -1586,29 +1594,29 @@ test('git-guard/archive: .live-tests/local private data never enters checkpoints
     assert.equal(fs.existsSync(path.join(localDir, 'another.local.json')), true);
 
     // Cleanup removes task-hot staging only; archive never copies private live-tests/local files.
-    const staging = path.join(dir, '.ai', 'live-fixtures-staging');
+    const staging = path.join(dir, '.super-orch', 'runtime', 'live-fixtures-staging');
     fs.mkdirSync(staging, { recursive: true });
     fs.writeFileSync(path.join(staging, 'candidate.json'), '{}\n', 'utf8');
     fs.mkdirSync(path.join(localDir, 'fixtures'), { recursive: true });
     const localBig = path.join(localDir, 'fixtures', 'big.bin');
     fs.writeFileSync(localBig, Buffer.from('large local private'), 'utf8');
-    fs.writeFileSync(path.join(dir, '.ai', 'live-inputs.local.env'), 'SECRET=never-archive\n', 'utf8');
-    fs.writeFileSync(path.join(dir, '.ai', 'profiles.local.env'), 'SECRET2=never-archive-2\n', 'utf8');
+    fs.writeFileSync(path.join(dir, '.super-orch', 'runtime', 'live-inputs.local.env'), 'SECRET=never-archive\n', 'utf8');
+    fs.writeFileSync(path.join(dir, '.super-orch', 'runtime', 'profiles.local.env'), 'SECRET2=never-archive-2\n', 'utf8');
     cleanStaleRunArtifacts(dir);
     assert.equal(fs.existsSync(staging), false);
     assert.equal(fs.existsSync(localBig), true);
     assert.equal(fs.existsSync(privateFile), true);
-    assert.equal(fs.existsSync(path.join(dir, '.ai', 'live-inputs.local.env')), true);
+    assert.equal(fs.existsSync(path.join(dir, '.super-orch', 'runtime', 'live-inputs.local.env')), true);
     const archived = archiveRunArtifacts(dir, {
       slug: 'local-guard',
       now: new Date(2026, 11, 23, 10, 0, 0),
-      liveCasesFile: '.ai/profiles.local.env',
+      liveCasesFile: '.super-orch/runtime/profiles.local.env',
     });
     assert.ok(!archived.copied.includes('live-inputs.local.env'));
     assert.ok(!archived.copied.includes('profiles.local.env'));
     assert.ok(!JSON.stringify(archived).includes('.live-tests/local'));
     assert.equal(
-      fs.existsSync(path.join(dir, '.ai', archived.relativeArchiveDir, '.live-tests', 'local', 'private.json')),
+      fs.existsSync(path.join(dir, archived.relativeArchiveDir, '.live-tests', 'local', 'private.json')),
       false,
     );
     assert.equal(fs.existsSync(localBig), true);

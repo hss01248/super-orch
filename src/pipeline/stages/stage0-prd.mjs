@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimeRelPath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -55,11 +56,11 @@ export async function runStage0Prd(ctx) {
     const pauseForPrdGate = ({ reason, mode: gateMode } = {}) => {
       const gateReason =
         reason ||
-        '请审阅或修改 .ai/prd.md，确认后运行 super-orch --resume 继续生成工程计划并实施。';
+        '请审阅或修改 .super-orch/runtime/prd.md，确认后运行 super-orch --resume 继续生成工程计划并实施。';
       state.status = 'needs_human';
       state.currentStep = 'prd_gate';
       state.prdGateNeedsHuman = {
-        prdFile: DEFAULT_PRD_FILE,
+        prdFile: getRuntimeRelPath(cwd, 'prd.md'),
         mode: gateMode || effectiveMode,
         reason: gateReason,
       };
@@ -67,7 +68,7 @@ export async function runStage0Prd(ctx) {
       state.steps.prd_gate = {
         updatedAt: new Date().toISOString(),
         status: 'needs_human',
-        prdFile: DEFAULT_PRD_FILE,
+        prdFile: getRuntimeRelPath(cwd, 'prd.md'),
       };
       saveState(cwd, state);
       const gateComment = `🙋 [请确认产品文档] ${gateReason}`;
@@ -80,7 +81,7 @@ export async function runStage0Prd(ctx) {
       });
       if (typeof orca.openFile === 'function') {
         try {
-          orca.openFile(DEFAULT_PRD_FILE, { focus: false });
+          orca.openFile(getRuntimeRelPath(cwd, 'prd.md'), { focus: false });
         } catch {
           // ignore Orca open failures
         }
@@ -91,7 +92,7 @@ export async function runStage0Prd(ctx) {
         // ignore bell failures
       }
       const err = new Error(
-        'Product documentation confirmation required: review or update .ai/prd.md, then run `super-orch --resume` to continue.',
+        'Product documentation confirmation required: review or update .super-orch/runtime/prd.md, then run `super-orch --resume` to continue.',
       );
       err.needsHuman = true;
       err.retryable = false;
@@ -106,7 +107,7 @@ export async function runStage0Prd(ctx) {
     if (effectiveMode === 'task') {
       if (!isDone('prd')) {
         if (prdFeatureEnabled) {
-          setProgress('prd', `${stageTag(1)} Neo 生成产品需求文档 (.ai/prd.md)`);
+          setProgress('prd', `${stageTag(1)} Neo 生成产品需求文档 (.super-orch/runtime/prd.md)`);
           const prePrdTaskSnapshot = snapshotProtectedAiFiles(cwd, ['task.md', 'plan.md']);
           const beforePrdText = prdFileExists() ? fs.readFileSync(prdPath, 'utf8') : null;
           const beforePrdFingerprint =
@@ -143,12 +144,12 @@ export async function runStage0Prd(ctx) {
             }
             saveState(cwd, state);
             throw createTypedError(
-              'Neo modified repository files outside .ai/ during PRD generation; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+              'Neo modified repository files outside .super-orch/runtime/ during PRD generation; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
               { kind: 'non_retryable', retryable: false },
             );
           }
           if (!prdFileExists()) {
-            throw new Error('Neo finished PRD step but did not create .ai/prd.md');
+            throw new Error('Neo finished PRD step but did not create .super-orch/runtime/prd.md');
           }
           const generatedPrdText = fs.readFileSync(prdPath, 'utf8');
           const generatedPrdInfo = inspectPrdDocument(generatedPrdText);
@@ -164,7 +165,7 @@ export async function runStage0Prd(ctx) {
           });
           saveState(cwd, state);
           logger.ok(
-            `[prd] Generated ${DEFAULT_PRD_FILE} (enabled=${generatedPrdInfo.enabled}, ready=${generatedPrdInfo.ready}).`,
+            `[prd] Generated ${getRuntimeRelPath(cwd, 'prd.md')} (enabled=${generatedPrdInfo.enabled}, ready=${generatedPrdInfo.ready}).`,
           );
         } else {
           state.prdEnabled = false;
@@ -241,7 +242,7 @@ export async function runStage0Prd(ctx) {
         state.prdEnabled = detectedInfo.enabled;
         if (state.prdEnabled) {
           snapshotInitialPrdIfMissing(cwd);
-          logger.info(`[prd] Detected product documentation ${DEFAULT_PRD_FILE} (ready=${detectedInfo.ready}).`);
+          logger.info(`[prd] Detected product documentation ${getRuntimeRelPath(cwd, 'prd.md')} (ready=${detectedInfo.ready}).`);
         }
         saveState(cwd, state);
       }

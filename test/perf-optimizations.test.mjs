@@ -126,8 +126,8 @@ test('prompts prune live-verify and .live-tests sections when disabled, and tigh
   assert.match(fixVerify, /do NOT re-run the full `## Verify Commands`/i);
 
   const fix3 = PROMPTS.coderFixAudit2({ round: 3, liveVerifyEnabled: false });
-  assert.match(fix3, /Read `\.ai\/review-3\.md` and `\.ai\/plan\.md`/);
-  assert.doesNotMatch(fix3, /Read `\.ai\/review-3\.md`, `\.ai\/review-2\.md`/);
+  assert.match(fix3, /Read `\.super-orch\/runtime\/review-3\.md` and `\.super-orch\/runtime\/plan\.md`/);
+  assert.doesNotMatch(fix3, /Read `\.super-orch\/runtime\/review-3\.md`, `\.super-orch\/runtime\/review-2\.md`/);
 });
 
 test('git-guard: writeDiffStatFile skips patches, writeDiffFile returns changedFiles, and large untracked fingerprint works', () => {
@@ -249,7 +249,7 @@ test('pipeline reuses self.diff on unchanged self_review, reuses fix & sync_prd 
           auditCalls += 1;
           if (opts.schemaName === 'audit-1-verdict') {
             const diff1 = fs.readFileSync(path.join(dir, '.ai', 'review-1.diff'), 'utf8');
-            assert.match(diff1, /Reused unchanged `\.ai\/self\.diff`/);
+            assert.match(diff1, /Reused unchanged `(?:\.super-orch\/runtime|\.ai)\/self\.diff`/);
             fs.writeFileSync(
               path.join(dir, '.ai', 'review-1.md'),
               '# A1\n\n## Blocking Issues\n- B1 [blocking] app.js:1 fix me\n\n## Verdict\nVERDICT: RE_REVIEW\n',

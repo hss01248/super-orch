@@ -9,7 +9,11 @@ import {
   PROMPTS,
 } from '../../prompts.mjs';
 import {
+  getRuntimeRelPath,
+} from '../../paths.mjs';
+import {
   collectReferencedAccountIds,
+  initLiveTestsScaffold,
   loadLayeredLiveInputSources,
   loadLiveAssetsContext,
   mergeRequiredHumanInputsWithAccounts,
@@ -103,6 +107,29 @@ export async function runInputGate(ctx) {
         const gateCasesRel = gateInfo.casesFileRelPath || gateCasesFile?.relPath || null;
         const gateCasesExists = Boolean(gateInfo.casesFileExists && gateInfo.casesFileAbsPath);
         const gateMainRepoRoot = resolveMainWorktreeRoot(cwd);
+        const liveAutoInitMode = String(config?.liveAutoInit ?? 'on-live').trim().toLowerCase();
+        const gateLiveTestsAbs = path.resolve(cwd, liveTestsDirRel);
+        if (liveAutoInitMode === 'on-live' && !fs.existsSync(gateLiveTestsAbs)) {
+          try {
+            const scaffolded = initLiveTestsScaffold(cwd, { liveTestsDir: liveTestsDirRel });
+            state.liveAutoInitSummary = {
+              at: new Date().toISOString(),
+              trigger: 'on-live',
+              liveTestsDir: scaffolded.liveTestsDir,
+              createdCount: scaffolded.createdCount,
+              skippedCount: scaffolded.skippedCount,
+              created: scaffolded.created,
+            };
+            saveState(cwd, state);
+            logger.ok(
+              `[input_gate] Auto-initialized project live-tests scaffold at ${scaffolded.liveTestsDir}/ (created=${scaffolded.createdCount}; local/ is git-excluded, assets are ready to review & commit).`,
+            );
+          } catch (scaffoldErr) {
+            logger.warn(
+              `[input_gate] Failed to auto-initialize live-tests scaffold at ${liveTestsDirRel}: ${scaffoldErr?.message || scaffoldErr}`,
+            );
+          }
+        }
         const gateAssetsCtx = loadLiveAssetsContext(cwd, { config });
         let gateBaseInputs = gateInfo.requiredHumanInputs || { env: [], manual: [], errors: [] };
         if (gateCasesExists) {
@@ -122,7 +149,7 @@ export async function runInputGate(ctx) {
           ? mergeRequiredHumanInputsWithAccounts(gateBaseInputs, gateAssetsCtx.accounts, gateReferencedAccounts)
           : gateBaseInputs;
         const gateInputsPath = getLiveInputsFilePath(cwd);
-        const gateInputsRel = '.ai/live-inputs.local.env';
+        const gateInputsRel = getRuntimeRelPath(cwd, 'live-inputs.local.env');
         const gateProfilesRel = `${liveTestsDirRel}/local/profiles.local.env`;
         const gatePathsRel = `${liveTestsDirRel}/local/paths.local.json`;
         if (gateCasesExists) {

@@ -4,6 +4,12 @@ import crypto from 'node:crypto';
 import {
   execFileSync,
 } from 'node:child_process';
+import {
+  DEFAULT_LIVE_TESTS_DIR,
+  LEGACY_LIVE_TESTS_DIR,
+  getLocalLiveExcludePaths,
+  getRuntimeExcludePaths,
+} from '../paths.mjs';
 
 export function git(cwd, args, { allowFail = false } = {}) {
   try {
@@ -52,15 +58,16 @@ export function extraExcludeSpecs(extraExcludes = []) {
 }
 
 export function statusPathspec(extraExcludes = []) {
+  const runtimeSpecs = getRuntimeExcludePaths().map((rel) => `:!${rel}`);
   const defaultSpecs = defaultPrivateExcludeSpecs(extraExcludes);
-  return ['.', ':!.ai', ...defaultSpecs, ...extraExcludeSpecs(extraExcludes)];
+  return ['.', ...runtimeSpecs, ...defaultSpecs, ...extraExcludeSpecs(extraExcludes)];
 }
 
 export function defaultPrivateExcludeSpecs(existing = []) {
   const normalizedExisting = normalizeExtraExcludePaths(existing);
-  return normalizedExisting.includes(DEFAULT_LIVE_LOCAL_EXCLUDE)
-    ? []
-    : [`:!${DEFAULT_LIVE_LOCAL_EXCLUDE}`];
+  return getLocalLiveExcludePaths()
+    .filter((rel) => !normalizedExisting.includes(rel))
+    .map((rel) => `:!${rel}`);
 }
 
 export function getStatusShort(cwd, { extraExcludes = [] } = {}) {
@@ -153,9 +160,15 @@ export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
   git(cwd, ['add', '-A']);
   const resetPaths = [
     ...new Set([
-      '.ai',
-      DEFAULT_LIVE_LOCAL_EXCLUDE,
-      ...excludes.filter((rel) => rel !== '.ai' && !rel.startsWith('.ai/')),
+      ...getRuntimeExcludePaths(cwd),
+      ...getLocalLiveExcludePaths(cwd),
+      ...excludes.filter(
+        (rel) =>
+          rel !== '.ai' &&
+          !rel.startsWith('.ai/') &&
+          rel !== '.super-orch/runtime' &&
+          !rel.startsWith('.super-orch/runtime/'),
+      ),
     ]),
   ];
   git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths], { allowFail: true });
@@ -167,9 +180,14 @@ export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
   return getHeadCommit(cwd);
 }
 
+export const DEFAULT_LIVE_LOCAL_EXCLUDE = `${DEFAULT_LIVE_TESTS_DIR}/local`;
+export const LEGACY_LIVE_LOCAL_EXCLUDE = `${LEGACY_LIVE_TESTS_DIR}/local`;
+
 export const DEFAULT_NOISE_EXCLUDES = [
+  ':!.super-orch/runtime',
   ':!.ai',
-  ':!.live-tests/local',
+  `:!${DEFAULT_LIVE_LOCAL_EXCLUDE}`,
+  `:!${LEGACY_LIVE_LOCAL_EXCLUDE}`,
   ':!package-lock.json',
   ':!pnpm-lock.yaml',
   ':!yarn.lock',
@@ -179,14 +197,12 @@ export const DEFAULT_NOISE_EXCLUDES = [
   ':!*.map',
   ':!*.snap',
 ];
-export const DEFAULT_LIVE_LOCAL_EXCLUDE = '.live-tests/local';
 
 export const UNTRACKED_PATCH_FILE_LIMIT = 30;
 export const UNTRACKED_FILE_CHAR_LIMIT = 8000;
 
 export function normalizeExcludes(extraExcludes = []) {
   const result = [...DEFAULT_NOISE_EXCLUDES];
-  if (!result.includes(':!.live-tests/local')) result.push(':!.live-tests/local');
   for (const item of Array.isArray(extraExcludes) ? extraExcludes : []) {
     const raw = String(item || '').trim();
     if (!raw) continue;

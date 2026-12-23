@@ -294,7 +294,7 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
     return {
       ok: false,
       blockedReason: `base_suite_invalid:${bad}`,
-      humanAction: `Base Suite 路径非法或越界（必须在仓库内）：${bad}；修正 .ai/plan.md 后运行 super-orch --resume`,
+      humanAction: `Base Suite 路径非法或越界（必须在仓库内）：${bad}；修正 .super-orch/runtime/plan.md 后运行 super-orch --resume`,
       details,
     };
   }
@@ -321,7 +321,7 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
       return {
         ok: false,
         blockedReason: `base_suite_invalid:${trimmed}`,
-        humanAction: `Base Suite 路径非法（必须在仓库内）：${trimmed}；修正 .ai/plan.md 后运行 super-orch --resume`,
+        humanAction: `Base Suite 路径非法（必须在仓库内）：${trimmed}；修正 .super-orch/runtime/plan.md 后运行 super-orch --resume`,
         details,
       };
     }
@@ -332,7 +332,7 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
       return {
         ok: false,
         blockedReason: `base_suite_invalid:${trimmed}`,
-        humanAction: `Base Suite 路径越界（必须在仓库内）：${trimmed}；修正 .ai/plan.md 后运行 super-orch --resume`,
+        humanAction: `Base Suite 路径越界（必须在仓库内）：${trimmed}；修正 .super-orch/runtime/plan.md 后运行 super-orch --resume`,
         details,
       };
     }
@@ -357,7 +357,7 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
     return {
       ok: false,
       blockedReason: `selected_suite_invalid:${bad}`,
-      humanAction: `Selected Suites 路径非法或越界（必须在仓库内）：${bad}；修正 .ai/plan.md 后运行 super-orch --resume`,
+      humanAction: `Selected Suites 路径非法或越界（必须在仓库内）：${bad}；修正 .super-orch/runtime/plan.md 后运行 super-orch --resume`,
       details,
     };
   }
@@ -385,7 +385,7 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
       return {
         ok: false,
         blockedReason: `selected_suite_invalid:${trimmed}`,
-        humanAction: `Selected Suites 路径非法（必须在仓库内）：${trimmed}；修正 .ai/plan.md 后运行 super-orch --resume`,
+        humanAction: `Selected Suites 路径非法（必须在仓库内）：${trimmed}；修正 .super-orch/runtime/plan.md 后运行 super-orch --resume`,
         details,
       };
     }
@@ -396,7 +396,7 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
       return {
         ok: false,
         blockedReason: `selected_suite_invalid:${trimmed}`,
-        humanAction: `Selected Suites 路径越界（必须在仓库内）：${trimmed}；修正 .ai/plan.md 后运行 super-orch --resume`,
+        humanAction: `Selected Suites 路径越界（必须在仓库内）：${trimmed}；修正 .super-orch/runtime/plan.md 后运行 super-orch --resume`,
         details,
       };
     }
@@ -416,19 +416,19 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
   }
 
   if (info.casesFileInvalid || info.casesFileConflict) {
-    const label = info.casesFileRelPath || info.testCasesFileRaw || '.ai/live-verify-cases.md';
+    const label = info.casesFileRelPath || info.testCasesFileRaw || '.super-orch/runtime/live-verify-cases.md';
     details.casesFile = { path: label, ok: false };
     return {
       ok: false,
       blockedReason: 'cases_file_invalid',
-      humanAction: `Live Verification Test Cases File 路径非法或与配置冲突：${label}；修正 .ai/plan.md 或 flow.json 后运行 super-orch --resume`,
+      humanAction: `Live Verification Test Cases File 路径非法或与配置冲突：${label}；修正 .super-orch/runtime/plan.md 或 flow.json 后运行 super-orch --resume`,
       details,
     };
   }
   const casesRel = info.casesFileRelPath || info.testCasesFileRaw || null;
   const casesAbs = info.casesFileAbsPath || (casesRel ? path.resolve(resolvedCwd, casesRel) : null);
   if (info.casesFileMissing || info.casesFileUnreadable) {
-    const label = casesRel || '.ai/live-verify-cases.md';
+    const label = casesRel || '.super-orch/runtime/live-verify-cases.md';
     details.casesFile = { path: label, ok: false };
     return {
       ok: false,

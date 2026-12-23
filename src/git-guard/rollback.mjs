@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  getLocalLiveExcludePaths,
+  getRuntimeDir,
+  getRuntimeExcludePaths,
+} from '../paths.mjs';
+import {
   DEFAULT_LIVE_LOCAL_EXCLUDE,
   createCheckpoint,
   getHeadCommit,
@@ -105,11 +110,13 @@ export function mergeDirTreeBestEffort(src, dest) {
 export function rollbackWorkingTreeTo(cwd, targetRef, { extraExcludes = [] } = {}) {
   if (!isGitRepo(cwd) || !targetRef) return false;
   const excludes = normalizeExtraExcludePaths(extraExcludes);
-  if (!excludes.includes(DEFAULT_LIVE_LOCAL_EXCLUDE)) excludes.push(DEFAULT_LIVE_LOCAL_EXCLUDE);
+  for (const localEx of getLocalLiveExcludePaths(cwd)) {
+    if (!excludes.includes(localEx)) excludes.push(localEx);
+  }
   const preserved = [];
   const relocateDir = (full, rel) => {
     try {
-      const aiDir = path.join(cwd, '.ai');
+      const aiDir = getRuntimeDir(cwd);
       fs.mkdirSync(aiDir, { recursive: true });
       let idx = preserved.length;
       let tempPath = path.join(aiDir, `.rollback-preserve-${process.pid}-${idx}`);
@@ -193,9 +200,10 @@ export function rollbackWorkingTreeTo(cwd, targetRef, { extraExcludes = [] } = {
   };
   try {
     git(cwd, ['reset', '--hard', targetRef]);
-    // Do NOT pass `-x`: keep ignored `.ai/` artifacts intact; also explicitly exclude `.ai`,
-    // `.live-tests/local` and all caller-provided excludes from clean.
-    const cleanArgs = ['clean', '-fd', '-e', '.ai'];
+    // Do NOT pass `-x`: keep ignored runtime artifacts intact; also explicitly exclude runtime dir,
+    // live-tests/local and all caller-provided excludes from clean.
+    const cleanArgs = ['clean', '-fd'];
+    for (const rt of getRuntimeExcludePaths(cwd)) cleanArgs.push('-e', rt);
     for (const rel of excludes) cleanArgs.push('-e', rel);
     git(cwd, cleanArgs, { allowFail: true });
   } finally {

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath } from '../paths.mjs';
 import {
   addCount,
   addUsage,
@@ -76,7 +77,7 @@ export function computeReviewMetrics(state = {}) {
 }
 
 export function collectArchiveStats(cwd) {
-  const archiveRoot = path.join(cwd, '.ai', 'archive');
+  const archiveRoot = getRuntimePath(cwd, 'archive');
   const runs = [];
   let dirs = [];
   if (fs.existsSync(archiveRoot)) {

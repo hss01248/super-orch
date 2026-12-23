@@ -7,6 +7,10 @@ import {
   validateLiveTestsDir,
 } from './constants.mjs';
 import {
+  getRuntimePath,
+  resolveDefaultLiveTestsDirRel,
+} from '../paths.mjs';
+import {
   mergeLiveEnvLayers,
   normalizeDataModeValue,
   parseCasesFromText,
@@ -184,8 +188,8 @@ export function inferTierFromSuitePath(relPath) {
 
 export function buildLiveAssetsContext(cwd, config = null) {
   const resolvedCwd = path.resolve(cwd || process.cwd());
-  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? DEFAULT_LIVE_TESTS_DIR);
-  const liveTestsDir = dirCheck.valid ? dirCheck.relPath : DEFAULT_LIVE_TESTS_DIR;
+  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? resolveDefaultLiveTestsDirRel(resolvedCwd));
+  const liveTestsDir = dirCheck.valid ? dirCheck.relPath : resolveDefaultLiveTestsDirRel(resolvedCwd);
   const liveTestsDirAbs = path.resolve(resolvedCwd, liveTestsDir);
   const errors = [];
   const warnings = [];
@@ -283,8 +287,8 @@ export function loadLayeredLiveInputSources(
   { config = null, processEnv = process.env, mainRepoRoot = null } = {},
 ) {
   const resolvedCwd = path.resolve(cwd || process.cwd());
-  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? DEFAULT_LIVE_TESTS_DIR);
-  const liveTestsDir = dirCheck.valid ? dirCheck.relPath : DEFAULT_LIVE_TESTS_DIR;
+  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? resolveDefaultLiveTestsDirRel(resolvedCwd));
+  const liveTestsDir = dirCheck.valid ? dirCheck.relPath : resolveDefaultLiveTestsDirRel(resolvedCwd);
   const mainRoot = path.resolve(resolvedCwd, mainRepoRoot || resolveMainWorktreeRoot(resolvedCwd));
   const files = [];
   const addFile = (role, filePath) => {
@@ -299,7 +303,7 @@ export function loadLayeredLiveInputSources(
       env,
     });
   };
-  addFile('ai-inputs', path.join(resolvedCwd, '.ai', 'live-inputs.local.env'));
+  addFile('ai-inputs', getRuntimePath(resolvedCwd, 'live-inputs.local.env'));
   addFile('worktree-profile', path.join(resolvedCwd, liveTestsDir, 'local', 'profiles.local.env'));
   addFile('main-profile', path.join(mainRoot, liveTestsDir, 'local', 'profiles.local.env'));
   const fileEnv = mergeLiveEnvLayers(...files.map((f) => f.env));

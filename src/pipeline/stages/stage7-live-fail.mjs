@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -60,7 +61,7 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
             `[live_verify_r${attemptNum}] FAIL (failed_cases=${parsedRes.failedCases.join(', ') || 'n/a'})`,
           );
           if (progress.fixRoundsRun >= maxLiveFixRounds) {
-            const humanAction = '达修复上限，请查看 .ai/e2e-report.md';
+            const humanAction = '达修复上限，请查看 .super-orch/runtime/e2e-report.md';
             pauseLiveVerifyHuman({
               kind: 'live_verify_failed',
               tag: 'E2E失败',
@@ -114,7 +115,7 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
                 kind: 'live_triage_abort',
                 tag: '需人工决策',
                 humanAction:
-                  '轻量裁决预算已用尽，请人工审阅 .ai/blocker.md 后运行 super-orch --resume',
+                  '轻量裁决预算已用尽，请人工审阅 .super-orch/runtime/blocker.md 后运行 super-orch --resume',
                 blockedReason: 'live_triage_budget_exhausted',
                 reason: 'live_triage_budget_exhausted',
                 extra: { blockerReason: fixRes.blocker.reason || null },
@@ -127,8 +128,8 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
             const beforeTriagePlanText = fs.existsSync(planPath)
               ? fs.readFileSync(planPath, 'utf8')
               : '';
-            const blockerPath = path.join(cwd, '.ai', 'blocker.md');
-            const handoffPath = path.join(cwd, '.ai', 'replan-handoff.md');
+            const blockerPath = getRuntimePath(cwd, 'blocker.md');
+            const handoffPath = getRuntimePath(cwd, 'replan-handoff.md');
             const beforeTriageHandoffText = fs.existsSync(handoffPath)
               ? fs.readFileSync(handoffPath, 'utf8')
               : null;
@@ -182,7 +183,7 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
               ) {
                 fs.writeFileSync(planPath, beforeTriagePlanText, 'utf8');
                 logger.warn(
-                  `[${triageStageLabel}] Restored .ai/plan.md to pre-triage snapshot before halting.`,
+                  `[${triageStageLabel}] Restored .super-orch/runtime/plan.md to pre-triage snapshot before halting.`,
                 );
               }
               if (beforeTriageCasesAbs) {
@@ -381,7 +382,7 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
                 kind: 'live_triage_abort',
                 tag: '需人工决策',
                 humanAction:
-                  'PATCH_CODE_GUIDANCE 小修仍触发 blocker，请人工审阅 .ai/blocker.md 后运行 super-orch --resume',
+                  'PATCH_CODE_GUIDANCE 小修仍触发 blocker，请人工审阅 .super-orch/runtime/blocker.md 后运行 super-orch --resume',
                 blockedReason: `live_triage_abort:${guidRes.blocker.reason || 'blocker_after_guidance'}`,
                 reason: 'blocker_after_guidance',
                 extra: { blockerReason: guidRes.blocker.reason || null },
@@ -392,7 +393,7 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
                 kind: 'live_verify_failed',
                 tag: 'E2E失败',
                 humanAction:
-                  'PATCH_CODE_GUIDANCE 小修后静态校验重试耗尽，请查看 .ai/verify-error.log 并修复后运行 super-orch --resume',
+                  'PATCH_CODE_GUIDANCE 小修后静态校验重试耗尽，请查看 .super-orch/runtime/verify-error.log 并修复后运行 super-orch --resume',
                 blockedReason: `static_verify_failed_after_guidance:${guidRes.escalationReason || 'verify_exhausted'}`,
                 reason: 'static_verify_failed',
                 extra: { failedCommand: guidRes.failedCommand || null },
@@ -440,7 +441,7 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
               kind: 'live_verify_failed',
               tag: 'E2E失败',
               humanAction:
-                'live_fix 后静态校验重试耗尽，请查看 .ai/verify-error.log 并修复后运行 super-orch --resume',
+                'live_fix 后静态校验重试耗尽，请查看 .super-orch/runtime/verify-error.log 并修复后运行 super-orch --resume',
               blockedReason: `static_verify_failed_after_live_fix:${fixRes.escalationReason || 'verify_exhausted'}`,
               reason: 'static_verify_failed',
               extra: { failedCommand: fixRes.failedCommand || null },

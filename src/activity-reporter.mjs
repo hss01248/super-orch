@@ -164,7 +164,7 @@ export function normalizeToolEvent({ tool, input = {}, status = 'completed', cwd
 /**
  * High-signal terminal activity reporter that collapses noisy consecutive read/grep/sed bursts
  * and consecutive edits to the same file into concise summary lines (while keeping `--verbose`
- * available and preserving all raw JSON events in `.ai/run.log`).
+ * available and preserving all raw JSON events in `.super-orch/runtime/run.log`).
  */
 export function createActivityReporter({
   label,

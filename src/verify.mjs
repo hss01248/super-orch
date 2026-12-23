@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath } from './paths.mjs';
 import { spawn } from 'node:child_process';
 import { killProcessTree, registerActiveChild, unregisterActiveChild } from './retry.mjs';
 
@@ -75,7 +76,7 @@ export function extractMarkdownSection(markdown, headingPattern) {
 }
 
 /**
- * Inspect the `## Verify Commands` section of `.ai/plan.md`.
+ * Inspect the `## Verify Commands` section of `.super-orch/runtime/plan.md`.
  * Distinguishes real runnable commands, explicit `none/skip/无`, and empty/comment placeholders.
  */
 export function inspectVerifyCommandsSection(planText) {
@@ -131,7 +132,7 @@ export function inspectVerifyCommandsSection(planText) {
 }
 
 /**
- * Extract shell commands from the `## Verify Commands` section of `.ai/plan.md`.
+ * Extract shell commands from the `## Verify Commands` section of `.super-orch/runtime/plan.md`.
  * Supports fenced code blocks (```sh / ```bash / ```powershell / ```) or bullet items (`- \`cmd\``).
  */
 export function extractVerifyCommandsFromPlan(planText) {
@@ -303,7 +304,7 @@ export async function runSingleCommand(
 }
 
 export async function runVerifySuite(cwd, commands, { timeoutMs = 5 * 60 * 1000, logger = null } = {}) {
-  const errLogPath = path.join(cwd, '.ai', 'verify-error.log');
+  const errLogPath = getRuntimePath(cwd, 'verify-error.log');
   // Clear any stale failure log from an earlier stage/attempt so replan/verify-fix never read outdated errors.
   if (fs.existsSync(errLogPath)) {
     try {

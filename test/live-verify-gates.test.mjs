@@ -177,11 +177,11 @@ test('config/live cases: liveCasesFile defaults/explicit snapshot and liveHumanW
   const dir = makeTempGitRepo();
   try {
     const defaults = resolveConfig(dir);
-    assert.equal(defaults.liveCasesFile, '.ai/live-verify-cases.md');
+    assert.equal(defaults.liveCasesFile, '.super-orch/runtime/live-verify-cases.md');
     assert.equal(defaults.liveCasesFileExplicit, false);
     assert.equal(defaults.liveHumanWaitTimeoutMs, 600_000);
     const savedDefault = pickSavedConfig(defaults);
-    assert.equal(savedDefault.liveCasesFile, '.ai/live-verify-cases.md');
+    assert.equal(savedDefault.liveCasesFile, '.super-orch/runtime/live-verify-cases.md');
     assert.equal(savedDefault.liveCasesFileExplicit, false);
     assert.equal(savedDefault.liveHumanWaitTimeoutMs, 600_000);
     const restored = mergeResumeConfig(dir, savedDefault, {});
@@ -749,7 +749,7 @@ test('live inputs: template creation never overwrites, env parsing/merge OS prio
     assert.equal(fileEnv.SINGLE, 'single-secret-value');
     assert.equal(fileEnv.PLAIN, '$API_TOKEN');
     assert.equal(fileEnv.EMPTY, '');
-    assert.equal(loadLiveInputsEnv(path.join(dir, '.ai', 'live-inputs.local.env')).USER_CUSTOM_NOTE, 'keep-me');
+    assert.equal(loadLiveInputsEnv(path.join(dir, '.super-orch', 'runtime', 'live-inputs.local.env')).USER_CUSTOM_NOTE, 'keep-me');
 
     const merged = mergeLiveEnv(
       { API_TOKEN: 'os-secret-value', EMPTY: '', MISSING: undefined },
@@ -849,7 +849,7 @@ test('runOpencode: extraEnv merges with OS precedence, redacts stdout/stderr/rep
     assert.ok(!res.text.includes('os-secret-value-123'));
     assert.ok(res.errors.length > 0 && res.errors.every((e) => !e.includes(fileSecret)));
     assert.ok(res.errors.every((e) => e.includes('[REDACTED]')));
-    const logText = fs.readFileSync(path.join(dir, '.ai', 'run.log'), 'utf8');
+    const logText = fs.readFileSync(path.join(dir, '.super-orch', 'runtime', 'run.log'), 'utf8');
     assert.ok(!logText.includes(fileSecret), 'raw stdout/stderr logs must be redacted');
     assert.ok(!logText.includes('file-sec'), 'secret split across stderr chunks must not leak fragments');
     assert.ok(!logText.includes('os-secret-value-123'));
@@ -2020,20 +2020,20 @@ test('archive/CLI: local inputs never archived or cleaned; --init-plan scaffolds
     const cli = path.resolve('bin/super-orch.mjs');
     const initOutput = execFileSync(process.execPath, [cli, '--init-plan'], { cwd: dir2, encoding: 'utf8' });
     assert.match(initOutput, /Created/);
-    const scaffoldPlan = fs.readFileSync(path.join(dir2, '.ai', 'plan.md'), 'utf8');
+    const scaffoldPlan = fs.readFileSync(path.join(dir2, '.super-orch', 'runtime', 'plan.md'), 'utf8');
     assert.match(scaffoldPlan, /## Live Verification Plan/);
     assert.match(scaffoldPlan, /Test Cases File/);
-    const scaffoldCases = fs.readFileSync(path.join(dir2, '.ai', 'live-verify-cases.md'), 'utf8');
+    const scaffoldCases = fs.readFileSync(path.join(dir2, '.super-orch', 'runtime', 'live-verify-cases.md'), 'utf8');
     assert.match(scaffoldCases, /## Required Human Inputs/);
     assert.match(scaffoldCases, /## Test Cases/);
     assert.match(scaffoldCases, /Surface: web/);
     assert.match(LIVE_CASES_TEMPLATE, /ACK_/);
 
-    fs.writeFileSync(path.join(dir2, '.ai', 'plan.md'), '# CUSTOM PLAN MARKER\n', 'utf8');
-    fs.writeFileSync(path.join(dir2, '.ai', 'live-verify-cases.md'), '# CUSTOM CASES MARKER\n', 'utf8');
+    fs.writeFileSync(path.join(dir2, '.super-orch', 'runtime', 'plan.md'), '# CUSTOM PLAN MARKER\n', 'utf8');
+    fs.writeFileSync(path.join(dir2, '.super-orch', 'runtime', 'live-verify-cases.md'), '# CUSTOM CASES MARKER\n', 'utf8');
     execFileSync(process.execPath, [cli, '--init-plan'], { cwd: dir2, encoding: 'utf8' });
-    assert.equal(fs.readFileSync(path.join(dir2, '.ai', 'plan.md'), 'utf8'), '# CUSTOM PLAN MARKER\n');
-    assert.equal(fs.readFileSync(path.join(dir2, '.ai', 'live-verify-cases.md'), 'utf8'), '# CUSTOM CASES MARKER\n');
+    assert.equal(fs.readFileSync(path.join(dir2, '.super-orch', 'runtime', 'plan.md'), 'utf8'), '# CUSTOM PLAN MARKER\n');
+    assert.equal(fs.readFileSync(path.join(dir2, '.super-orch', 'runtime', 'live-verify-cases.md'), 'utf8'), '# CUSTOM CASES MARKER\n');
 
     assert.throws(
       () =>
@@ -2556,9 +2556,9 @@ test('review fix R2: newly declared non-.ai cases files do not trip source guard
     const baseAgy = deps.agy;
     deps.agy = async (opts) => {
       if (!opts.schemaName) {
-        fs.mkdirSync(path.join(dir1, '.ai'), { recursive: true });
+        fs.mkdirSync(path.join(dir1, '.super-orch', 'runtime'), { recursive: true });
         fs.writeFileSync(
-          path.join(dir1, '.ai', 'plan.md'),
+          path.join(dir1, '.super-orch', 'runtime', 'plan.md'),
           makeNewLivePlan({ casesFile: casesRel, drivers: 'orca-browser', affected: 'web' }),
           'utf8',
         );
@@ -2752,7 +2752,7 @@ test('review fix R5: report source guard runs before protected cases-file restor
     const config = resolveConfig(dir, { slug: 'r5-report-guard', liveCasesFile: casesRel, maxRefineRounds: 0 });
     await assert.rejects(
       () => runPipeline({ cwd: dir, config, mode: 'from-plan', deps }),
-      /modified repository files outside \.ai\/ during report generation/,
+      /modified repository files outside (?:\.super-orch\/runtime|\.ai)\/ during report generation/,
     );
     const state = loadState(dir);
     assert.equal(state.reviewMetrics.sourceGuardTriggered, 1);

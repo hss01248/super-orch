@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -120,8 +121,8 @@ export async function runStage7PostPhase(ctx, s7) {
               saveState(cwd, state);
             }
             if (!fromRef) fromRef = state.baseCommit || null;
-            const diffPath = path.join(cwd, '.ai', 'review-post-live.diff');
-            const reviewPath = path.join(cwd, '.ai', 'review-post-live.md');
+            const diffPath = getRuntimePath(cwd, 'review-post-live.diff');
+            const reviewPath = getRuntimePath(cwd, 'review-post-live.md');
             const postLiveDiffExcludes = getDiffExcludes(planTextNow);
             const changedFiles =
               typeof git.getChangedFiles === 'function'
@@ -147,7 +148,7 @@ export async function runStage7PostPhase(ctx, s7) {
               `Live verify status: PASS (attempts=${progress.attempts}, passedCases=${progress.passedCases.join(', ') || 'n/a'}, fixRounds=${progress.totalFixRoundsRun})`,
             );
             preAuditLines.push(
-              'Live verify report present: `.ai/e2e-report.md` — inspect sanitized acceptance evidence and `.ai/live-fix-response.md` if present',
+              'Live verify report present: `.super-orch/runtime/e2e-report.md` — inspect sanitized acceptance evidence and `.super-orch/runtime/live-fix-response.md` if present',
             );
             const diffResult = git.writeDiffFile(cwd, {
               fromRef,
@@ -188,7 +189,7 @@ export async function runStage7PostPhase(ctx, s7) {
               prompt: PROMPTS.neoAuditPostLive({
                 preLiveCp,
                 cp5: toRef || null,
-                diffPath: '.ai/review-post-live.diff',
+                diffPath: getRuntimeRelPath(cwd, 'review-post-live.diff'),
                 casesFile: postLiveCasesRel,
                 prdEnabled: state.prdEnabled,
                 steeringNotes: state.steeringNotes,
@@ -220,7 +221,7 @@ export async function runStage7PostPhase(ctx, s7) {
                 }
               }
               throw createTypedError(
-                `Neo modified repository files outside .ai/ during audit_post_live; refusing to continue.${
+                `Neo modified repository files outside .super-orch/runtime/ during audit_post_live; refusing to continue.${
                   restored
                     ? ` Restored workspace to checkpoint ${String(rollbackTarget).slice(0, 8)}.`
                     : ' Inspect `git status`, restore source files, and run `super-orch --resume`.'
@@ -249,7 +250,7 @@ export async function runStage7PostPhase(ctx, s7) {
                 tag: '人工确认',
                 humanAction:
                   audit.summary ||
-                  '请查看 .ai/review-post-live.md 完成人工决策后运行 super-orch --resume',
+                  '请查看 .super-orch/runtime/review-post-live.md 完成人工决策后运行 super-orch --resume',
                 blockedReason: `audit_post_live_needs_human:${audit.verdict}`,
                 reason: 'needs_human',
                 summary: audit.summary || null,
@@ -300,7 +301,7 @@ export async function runStage7PostPhase(ctx, s7) {
             const postFixCasesRes = getLiveCasesResolution(planTextNow);
             const postFixCasesRel =
               postFixCasesRes.info.casesFileRelPath || postFixCasesRes.casesFile?.relPath || null;
-            const postFixReviewPath = path.join(cwd, '.ai', 'review-post-live.md');
+            const postFixReviewPath = getRuntimePath(cwd, 'review-post-live.md');
             const postFixReviewText = fs.existsSync(postFixReviewPath)
               ? fs.readFileSync(postFixReviewPath, 'utf8')
               : '';
@@ -339,7 +340,7 @@ export async function runStage7PostPhase(ctx, s7) {
                     `[fix_post_live] Whitelisted cases-file update left ${postFixCasesRel} missing/invalid or reduced affected-surface coverage; restored pre-fix snapshot.`,
                   );
                 } else {
-                  const respFile = path.join(cwd, '.ai', 'fix-post-live-response.md');
+                  const respFile = getRuntimePath(cwd, 'fix-post-live-response.md');
                   try {
                     const existing = fs.existsSync(respFile) ? fs.readFileSync(respFile, 'utf8') : '';
                     if (!/cases-updated/i.test(existing)) {
@@ -361,7 +362,7 @@ export async function runStage7PostPhase(ctx, s7) {
                 kind: 'live_verify_failed',
                 tag: 'E2E失败',
                 humanAction:
-                  'fix_post_live 触发 blocker，请人工审阅 .ai/blocker.md 后运行 super-orch --resume',
+                  'fix_post_live 触发 blocker，请人工审阅 .super-orch/runtime/blocker.md 后运行 super-orch --resume',
                 blockedReason: `fix_post_live_blocker:${fixRes.blocker.reason || 'blocker'}`,
                 reason: 'fix_post_live_blocker',
                 extra: { blockerReason: fixRes.blocker.reason || null },
@@ -372,7 +373,7 @@ export async function runStage7PostPhase(ctx, s7) {
                 kind: 'live_verify_failed',
                 tag: 'E2E失败',
                 humanAction:
-                  'fix_post_live 后静态校验重试耗尽，请查看 .ai/verify-error.log 并修复后运行 super-orch --resume',
+                  'fix_post_live 后静态校验重试耗尽，请查看 .super-orch/runtime/verify-error.log 并修复后运行 super-orch --resume',
                 blockedReason: `static_verify_failed_after_fix_post_live:${fixRes.escalationReason || 'verify_exhausted'}`,
                 reason: 'static_verify_failed',
                 extra: { failedCommand: fixRes.failedCommand || null },

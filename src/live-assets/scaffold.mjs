@@ -10,6 +10,10 @@ import {
   validateLiveTestsDir,
 } from './constants.mjs';
 import {
+  getGitInfoExcludeEntries,
+  resolveDefaultLiveTestsDirRel,
+} from '../paths.mjs';
+import {
   defaultManifest,
 } from './context.mjs';
 
@@ -136,11 +140,12 @@ export function appendGitInfoExcludeEntries(cwd, entries = []) {
   }
 }
 
-export function initLiveTestsScaffold(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
+export function initLiveTestsScaffold(cwd, { liveTestsDir = null } = {}) {
   const resolvedCwd = path.resolve(cwd || process.cwd());
-  const dirCheck = validateLiveTestsDir(resolvedCwd, liveTestsDir);
+  const effectiveLiveTestsDir = liveTestsDir ?? resolveDefaultLiveTestsDirRel(resolvedCwd);
+  const dirCheck = validateLiveTestsDir(resolvedCwd, effectiveLiveTestsDir);
   if (!dirCheck.valid) {
-    const err = new Error(`Invalid liveTestsDir "${liveTestsDir}": ${dirCheck.invalidReason}`);
+    const err = new Error(`Invalid liveTestsDir "${effectiveLiveTestsDir}": ${dirCheck.invalidReason}`);
     err.code = 'EINVALIDLIVETESTSDIR';
     throw err;
   }
@@ -162,7 +167,10 @@ export function initLiveTestsScaffold(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_D
   for (const [rel, content] of Object.entries(SCAFFOLD_FILES)) {
     writeIfMissing(rel, content);
   }
-  appendGitInfoExcludeEntries(resolvedCwd, ['.ai/', `${dirCheck.relPath}/local/`]);
+  appendGitInfoExcludeEntries(
+    resolvedCwd,
+    getGitInfoExcludeEntries(resolvedCwd, { liveTestsDir: dirCheck.relPath }),
+  );
   return {
     ok: true,
     liveTestsDir: dirCheck.relPath,

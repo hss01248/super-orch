@@ -7,11 +7,16 @@ import {
 import {
   readTextIfExists,
 } from './shared.mjs';
+import {
+  getRuntimePath,
+  isInsideRuntimeDir,
+  resolveDefaultLiveTestsDirRel,
+} from '../paths.mjs';
 
 export function buildBtwCheckpointExcludes(cwd, state, config) {
   const excludes = [];
   try {
-    const liveTestsDir = config?.liveTestsDir || '.live-tests';
+    const liveTestsDir = config?.liveTestsDir || resolveDefaultLiveTestsDirRel(cwd);
     excludes.push(`${liveTestsDir}/local`);
   } catch {
     // ignore
@@ -28,9 +33,9 @@ export function buildBtwCheckpointExcludes(cwd, state, config) {
   addRelIfInside(state?.formalReportPath || null);
   addRelIfInside(state?.publishedPrd?.fullPath || null);
   try {
-    const planText = readTextIfExists(path.join(cwd, '.ai', 'plan.md')) || '';
+    const planText = readTextIfExists(getRuntimePath(cwd, 'plan.md')) || '';
     const info = inspectLiveVerificationPlan(planText, { cwd, config });
-    if (info.casesFileRelPath && !info.casesFileRelPath.startsWith('.ai/')) {
+    if (info.casesFileRelPath && !isInsideRuntimeDir(info.casesFileRelPath)) {
       addRelIfInside(info.casesFileRelPath);
     }
   } catch {
@@ -122,7 +127,7 @@ export function deleteOldReviewArtifacts(aiDir, clearedSet, resetAll = false, re
 
 export function refreshBtwLiveCoverageState(cwd, state, config) {
   try {
-    const planText = readTextIfExists(path.join(cwd, '.ai', 'plan.md')) || '';
+    const planText = readTextIfExists(getRuntimePath(cwd, 'plan.md')) || '';
     const info = inspectLiveVerificationPlan(planText, { cwd, config });
     if (info.casesFileRelPath) state.liveVerifyCasesFile = info.casesFileRelPath;
     if (!info.enabled) return;

@@ -41,6 +41,12 @@ import {
 
 import { buildSpawnCommand, parseArgs, printHelp } from '../src/cli/args.mjs';
 import { handleBtwCli } from '../src/cli/btw-cli.mjs';
+import {
+  DEFAULT_LIVE_CASES_FILE,
+  getRuntimePath,
+  getRuntimeRelPath,
+  resolveRuntimeDirInfo,
+} from '../src/paths.mjs';
 
 async function main() {
   const argv = process.argv.slice(2);
@@ -75,9 +81,10 @@ async function main() {
       ...(opts.liveTestsDir !== undefined ? { liveTestsDir: opts.liveTestsDir } : {}),
     });
     ensureAiDir(cwd, { liveTestsDir: initConfig.liveTestsDir });
-    const prdPath = path.join(cwd, '.ai', 'prd.md');
+    const prdPath = getRuntimePath(cwd, 'prd.md');
+    const prdRel = getRuntimeRelPath(cwd, 'prd.md');
     if (fs.existsSync(prdPath)) {
-      console.log(`.ai/prd.md already exists at ${prdPath}`);
+      console.log(`${prdRel} already exists at ${prdPath}`);
     } else {
       fs.writeFileSync(prdPath, PRD_TEMPLATE, 'utf8');
       console.log(`Created ${prdPath}`);
@@ -91,7 +98,8 @@ async function main() {
       ...(opts.liveTestsDir !== undefined ? { liveTestsDir: opts.liveTestsDir } : {}),
     });
     ensureAiDir(cwd, { liveTestsDir: initConfig.liveTestsDir });
-    const planPath = path.join(cwd, '.ai', 'plan.md');
+    const planPath = getRuntimePath(cwd, 'plan.md');
+    const planRel = getRuntimeRelPath(cwd, 'plan.md');
     let planCasesFile = null;
     if (fs.existsSync(planPath)) {
       const existingPlan = fs.readFileSync(planPath, 'utf8');
@@ -113,9 +121,11 @@ async function main() {
       throw new Error(`Invalid live cases file path: ${casesFile.invalidReason || 'path is invalid'}`);
     }
     if (fs.existsSync(planPath)) {
-      console.log(`.ai/plan.md already exists at ${planPath}`);
+      console.log(`${planRel} already exists at ${planPath}`);
     } else {
-      const planTemplate = PLAN_TEMPLATE.replaceAll('.ai/live-verify-cases.md', casesFile.relPath);
+      const planTemplate = PLAN_TEMPLATE
+        .replaceAll(DEFAULT_LIVE_CASES_FILE, casesFile.relPath)
+        .replaceAll('.ai/live-verify-cases.md', casesFile.relPath);
       fs.writeFileSync(planPath, planTemplate, 'utf8');
       console.log(`Created ${planPath}`);
     }
@@ -132,7 +142,7 @@ async function main() {
   if (opts.stats) {
     const historical = collectArchiveStats(cwd);
     if (historical.runs.length === 0) {
-      console.log('No archived Super-Orch runs found under .ai/archive/.');
+      console.log(`No archived Super-Orch runs found under ${getRuntimeRelPath(cwd, 'archive')}/.`);
       return;
     }
     console.log(renderHistoricalStats(historical));
@@ -142,7 +152,7 @@ async function main() {
   if (opts.status) {
     const state = loadState(cwd);
     if (!state) {
-      console.log('No .ai/state.json found in current workspace.');
+      console.log(`No ${getRuntimeRelPath(cwd, 'state.json')} found in current workspace.`);
       return;
     }
     let statusConfig;
@@ -153,7 +163,7 @@ async function main() {
     } catch {
       statusConfig = resolveConfig(cwd);
     }
-    const statusPlanPath = path.join(cwd, '.ai', 'plan.md');
+    const statusPlanPath = getRuntimePath(cwd, 'plan.md');
     const statusPlanText = fs.existsSync(statusPlanPath)
       ? fs.readFileSync(statusPlanPath, 'utf8')
       : '';
@@ -244,16 +254,18 @@ async function main() {
           prdGateApproved: Boolean(state.prdGateApproved),
           publishedPrd: state.publishedPrd || null,
           inputGateNeedsHuman: statusInputGate,
-          inputsFile: '.ai/live-inputs.local.env',
+          runtimeDir: getRuntimeRelPath(cwd),
+          inputsFile: getRuntimeRelPath(cwd, 'live-inputs.local.env'),
           auditNeedsHuman: state.auditNeedsHuman || null,
           liveCasesFile:
             state.liveVerifyCasesFile ||
             statusLiveInfo.casesFileRelPath ||
             statusConfig.liveCasesFile ||
-            '.ai/live-verify-cases.md',
+            getRuntimeRelPath(cwd, 'live-verify-cases.md'),
           liveCasesFileExplicit: Boolean(statusConfig.liveCasesFileExplicit),
           liveHumanWaitTimeoutMs: statusConfig.liveHumanWaitTimeoutMs,
           liveTestsDir: statusConfig.liveTestsDir,
+          liveAutoInit: statusConfig.liveAutoInit,
           liveAutoPromote: statusConfig.liveAutoPromote,
           livePromoteSummary: state.livePromoteSummary || null,
           liveVerifyCoverage: statusCoverage,
@@ -306,6 +318,7 @@ async function main() {
     liveCasesFile: opts.liveCasesFile,
     liveHumanWaitTimeoutMs: opts.liveHumanWaitTimeoutMs,
     liveTestsDir: opts.liveTestsDir,
+    liveAutoInit: opts.liveAutoInit,
     liveAutoPromote: opts.liveAutoPromote,
     ...(Object.keys(opts.liveAssetRoots || {}).length > 0 ? { liveAssetRoots: opts.liveAssetRoots } : {}),
     liveFixtureMaxBytes: opts.liveFixtureMaxBytes,
@@ -356,6 +369,12 @@ async function main() {
   }
 
   const logger = createLogger(cwd, { liveTestsDir: config.liveTestsDir });
+  const rtInfo = resolveRuntimeDirInfo(cwd);
+  if (rtInfo.legacy) {
+    logger.warn(
+      `Detected legacy runtime directory "${rtInfo.relPath}/". Staying on "${rtInfo.relPath}/" for backward compatibility; new workspaces use ".super-orch/runtime/" and ".super-orch/live-tests/".`,
+    );
+  }
   const orca = createOrcaClient({ cwd, logger });
   const git = createGitGuard();
 
@@ -436,7 +455,7 @@ async function main() {
   const lock = acquireRunLock(cwd, { mode: modeLabel, liveTestsDir: config.liveTestsDir });
   lockHeld = true;
   if (lock.stale) {
-    logger.warn(`Took over stale .ai/run.lock from dead pid ${lock.stale.pid}.`);
+    logger.warn(`Took over stale ${getRuntimeRelPath(cwd, 'run.lock')} from dead pid ${lock.stale.pid}.`);
   }
 
   try {
@@ -447,19 +466,20 @@ async function main() {
     } else if (opts.fromPrd) {
       mode = 'from-prd';
     } else if (opts.fromPlan) {
-      const planPath = path.join(cwd, '.ai', 'plan.md');
+      const planPath = getRuntimePath(cwd, 'plan.md');
       if (!fs.existsSync(planPath)) {
-        throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `super-orch --init-plan` or align in chat first.');
+        throw new Error(`Cannot run --from-plan: ${getRuntimeRelPath(cwd, 'plan.md')} does not exist. Run \`super-orch --init-plan\` or align in chat first.`);
       }
       mode = 'from-plan';
     } else if (opts.task) {
       mode = 'task';
     } else {
-      // Bare `super-orch`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
+      // Bare `super-orch`: launch interactive agy (grill-me), then auto-handoff once plan.md exists
       ensureAiDir(cwd, { liveTestsDir: config.liveTestsDir });
-      const planPath = path.join(cwd, '.ai', 'plan.md');
+      const planPath = getRuntimePath(cwd, 'plan.md');
+      const planRel = getRuntimeRelPath(cwd, 'plan.md');
       const prevMtime = fs.existsSync(planPath) ? fs.statSync(planPath).mtimeMs : 0;
-      logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start Super-Orch.');
+      logger.step(`Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing ${planRel} to start Super-Orch.`);
       orca.setWorktreeStatus({
         comment: 'Super-Orch [阶段A] agy grill-me 需求对齐中...',
         workspaceStatus: 'in-progress',
@@ -474,10 +494,10 @@ async function main() {
       const newExists = fs.existsSync(planPath);
       const newMtime = newExists ? fs.statSync(planPath).mtimeMs : 0;
       if (!newExists || (prevMtime > 0 && newMtime === prevMtime)) {
-        logger.warn('.ai/plan.md was not created/updated during interactive session. Exiting without starting pipeline.');
+        logger.warn(`${planRel} was not created/updated during interactive session. Exiting without starting pipeline.`);
         return;
       }
-      logger.ok('.ai/plan.md detected! Taking over in full autonomous mode...');
+      logger.ok(`${planRel} detected! Taking over in full autonomous mode...`);
       mode = 'from-plan';
     }
 

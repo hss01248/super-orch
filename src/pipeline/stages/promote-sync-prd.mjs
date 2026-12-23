@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -94,7 +95,7 @@ export async function runPromoteAndSyncPrd(ctx) {
       if (config.liveAutoPromote === false) {
         promoteSummary = emptyPromoteSummary('config_disabled');
       } else {
-        logger.step(`${stageTag(7)} 测试资产沉淀自动晋升 (.live-tests/)`);
+        logger.step(`${stageTag(7)} 测试资产沉淀自动晋升 (${liveTestsDirRel}/)`);
         try {
           ensureRedactionValuesInitialized();
           const promotionPlanText = getPlanText();
@@ -136,11 +137,11 @@ export async function runPromoteAndSyncPrd(ctx) {
             slug: promoteSlug,
             casesFilePath: promotionCasesRel
               ? path.resolve(cwd, promotionCasesRel)
-              : path.join(cwd, '.ai', 'live-verify-cases.md'),
+              : getRuntimePath(cwd, 'live-verify-cases.md'),
             passedCases: Array.isArray(state.liveVerifyProgress?.passedCases)
               ? [...state.liveVerifyProgress.passedCases]
               : [],
-            stagingDir: path.join(cwd, '.ai', 'live-fixtures-staging'),
+            stagingDir: getRuntimePath(cwd, 'live-fixtures-staging'),
             secretValues: promotionSecrets,
             assetsCtx: promotionAssetsCtx,
             resolvedRoots: promotionResolvedRoots,
@@ -219,8 +220,9 @@ export async function runPromoteAndSyncPrd(ctx) {
     // Stage C: Final PRD anti-drift sync (before squash soft reset)
     // =========================================================================
     if (config.prd !== false && state.prdEnabled && !isDone('sync_prd')) {
-      setProgress('sync_prd', '[收尾] DeepSeek 终版 PRD 反漂移校准 (.ai/prd.md)', { icon: '📝' });
-      const prdSyncDiffPath = path.join(cwd, '.ai', 'prd-sync.diff');
+      const prdRel = getRuntimeRelPath(cwd, 'prd.md');
+      setProgress('sync_prd', `[收尾] DeepSeek 终版 PRD 反漂移校准 (${prdRel})`, { icon: '📝' });
+      const prdSyncDiffPath = getRuntimePath(cwd, 'prd-sync.diff');
       const beforeSyncPrdExists = prdFileExists();
       const beforeSyncPrdText = beforeSyncPrdExists ? fs.readFileSync(prdPath, 'utf8') : null;
       const syncProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
@@ -315,7 +317,7 @@ export async function runPromoteAndSyncPrd(ctx) {
         ensureReviewMetrics().sourceGuardTriggered += 1;
         restoreBeforeSyncPrd();
         logger.warn(
-          '[sync_prd] DeepSeek modified files outside .ai/prd.md during final PRD sync; restored .ai/prd.md.',
+          `[sync_prd] DeepSeek modified files outside ${prdRel} during final PRD sync; restored ${prdRel}.`,
         );
         let sourceGuardRestored = false;
         if (preSyncRef && canSafeSyncRollback) {
@@ -340,7 +342,7 @@ export async function runPromoteAndSyncPrd(ctx) {
         }
         saveState(cwd, state);
         throw createTypedError(
-          'DeepSeek modified repository files outside .ai/prd.md during sync_prd and safe git rollback is unavailable; refusing to mark completed with unaudited business source edits. Inspect `git status`, restore unintended edits, and run `super-orch --resume`.',
+          `DeepSeek modified repository files outside ${prdRel} during sync_prd and safe git rollback is unavailable; refusing to mark completed with unaudited business source edits. Inspect \`git status\`, restore unintended edits, and run \`super-orch --resume\`.`,
           { kind: 'non_retryable', retryable: false },
         );
       };
@@ -378,7 +380,7 @@ export async function runPromoteAndSyncPrd(ctx) {
             if (nextPrdSecrets.length > 0) {
               restoreBeforeSyncPrd();
               logger.warn(
-                `[sync_prd] Final PRD contained plaintext credential warning(s) (${nextPrdSecrets.join('; ')}); restored pre-sync .ai/prd.md and continuing finalize.`,
+                `[sync_prd] Final PRD contained plaintext credential warning(s) (${nextPrdSecrets.join('; ')}); restored pre-sync ${prdRel} and continuing finalize.`,
               );
               syncRecord = {
                 changed: false,
@@ -388,7 +390,7 @@ export async function runPromoteAndSyncPrd(ctx) {
             } else if (!nextPrdExists || !nextPrdInfo.enabled || !nextPrdInfo.ready) {
               restoreBeforeSyncPrd();
               logger.warn(
-                `[sync_prd] Final PRD failed validation (exists=${nextPrdExists}, enabled=${nextPrdInfo.enabled}, missing=${nextPrdInfo.missingSections.join(', ') || 'none'}, placeholder=${Boolean(nextPrdInfo.hasPlaceholder)}); restored pre-sync .ai/prd.md and continuing finalize.`,
+                `[sync_prd] Final PRD failed validation (exists=${nextPrdExists}, enabled=${nextPrdInfo.enabled}, missing=${nextPrdInfo.missingSections.join(', ') || 'none'}, placeholder=${Boolean(nextPrdInfo.hasPlaceholder)}); restored pre-sync ${prdRel} and continuing finalize.`,
               );
               syncRecord = {
                 changed: false,
@@ -417,7 +419,7 @@ export async function runPromoteAndSyncPrd(ctx) {
         cleanupSyncDiff();
         restoreSyncProtectedOnce();
         if (syncErr?.errorKind === 'non_retryable') {
-          if (!String(syncErr.message || '').includes('outside .ai/prd.md')) {
+          if (!String(syncErr.message || '').includes(`outside ${prdRel}`)) {
             restoreBeforeSyncPrd();
           }
           saveState(cwd, state);
@@ -429,7 +431,7 @@ export async function runPromoteAndSyncPrd(ctx) {
           syncRecord = sourceGuardRecord;
         } else {
           logger.warn(
-            `[sync_prd] Final PRD sync runner failed (non-fatal): ${syncErr?.message || syncErr}; restored pre-sync .ai/prd.md and continuing finalize.`,
+            `[sync_prd] Final PRD sync runner failed (non-fatal): ${syncErr?.message || syncErr}; restored pre-sync ${prdRel} and continuing finalize.`,
           );
           syncRecord = {
             changed: false,

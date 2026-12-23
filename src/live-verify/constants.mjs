@@ -1,4 +1,11 @@
 import path from 'node:path';
+import {
+  DEFAULT_LIVE_CASES_FILE,
+  DEFAULT_RUNTIME_DIR,
+  LEGACY_RUNTIME_DIR,
+} from '../paths.mjs';
+
+export { DEFAULT_LIVE_CASES_FILE };
 
 export const LIVE_VERIFY_DRIVERS = ['orca-browser', 'playwright', 'orca-computer', 'adb', 'deskdive'];
 export const LIVE_VERIFY_SURFACES = ['backend', 'web', 'desktop', 'android'];
@@ -8,7 +15,6 @@ export const SURFACE_DRIVER_COMPAT = {
   desktop: ['orca-computer', 'deskdive'],
   android: ['adb'],
 };
-export const DEFAULT_LIVE_CASES_FILE = '.ai/live-verify-cases.md';
 export const LIVE_VERIFY_STEP_NAMES = [
   'live_verify',
   'live_fix',
@@ -20,28 +26,36 @@ export const LIVE_VERIFY_STEP_NAMES = [
 export const LIVE_VERIFY_SECTION_RE = /^live\s+verification\s+plan$/i;
 export const LIVE_VERIFY_PLACEHOLDER_RE = /\[(?:TODO|TBD|OPEN|UNRESOLVED|PENDING)\]/i;
 export const LIVE_VERIFY_NONE_RE = /^(?:[-*]\s+)?`?(?:none|n\/a|skip|无)`?[.!。]?$/i;
+const HARNESS_RESERVED_FILE_NAMES = [
+  'live-inputs.local.env',
+  'plan.md',
+  'prd.md',
+  'prd-initial.md',
+  'prd-sync.diff',
+  'state.json',
+  'run.lock',
+  'run.log',
+  'task.md',
+  'summary.md',
+  'blocker.md',
+  'replan-handoff.md',
+  'e2e-report.md',
+  'flow.json',
+  'self-review.md',
+  'self.diff',
+  'live-fix-response.md',
+  'fix-post-live-response.md',
+  'final-stat.txt',
+  'refine-prev-plan.md',
+  'refine-plan.diff',
+  'replan-context.diff',
+  'verify-error.log',
+  'report.md',
+];
+
 export const HARNESS_RESERVED_CASES_PATHS = new Set([
-  '.ai/live-inputs.local.env',
-  '.ai/plan.md',
-  '.ai/state.json',
-  '.ai/run.lock',
-  '.ai/run.log',
-  '.ai/task.md',
-  '.ai/summary.md',
-  '.ai/blocker.md',
-  '.ai/replan-handoff.md',
-  '.ai/e2e-report.md',
-  '.ai/flow.json',
-  '.ai/self-review.md',
-  '.ai/self.diff',
-  '.ai/live-fix-response.md',
-  '.ai/fix-post-live-response.md',
-  '.ai/final-stat.txt',
-  '.ai/refine-prev-plan.md',
-  '.ai/refine-plan.diff',
-  '.ai/replan-context.diff',
-  '.ai/verify-error.log',
-  '.ai/report.md',
+  ...HARNESS_RESERVED_FILE_NAMES.map((name) => `${DEFAULT_RUNTIME_DIR}/${name}`),
+  ...HARNESS_RESERVED_FILE_NAMES.map((name) => `${LEGACY_RUNTIME_DIR}/${name}`),
 ]);
 
 export const KNOWN_FIELD_NAMES = new Map([

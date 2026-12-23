@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { getRuntimePath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -97,7 +98,7 @@ export async function runStages3To6(ctx) {
     // =========================================================================
     if (!isDone('self_review')) {
       setProgress('self_review', `${stageTag(4)} DeepSeek 新会话独立自审与修复`, { icon: '🔍' });
-      const selfDiffPath = path.join(cwd, '.ai', 'self.diff');
+      const selfDiffPath = getRuntimePath(cwd, 'self.diff');
       git.writeDiffFile(cwd, {
         fromRef: state.baseCommit,
         toRef: null,
@@ -390,7 +391,7 @@ export async function runStages3To6(ctx) {
       };
       saveState(cwd, state);
       const err = new Error(
-        `Strict audit gate blocked completion: Audit ${lastAuditEntry.round} still reported ${lastAuditBlocking} blocking issue(s) after final fix (not re-audited). Inspect .ai/review-${lastAuditEntry.round}.md and .ai/fix-${lastAuditEntry.round}-response.md.`,
+        `Strict audit gate blocked completion: Audit ${lastAuditEntry.round} still reported ${lastAuditBlocking} blocking issue(s) after final fix (not re-audited). Inspect .super-orch/runtime/review-${lastAuditEntry.round}.md and .super-orch/runtime/fix-${lastAuditEntry.round}-response.md.`,
       );
       err.needsHuman = true;
       err.retryable = false;

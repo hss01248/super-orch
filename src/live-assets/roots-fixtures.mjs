@@ -8,6 +8,10 @@ import {
   validateLiveTestsDir,
 } from './constants.mjs';
 import {
+  getRuntimePath,
+  resolveDefaultLiveTestsDirRel,
+} from '../paths.mjs';
+import {
   readEnvFileSafe,
   readJsonFileSafe,
 } from './parsing.mjs';
@@ -61,20 +65,20 @@ export function resolveLiveAssetRoots(
   const resolvedCwd = path.resolve(cwd || process.cwd());
   const assetsCtx = manifest ? null : buildLiveAssetsContext(resolvedCwd, config);
   const manifestObj = normalizeManifest(manifest || assetsCtx?.manifest || null);
-  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? DEFAULT_LIVE_TESTS_DIR);
-  const liveTestsDir = dirCheck.valid ? dirCheck.relPath : DEFAULT_LIVE_TESTS_DIR;
+  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? resolveDefaultLiveTestsDirRel(resolvedCwd));
+  const liveTestsDir = dirCheck.valid ? dirCheck.relPath : resolveDefaultLiveTestsDirRel(resolvedCwd);
   const liveTestsDirAbs = path.resolve(resolvedCwd, liveTestsDir);
   const mainRoot = path.resolve(resolvedCwd, mainRepoRoot || resolveMainWorktreeRoot(resolvedCwd));
   const envObj = processEnv && typeof processEnv === 'object' ? processEnv : {};
 
-  const flowJson = readJsonFileSafe(path.join(resolvedCwd, '.ai', 'flow.json'));
+  const flowJson = readJsonFileSafe(getRuntimePath(resolvedCwd, 'flow.json'));
   const flowRoots =
     flowJson.data && typeof flowJson.data === 'object' && flowJson.data.liveAssetRoots && typeof flowJson.data.liveAssetRoots === 'object'
       ? flowJson.data.liveAssetRoots
       : {};
   const configRoots =
     config && config.liveAssetRoots && typeof config.liveAssetRoots === 'object' ? config.liveAssetRoots : {};
-  const aiInputsEnv = readEnvFileSafe(path.join(resolvedCwd, '.ai', 'live-inputs.local.env'));
+  const aiInputsEnv = readEnvFileSafe(getRuntimePath(resolvedCwd, 'live-inputs.local.env'));
   const worktreePaths = readPathMapFile(path.join(resolvedCwd, liveTestsDir, 'local', 'paths.local.json'));
   const worktreeProfileEnv = readEnvFileSafe(path.join(resolvedCwd, liveTestsDir, 'local', 'profiles.local.env'));
   const mainPaths = readPathMapFile(path.join(mainRoot, liveTestsDir, 'local', 'paths.local.json'));

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../../paths.mjs';
 import {
   recordStepResult,
   saveState,
@@ -53,7 +54,7 @@ export function createReplanCoderHelpers(ctx) {
     canSafeRollback = false,
   }) => {
     if ((ctx.state.replanCount || 0) >= config.maxReplans) {
-      const msg = `Circuit breaker tripped during ${stageLabel} (${triggerReason}); replan budget exhausted (${ctx.state.replanCount}/${config.maxReplans}). See .ai/verify-error.log or .ai/blocker.md`;
+      const msg = `Circuit breaker tripped during ${stageLabel} (${triggerReason}); replan budget exhausted (${ctx.state.replanCount}/${config.maxReplans}). See .super-orch/runtime/verify-error.log or .super-orch/runtime/blocker.md`;
       const err = new Error(msg);
       err.circuitBroken = true;
       throw err;
@@ -72,7 +73,7 @@ export function createReplanCoderHelpers(ctx) {
       workspaceStatus: 'in-progress',
     });
 
-    const contextDiffPath = path.join(cwd, '.ai', 'replan-context.diff');
+    const contextDiffPath = getRuntimePath(cwd, 'replan-context.diff');
     const beforeReplanPlanForDiff = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
     git.writeDiffFile(cwd, {
       fromRef: rollbackRef || ctx.state.baseCommit,
@@ -90,16 +91,16 @@ export function createReplanCoderHelpers(ctx) {
       try {
         if (beforeReplanPlan !== null && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeReplanPlan) {
           fs.writeFileSync(planPath, beforeReplanPlan, 'utf8');
-          logger.warn(`[replan_${nextReplanNum}] Restored .ai/plan.md to pre-replan snapshot before halting.`);
+          logger.warn(`[replan_${nextReplanNum}] Restored .super-orch/runtime/plan.md to pre-replan snapshot before halting.`);
         }
         if (beforeReplanPrd !== null) {
           if (!fs.existsSync(prdPath) || fs.readFileSync(prdPath, 'utf8') !== beforeReplanPrd) {
             fs.writeFileSync(prdPath, beforeReplanPrd, 'utf8');
-            logger.warn(`[replan_${nextReplanNum}] Restored ${DEFAULT_PRD_FILE} to pre-replan snapshot before halting.`);
+            logger.warn(`[replan_${nextReplanNum}] Restored ${getRuntimeRelPath(cwd, 'prd.md')} to pre-replan snapshot before halting.`);
           }
         } else if (fs.existsSync(prdPath)) {
           fs.unlinkSync(prdPath);
-          logger.warn(`[replan_${nextReplanNum}] Removed ${DEFAULT_PRD_FILE} created during replan before halting.`);
+          logger.warn(`[replan_${nextReplanNum}] Removed ${getRuntimeRelPath(cwd, 'prd.md')} created during replan before halting.`);
         }
       } catch {
         // best-effort document restore
@@ -133,7 +134,7 @@ export function createReplanCoderHelpers(ctx) {
       restoreReplanDocs();
       saveState(cwd, ctx.state);
       throw createTypedError(
-        'Neo modified repository files outside .ai/ during replan; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+        'Neo modified repository files outside .super-orch/runtime/ during replan; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
         { kind: 'non_retryable', retryable: false },
       );
     }
@@ -150,7 +151,7 @@ export function createReplanCoderHelpers(ctx) {
     const handoffNote = out.handoff_note || rootCause;
     const scopeChanged = Boolean(out.scope_changed);
 
-    const handoffPath = path.join(cwd, '.ai', 'replan-handoff.md');
+    const handoffPath = getRuntimePath(cwd, 'replan-handoff.md');
     fs.writeFileSync(
       handoffPath,
       [
@@ -192,7 +193,7 @@ export function createReplanCoderHelpers(ctx) {
 
     if (decision === 'ABORT_TO_HUMAN') {
       const err = new Error(
-        `Neo requested human intervention (${stageLabel}): ${rootCause}. Resolve the blocker (see .ai/blocker.md / .ai/replan-handoff.md), then run \`super-orch --resume\`.`,
+        `Neo requested human intervention (${stageLabel}): ${rootCause}. Resolve the blocker (see .super-orch/runtime/blocker.md / .super-orch/runtime/replan-handoff.md), then run \`super-orch --resume\`.`,
       );
       err.needsHuman = true;
       err.retryable = false;
@@ -202,7 +203,7 @@ export function createReplanCoderHelpers(ctx) {
     if (decision === 'ROLLBACK_AND_REPLAN') {
       if (canRollback) {
         git.rollbackWorkingTreeTo(cwd, rollbackRef, { extraExcludes: replanRollbackExcludes });
-        logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .ai/, protected outputs and custom live cases file)`);
+        logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .super-orch/runtime/, protected outputs and custom live cases file)`);
         // Remove partial stage response artifacts so stale claims cannot mislead later audits.
         const stageResponseMap = {
           self_review: 'self-review.md',
@@ -212,7 +213,7 @@ export function createReplanCoderHelpers(ctx) {
         };
         const staleResp = stageResponseMap[stageLabel];
         if (staleResp) {
-          const respPath = path.join(cwd, '.ai', staleResp);
+          const respPath = getRuntimePath(cwd, staleResp);
           if (fs.existsSync(respPath)) {
             try {
               fs.unlinkSync(respPath);
@@ -229,7 +230,7 @@ export function createReplanCoderHelpers(ctx) {
     }
 
     // Clear stale blocker.md only when continuing with a fresh coder turn; keep it for human inspection on ABORT_TO_HUMAN.
-    const blockerPath = path.join(cwd, '.ai', 'blocker.md');
+    const blockerPath = getRuntimePath(cwd, 'blocker.md');
     if (fs.existsSync(blockerPath)) {
       try {
         fs.unlinkSync(blockerPath);
@@ -340,7 +341,7 @@ export function createReplanCoderHelpers(ctx) {
     let changedFiles = null;
 
     while (true) {
-      // 1. Active escalation check (DeepSeek explicitly raised NEED_REPLAN or wrote .ai/blocker.md)
+      // 1. Active escalation check (DeepSeek explicitly raised NEED_REPLAN or wrote .super-orch/runtime/blocker.md)
       const activeBlocker = detectBlockerEscalation(cwd, lastCoderRes.text);
       if (activeBlocker.triggered) {
         stageReplans += 1;

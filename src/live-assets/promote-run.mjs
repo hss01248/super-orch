@@ -10,6 +10,10 @@ import {
   validateLiveTestsDir,
 } from './constants.mjs';
 import {
+  getRuntimePath,
+  resolveDefaultLiveTestsDirRel,
+} from '../paths.mjs';
+import {
   parseCasesFromText,
   parseSuiteFrontmatter,
   readJsonFileSafe,
@@ -63,7 +67,7 @@ export function promoteLiveAssets(
   } = {},
 ) {
   const resolvedCwd = path.resolve(cwd || process.cwd());
-  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? DEFAULT_LIVE_TESTS_DIR);
+  const dirCheck = validateLiveTestsDir(resolvedCwd, config?.liveTestsDir ?? resolveDefaultLiveTestsDirRel(resolvedCwd));
   if (!dirCheck.valid) {
     return emptyPromoteSummary({
       skipped: true,
@@ -80,7 +84,7 @@ export function promoteLiveAssets(
     ? path.isAbsolute(String(casesFilePath))
       ? path.resolve(String(casesFilePath))
       : path.resolve(resolvedCwd, String(casesFilePath))
-    : path.join(resolvedCwd, '.ai', 'live-verify-cases.md');
+    : getRuntimePath(resolvedCwd, 'live-verify-cases.md');
   let casesText = '';
   try {
     if (fs.existsSync(casesPath) && fs.statSync(casesPath).isFile()) {
@@ -101,7 +105,7 @@ export function promoteLiveAssets(
     ? path.isAbsolute(String(stagingDir))
       ? path.resolve(String(stagingDir))
       : path.resolve(resolvedCwd, String(stagingDir))
-    : path.join(resolvedCwd, '.ai', 'live-fixtures-staging');
+    : getRuntimePath(resolvedCwd, 'live-fixtures-staging');
   const stagingMetadata = readStagingMetadata(stagingAbs);
   const stagingFilePaths = listAllFilesRecursive(stagingAbs).filter(
     (full) => !(stagingMetadata.metadataFiles.has(full) && !stagingMetadata.byRel.has(path.relative(stagingAbs, full).replace(/\\/g, '/'))),

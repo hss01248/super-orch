@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_LIVE_FIXTURE_MAX_BYTES, DEFAULT_LIVE_TESTS_DIR, validateLiveTestsDir } from './live-assets.mjs';
+import { DEFAULT_LIVE_FIXTURE_MAX_BYTES, validateLiveTestsDir } from './live-assets.mjs';
+import {
+  DEFAULT_LIVE_CASES_FILE,
+  DEFAULT_RUNTIME_DIR,
+  LEGACY_RUNTIME_DIR,
+  getRuntimePath,
+  resolveDefaultLiveTestsDirRel,
+} from './paths.mjs';
 
 export const DEFAULT_CONFIG = {
   neoModel: 'gemini-4-neon-high',
@@ -31,10 +38,11 @@ export const DEFAULT_CONFIG = {
   liveVerifyGate: 'auto',
   postLiveAudit: true,
   liveVerifyTimeoutMs: 15 * 60 * 1000,
-  liveCasesFile: '.ai/live-verify-cases.md',
+  liveCasesFile: DEFAULT_LIVE_CASES_FILE,
   liveCasesFileExplicit: false,
   liveHumanWaitTimeoutMs: 600_000,
-  liveTestsDir: DEFAULT_LIVE_TESTS_DIR,
+  liveTestsDir: null,
+  liveAutoInit: 'on-live',
   liveAutoPromote: true,
   liveAssetRoots: {},
   liveAssetRootsCli: [],
@@ -50,14 +58,19 @@ export const DEFAULT_CONFIG = {
 };
 
 export function readFlowConfig(cwd) {
-  const filePath = path.join(cwd, '.ai', 'flow.json');
-  if (!fs.existsSync(filePath)) return {};
+  const candidates = [
+    getRuntimePath(cwd, 'flow.json'),
+    path.join(cwd, DEFAULT_RUNTIME_DIR, 'flow.json'),
+    path.join(cwd, LEGACY_RUNTIME_DIR, 'flow.json'),
+  ];
+  const filePath = candidates.find((p) => fs.existsSync(p));
+  if (!filePath) return {};
   try {
     const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') return parsed;
   } catch (err) {
-    throw new Error(`Invalid .ai/flow.json: ${err.message}`);
+    throw new Error(`Invalid ${path.relative(cwd, filePath).replace(/\\/g, '/')}: ${err.message}`);
   }
   return {};
 }
@@ -125,13 +138,14 @@ export function resolveConfig(cwd, cliOverrides = {}) {
 
   const requestedLiveTestsDir =
     merged.liveTestsDir === undefined || merged.liveTestsDir === null
-      ? DEFAULT_LIVE_TESTS_DIR
+      ? resolveDefaultLiveTestsDirRel(cwd)
       : merged.liveTestsDir;
   const liveTestsDirCheck = validateLiveTestsDir(cwd, requestedLiveTestsDir);
   if (!liveTestsDirCheck.valid) {
     throw new Error(`Invalid liveTestsDir "${requestedLiveTestsDir}": ${liveTestsDirCheck.invalidReason}`);
   }
   merged.liveTestsDir = liveTestsDirCheck.relPath;
+  merged.liveAutoInit = normalizeLiveAutoInit(merged.liveAutoInit);
   merged.liveAutoPromote = normalizeDefaultTrueBool(merged.liveAutoPromote);
   merged.liveFixtureMaxBytes = clampInt(
     merged.liveFixtureMaxBytes,
@@ -231,6 +245,17 @@ function clampInt(value, min, max, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function normalizeLiveAutoInit(value) {
+  if (value === false) return 'never';
+  if (value === true) return 'on-live';
+  const cleaned = String(value ?? 'on-live').trim().toLowerCase();
+  if (cleaned === 'on-promote' || cleaned === 'promote') return 'on-promote';
+  if (cleaned === 'never' || cleaned === 'off' || cleaned === 'none' || cleaned === 'false' || cleaned === '0') {
+    return 'never';
+  }
+  return 'on-live';
 }
 
 function normalizeDefaultTrueBool(value) {

@@ -3,9 +3,14 @@ import path from 'node:path';
 import { pickUniquePath, sanitizeSlug } from './archive.mjs';
 import { detectSecretWarnings } from './live-verify.mjs';
 import { splitMarkdownH2 } from './verify.mjs';
+import {
+  DEFAULT_PRD_FILE,
+  DEFAULT_PRD_INITIAL_FILE,
+  getRuntimeDir,
+  getRuntimePath,
+} from './paths.mjs';
 
-export const DEFAULT_PRD_FILE = '.ai/prd.md';
-export const DEFAULT_PRD_INITIAL_FILE = '.ai/prd-initial.md';
+export { DEFAULT_PRD_FILE, DEFAULT_PRD_INITIAL_FILE };
 export const DEFAULT_PRD_DIR = 'docs/prd';
 export const PRD_REPORT_LINK_MARKER = '<!-- super-orch-prd-link -->';
 
@@ -161,21 +166,21 @@ export function resolvePrdSourcePath(cwd, rawPath, { prdDir = DEFAULT_PRD_DIR } 
 }
 
 /**
- * Validate and copy a `--from-prd` source into `.ai/prd.md` and `.ai/prd-initial.md`.
+ * Validate and copy a `--from-prd` source into `<runtime>/prd.md` and `<runtime>/prd-initial.md`.
  */
 export function loadAndStageFromPrd(cwd, rawPath, { prdDir = DEFAULT_PRD_DIR } = {}) {
   const resolved = resolvePrdSourcePath(cwd, rawPath, { prdDir });
   const text = fs.readFileSync(resolved.sourceAbsPath, 'utf8');
-  const aiDir = path.join(cwd, '.ai');
+  const aiDir = getRuntimeDir(cwd);
   fs.mkdirSync(aiDir, { recursive: true });
-  fs.writeFileSync(path.resolve(cwd, DEFAULT_PRD_FILE), text, 'utf8');
-  fs.writeFileSync(path.resolve(cwd, DEFAULT_PRD_INITIAL_FILE), text, 'utf8');
+  fs.writeFileSync(getRuntimePath(cwd, 'prd.md'), text, 'utf8');
+  fs.writeFileSync(getRuntimePath(cwd, 'prd-initial.md'), text, 'utf8');
   return { ...resolved, text };
 }
 
 export function snapshotInitialPrdIfMissing(cwd) {
-  const prdFull = path.resolve(cwd, DEFAULT_PRD_FILE);
-  const initialFull = path.resolve(cwd, DEFAULT_PRD_INITIAL_FILE);
+  const prdFull = getRuntimePath(cwd, 'prd.md');
+  const initialFull = getRuntimePath(cwd, 'prd-initial.md');
   if (!fs.existsSync(prdFull) || fs.existsSync(initialFull)) return false;
   fs.mkdirSync(path.dirname(initialFull), { recursive: true });
   fs.copyFileSync(prdFull, initialFull);
@@ -216,7 +221,7 @@ export function publishFormalPrd(
     ? path.isAbsolute(String(prdPath))
       ? path.resolve(String(prdPath))
       : path.resolve(cwd, String(prdPath))
-    : path.resolve(cwd, DEFAULT_PRD_FILE);
+    : getRuntimePath(cwd, 'prd.md');
   if (!fs.existsSync(prdFull) || !fs.statSync(prdFull).isFile()) return null;
   if (detectSecretWarnings(fs.readFileSync(prdFull, 'utf8'), 'PRD').length > 0) return null;
 

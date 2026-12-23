@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 import {
   extractMarkdownSection,
   joinMarkdownH2,
@@ -78,7 +79,7 @@ export function enforceOpenQuestionsOnlyEdit(beforePlan, afterPlan) {
 }
 
 /**
- * Ensure standard skeleton sections exist in `.ai/plan.md` before refine starts.
+ * Ensure standard skeleton sections exist in `.super-orch/runtime/plan.md` before refine starts.
  */
 export function ensurePlanSkeleton(planText) {
   const source = String(planText ?? '');
@@ -150,7 +151,8 @@ export function preflightPlan(
   const lockedPlanReady = hasRealLockedPlan(skeleton.plan);
   const liveVerifyInfo = inspectLiveVerificationPlan(skeleton.plan, { cwd, config });
   const liveVerifyReady = isLiveVerifyPlanReady(skeleton.plan, { cwd, config });
-  const prdPath = path.resolve(cwd, DEFAULT_PRD_FILE);
+  const prdPath = getRuntimePath(cwd, 'prd.md');
+  const prdRel = getRuntimeRelPath(cwd, 'prd.md');
   const prdFileExists = fs.existsSync(prdPath) && fs.statSync(prdPath).isFile();
   const prdRawText = prdFileExists ? fs.readFileSync(prdPath, 'utf8') : '';
   const resolvedPrdEnabled =
@@ -171,7 +173,7 @@ export function preflightPlan(
   }
   if (resolvedPrdEnabled && !prdReady) {
     if (!prdFileExists) {
-      notes.push(`PRD file ${DEFAULT_PRD_FILE} is missing while PRD tracking is enabled`);
+      notes.push(`PRD file ${prdRel} is missing while PRD tracking is enabled`);
     } else {
       if ((prdInfo?.missingSections || []).length > 0) {
         notes.push(`PRD missing required section(s): ${prdInfo.missingSections.join(', ')}`);
@@ -370,8 +372,8 @@ export function appendQuestionsToPlan(
 }
 
 /**
- * Produce a compact unified-like diff between two versions of `.ai/plan.md`.
- * Pure JS (no git needed because `.ai/` is excluded from git).
+ * Produce a compact unified-like diff between two versions of `.super-orch/runtime/plan.md`.
+ * Pure JS (no git needed because `.super-orch/runtime/` is excluded from git).
  */
 export function buildPlanDiffText(beforeText, afterText, maxChars = 12_000) {
   const a = String(beforeText ?? '').replace(/\r\n/g, '\n').split('\n');
@@ -429,7 +431,7 @@ export function buildPlanDiffText(beforeText, afterText, maxChars = 12_000) {
 }
 
 export function detectBlockerEscalation(cwd, replyText = '') {
-  const blockerPath = path.join(cwd, '.ai', 'blocker.md');
+  const blockerPath = getRuntimePath(cwd, 'blocker.md');
   if (fs.existsSync(blockerPath)) {
     const content = fs.readFileSync(blockerPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '').trim();
     if (content.length > 0) {

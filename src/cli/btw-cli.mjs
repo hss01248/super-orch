@@ -15,9 +15,9 @@ Super-Orch btw — Mid-run steering mailbox (/super-orch-btw backend CLI, lock-f
 USAGE
   super-orch btw status [--json]                  Show backend liveness, state summary, inbox queue, effective baseline paths, recent results
   super-orch btw validate --dir <path> [--json]   Run 0ms Shift-Left validation on a staged change bundle
-  super-orch btw submit --dir <path> [--json]     Validate and atomically enqueue a change bundle into .ai/btw/inbox/
+  super-orch btw submit --dir <path> [--json]     Validate and atomically enqueue a change bundle into .super-orch/runtime/btw/inbox/
   super-orch btw list [--json]                    List pending inbox bundles and recent processed/results records
-  super-orch btw cancel <id> [--json]             Cancel a still-queued bundle in .ai/btw/inbox/ (fails if consumed/not found)
+  super-orch btw cancel <id> [--json]             Cancel a still-queued bundle in .super-orch/runtime/btw/inbox/ (fails if consumed/not found)
 
 OPTIONS
   --dir <path>   Bundle directory containing manifest.json (+ delta.md/plan.md/prd.md/cases.md)
@@ -25,7 +25,7 @@ OPTIONS
   -h, --help     Show this help
 
 NOTES
-  - Commands under "btw" never acquire .ai/run.lock and can run concurrently with an active pipeline.
+  - Commands under "btw" never acquire run.lock and can run concurrently with an active pipeline.
   - changeType: note_only | patch_tests | delta_implement | rollback_and_redo.
   - submit returns id, changeType, summary, backendRunning, currentStep, effectiveAfterStep, queuedCount and cancelCommand.
 `.trim());
@@ -61,7 +61,7 @@ export function printBtwStatusText(status) {
   const lines = [];
   lines.push(`Backend: ${status.backendRunning ? `running (pid ${status.runLock?.pid ?? 'unknown'})` : 'not running'}`);
   lines.push(
-    `State: ${status.state?.exists ? `status=${status.state.status || 'n/a'} currentStep=${status.state.currentStep || 'n/a'} steeringCount=${status.state.steeringCount || 0} deltaCycle=${status.state.deltaCycle || 0}` : 'no .ai/state.json'}`,
+    `State: ${status.state?.exists ? `status=${status.state.status || 'n/a'} currentStep=${status.state.currentStep || 'n/a'} steeringCount=${status.state.steeringCount || 0} deltaCycle=${status.state.deltaCycle || 0}` : 'no state.json'}`,
   );
   lines.push(`Pending inbox: ${status.pendingCount}${status.pendingBundles?.length ? ` (${status.pendingBundles.map((b) => `${b.id}:${b.changeType || '?'}`).join(', ')})` : ''}`);
   lines.push(`Effective baseline plan: ${status.effectiveBaselinePaths.plan}`);

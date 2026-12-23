@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../../paths.mjs';
 import {
   saveState,
 } from '../../state.mjs';
@@ -77,7 +78,7 @@ export function createOrcaSyncHelpers(ctx) {
         header,
         target: ctx.activeOrcaHookTarget || null,
         delayMs,
-        statePath: path.join(cwd, '.ai', 'ctx.state.json'),
+        statePath: getRuntimePath(cwd, 'state.json'),
         expectedStatus,
         expectedErrorAt,
         expectedFinishedAt,
@@ -109,7 +110,7 @@ export function createOrcaSyncHelpers(ctx) {
     }
   };
 
-  const stage7ReportPath = path.join(cwd, '.ai', 'e2e-report.md');
+  const stage7ReportPath = getRuntimePath(cwd, 'e2e-report.md');
   const ensureStage7ReportGuide = (record = {}) => {
     try {
       if (fs.existsSync(stage7ReportPath) && fs.readFileSync(stage7ReportPath, 'utf8').trim()) {
@@ -191,7 +192,7 @@ export function createOrcaSyncHelpers(ctx) {
     });
     if (typeof orca.openFile === 'function') {
       try {
-        orca.openFile('.ai/e2e-report.md', { focus: false });
+        orca.openFile(getRuntimeRelPath(cwd, 'e2e-report.md'), { focus: false });
       } catch {
         // ignore Orca open failures
       }
@@ -210,7 +211,7 @@ export function createOrcaSyncHelpers(ctx) {
     ringOrcaBellFallback(reportResult);
     logger.err(`${info.comment}`);
     logger.info(
-      `Stage 7 paused (${info.kind}) — resolve "${info.humanAction}" (see .ai/e2e-report.md) and run \`super-orch --resume\` to continue.`,
+      `Stage 7 paused (${info.kind}) — resolve "${info.humanAction}" (see ${getRuntimeRelPath(cwd, 'e2e-report.md')}) and run \`super-orch --resume\` to continue.`,
     );
     return { info, question };
   };

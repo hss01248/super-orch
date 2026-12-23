@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 import { formatLocalTime } from '../state.mjs';
 import { redactSecretValues } from '../live-verify.mjs';
 import { computeRunStats, renderStatsMarkdown } from '../stats.mjs';
@@ -106,7 +107,7 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
     `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
     `- **Live Verify Status**: ${state.liveVerifyStatus || 'n/a'}${state.liveVerifyMetrics ? ` (attempts=${state.liveVerifyMetrics.attemptCount ?? 0}, passedCases=${state.liveVerifyMetrics.passedCaseCount ?? 0}, failedCases=${state.liveVerifyMetrics.failedCaseCount ?? 0}, pendingCases=${state.liveVerifyMetrics.pendingCaseCount ?? 0}, fixRounds=${state.liveVerifyMetrics.totalFixRoundsRun ?? 0}, triage=${state.liveVerifyMetrics.triageCount ?? 0}, liveFixMadeChanges=${Boolean(state.liveVerifyMetrics.liveFixMadeChanges)}, postLiveAudit=${state.liveVerifyMetrics.postLiveAuditVerdict || (state.liveVerifyMetrics.postLiveAuditRan ? 'ran' : 'n/a')}, fixPostLive=${Boolean(state.liveVerifyMetrics.fixPostLiveRan)}, fallbackToDeskdive=${Boolean(state.liveVerifyMetrics.fallbackToDeskdive)})` : ''}`,
     `- **Live Verify Drivers**: ${Array.isArray(state.liveVerifyMetrics?.driversUsed) && state.liveVerifyMetrics.driversUsed.length > 0 ? state.liveVerifyMetrics.driversUsed.join(', ') : (state.liveVerifyProgress?.driversUsed?.length ? state.liveVerifyProgress.driversUsed.join(', ') : 'n/a')}`,
-    `- **Live Verify Cases File**: ${state.liveVerifyCasesFile || state.config?.liveCasesFile || '.ai/live-verify-cases.md'}`,
+    `- **Live Verify Cases File**: ${state.liveVerifyCasesFile || state.config?.liveCasesFile || getRuntimeRelPath(cwd, 'live-verify-cases.md')}`,
     `- **Live Verify Coverage**: ${
       state.liveVerifyCoverage && typeof state.liveVerifyCoverage === 'object'
         ? `${state.liveVerifyCoverage.ok === false ? 'blocked' : 'ok'}${Array.isArray(state.liveVerifyCoverage.affectedSurfaces) && state.liveVerifyCoverage.affectedSurfaces.length > 0 ? ` (surfaces=${state.liveVerifyCoverage.affectedSurfaces.join(', ')})` : ''}${Array.isArray(state.liveVerifyCoverage.missingSurfaces) && state.liveVerifyCoverage.missingSurfaces.length > 0 ? ` missing=${state.liveVerifyCoverage.missingSurfaces.join(', ')}` : ''}${Array.isArray(state.liveVerifyCoverage.exemptions) && state.liveVerifyCoverage.exemptions.length > 0 ? ` exempt=${state.liveVerifyCoverage.exemptions.join(', ')}` : ''}`
@@ -226,44 +227,44 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
     '```',
     '',
     '## Key Artifacts',
-    '- Plan: `.ai/plan.md`',
-    ...(fs.existsSync(path.join(cwd, '.ai', 'prd.md')) ? ['- Product Documentation (PRD): `.ai/prd.md`'] : []),
+    `- Plan: \`${getRuntimeRelPath(cwd, 'plan.md')}\``,
+    ...(fs.existsSync(getRuntimePath(cwd, 'prd.md')) ? [`- Product Documentation (PRD): \`${getRuntimeRelPath(cwd, 'prd.md')}\``] : []),
     ...(state.publishedPrd?.displayPath
       ? [`- Published Product Documentation: \`${state.publishedPrd.displayPath}\``]
       : []),
-    `- Live Verify Cases: \`${state.liveVerifyCasesFile || state.config?.liveCasesFile || '.ai/live-verify-cases.md'}\``,
-    ...(fs.existsSync(path.join(cwd, '.ai', 'report.md')) ? ['- Distilled Report: `.ai/report.md`'] : []),
+    `- Live Verify Cases: \`${state.liveVerifyCasesFile || state.config?.liveCasesFile || getRuntimeRelPath(cwd, 'live-verify-cases.md')}\``,
+    ...(fs.existsSync(getRuntimePath(cwd, 'report.md')) ? [`- Distilled Report: \`${getRuntimeRelPath(cwd, 'report.md')}\``] : []),
     ...(state.formalReportPath ? [`- Formal Report: \`${state.formalReportPath}\``] : []),
     ...(state.archiveDir ? [`- Run Archive: \`${state.archiveDir}\``] : []),
-    '- Audit 1: `.ai/review-1.md`',
-    ...(state.audit2Verdict ? ['- Audit 2: `.ai/review-2.md`'] : []),
-    ...(state.steps?.audit_3 && !state.steps.audit_3.skipped ? ['- Audit 3: `.ai/review-3.md`'] : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'self-review.md')) ? ['- Self Review: `.ai/self-review.md`'] : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'fix-1-response.md'))
-      ? ['- Fix 1 Response: `.ai/fix-1-response.md`']
+    `- Audit 1: \`${getRuntimeRelPath(cwd, 'review-1.md')}\``,
+    ...(state.audit2Verdict ? [`- Audit 2: \`${getRuntimeRelPath(cwd, 'review-2.md')}\``] : []),
+    ...(state.steps?.audit_3 && !state.steps.audit_3.skipped ? [`- Audit 3: \`${getRuntimeRelPath(cwd, 'review-3.md')}\``] : []),
+    ...(fs.existsSync(getRuntimePath(cwd, 'self-review.md')) ? [`- Self Review: \`${getRuntimeRelPath(cwd, 'self-review.md')}\``] : []),
+    ...(fs.existsSync(getRuntimePath(cwd, 'fix-1-response.md'))
+      ? [`- Fix 1 Response: \`${getRuntimeRelPath(cwd, 'fix-1-response.md')}\``]
       : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'fix-2-response.md'))
-      ? ['- Fix 2 Response: `.ai/fix-2-response.md`']
+    ...(fs.existsSync(getRuntimePath(cwd, 'fix-2-response.md'))
+      ? [`- Fix 2 Response: \`${getRuntimeRelPath(cwd, 'fix-2-response.md')}\``]
       : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'fix-3-response.md'))
-      ? ['- Fix 3 Response: `.ai/fix-3-response.md`']
+    ...(fs.existsSync(getRuntimePath(cwd, 'fix-3-response.md'))
+      ? [`- Fix 3 Response: \`${getRuntimeRelPath(cwd, 'fix-3-response.md')}\``]
       : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'e2e-report.md'))
-      ? ['- Live Verify Report: `.ai/e2e-report.md`']
+    ...(fs.existsSync(getRuntimePath(cwd, 'e2e-report.md'))
+      ? [`- Live Verify Report: \`${getRuntimeRelPath(cwd, 'e2e-report.md')}\``]
       : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'live-fix-response.md'))
-      ? ['- Live Fix Response: `.ai/live-fix-response.md`']
+    ...(fs.existsSync(getRuntimePath(cwd, 'live-fix-response.md'))
+      ? [`- Live Fix Response: \`${getRuntimeRelPath(cwd, 'live-fix-response.md')}\``]
       : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'review-post-live.md'))
-      ? ['- Post-Live Audit: `.ai/review-post-live.md`']
+    ...(fs.existsSync(getRuntimePath(cwd, 'review-post-live.md'))
+      ? [`- Post-Live Audit: \`${getRuntimeRelPath(cwd, 'review-post-live.md')}\``]
       : []),
-    ...(fs.existsSync(path.join(cwd, '.ai', 'fix-post-live-response.md'))
-      ? ['- Fix Post-Live Response: `.ai/fix-post-live-response.md`']
+    ...(fs.existsSync(getRuntimePath(cwd, 'fix-post-live-response.md'))
+      ? [`- Fix Post-Live Response: \`${getRuntimeRelPath(cwd, 'fix-post-live-response.md')}\``]
       : []),
-    '- Logs: `.ai/run.log`',
+    `- Logs: \`${getRuntimeRelPath(cwd, 'run.log')}\``,
   ];
 
-  const outPath = path.join(cwd, '.ai', 'summary.md');
+  const outPath = getRuntimePath(cwd, 'summary.md');
   const content = redactSecretValues(`${lines.join('\n')}\n`, redactValues);
   fs.writeFileSync(outPath, content, 'utf8');
   return outPath;

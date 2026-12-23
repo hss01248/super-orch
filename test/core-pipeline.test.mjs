@@ -722,6 +722,7 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
 test('pipeline: verify retry + RE_REVIEW triggers incremental Audit 2 and Fix 2', async () => {
   const dir = makeTempGitRepo();
   try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
     const git = createGitGuard();
     const orca = makeFakeOrca();
     const logger = createLogger(dir, { silent: true });

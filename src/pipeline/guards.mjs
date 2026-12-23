@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimeDir, getRuntimePath } from '../paths.mjs';
 import { splitMarkdownH2 } from '../verify.mjs';
 import {
   detectSecretWarnings,
@@ -17,7 +18,7 @@ export function resolveProtectedSnapshotEntry(cwd, entry) {
         ? path.resolve(String(entry.full))
         : path.resolve(cwd, String(entry.full))
       : entry.name
-        ? path.resolve(cwd, '.ai', String(entry.name))
+        ? getRuntimePath(cwd, String(entry.name))
         : null;
     if (!full) return null;
     let name = entry.name ? String(entry.name) : null;
@@ -42,7 +43,7 @@ export function resolveProtectedSnapshotEntry(cwd, entry) {
     const name = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : normalized;
     return { name, full };
   }
-  return { name: clean, full: path.join(cwd, '.ai', clean) };
+  return { name: clean, full: getRuntimePath(cwd, clean) };
 }
 
 export function collectDirectorySnapshot(full, excludeDirs = []) {
@@ -86,7 +87,7 @@ export function collectDirectorySnapshot(full, excludeDirs = []) {
  * directory entries `{ name, full, directory: true, excludeDirs: ['local'] }`.
  */
 export function snapshotProtectedAiFiles(cwd, extraFiles = []) {
-  const aiDir = path.join(cwd, '.ai');
+  const aiDir = getRuntimeDir(cwd);
   const entries = [];
   const seen = new Set();
   const add = (name, full, meta = {}) => {
