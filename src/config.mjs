@@ -7,6 +7,8 @@ export const DEFAULT_CONFIG = {
   neoEffort: 'high',
   coderModel: 'opencode-go/deepseek-v4.1-flash',
   coderEffort: 'max',
+  coderEffortTiered: true,
+  coderEffortByStage: null,
   maxRefineRounds: 2,
   maxVerifyRetries: 2,
   maxReplans: 1,
@@ -76,6 +78,10 @@ export function resolveConfig(cwd, cliOverrides = {}) {
   const fileCfg = readFlowConfig(cwd);
   const explicitNeoEffort =
     cliOverrides.neoEffort !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'neoEffort');
+  const explicitCoderEffort =
+    cliOverrides.coderEffort !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'coderEffort');
+  const explicitCoderEffortTiered =
+    cliOverrides.coderEffortTiered !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'coderEffortTiered');
   const hasCliCasesFile =
     Object.prototype.hasOwnProperty.call(cliOverrides || {}, 'liveCasesFile') &&
     cliOverrides.liveCasesFile !== undefined;
@@ -141,6 +147,12 @@ export function resolveConfig(cwd, cliOverrides = {}) {
     typeof merged.coderModel === 'string' && merged.coderModel.includes('#')
       ? null
       : normalizeEffort(merged.coderEffort);
+  merged.coderEffortTiered = explicitCoderEffortTiered
+    ? Boolean(merged.coderEffortTiered)
+    : explicitCoderEffort
+      ? false
+      : merged.coderEffortTiered !== false;
+  merged.coderEffortByStage = normalizeStageEffortMap(merged.coderEffortByStage);
 
   if (typeof merged.verify === 'string') {
     merged.verify = merged.verify.trim() ? [merged.verify.trim()] : null;
@@ -242,6 +254,58 @@ function normalizeLiveAssetRoots(raw) {
     out[name] = value;
   }
   return out;
+}
+
+function normalizeStageEffortMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim();
+    if (!key) continue;
+    const eff = normalizeEffort(v);
+    if (eff) out[key] = eff;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export const DEFAULT_STAGE_CODER_EFFORT = {
+  sync_prd: 'low',
+  report: 'low',
+  fix_2: 'medium',
+  fix_3: 'medium',
+  fix_post_live: 'medium',
+  self_review: 'high',
+};
+
+/**
+ * Resolve the effective coder effort for a pipeline stage.
+ * - Explicit `coderEffortByStage` overrides take precedence (exact key, then prefix match).
+ * - When `coderEffortTiered` is disabled (e.g. explicit `--coder-effort`), returns `config.coderEffort`.
+ * - Preset model variants (`model#effort`, where `coderEffort === null`) return `null`.
+ */
+export function resolveStageCoderEffort(config, stageLabel = '') {
+  if (!config || typeof config !== 'object') return null;
+  if (typeof config.coderModel === 'string' && config.coderModel.includes('#')) return null;
+  const stage = String(stageLabel || '').trim();
+  const byStage = config.coderEffortByStage;
+  if (byStage && typeof byStage === 'object' && stage) {
+    if (Object.prototype.hasOwnProperty.call(byStage, stage)) return byStage[stage];
+    for (const [prefix, eff] of Object.entries(byStage)) {
+      if (stage.startsWith(`${prefix}_`)) return eff;
+    }
+  }
+  if (!config.coderEffortTiered || !config.coderEffort) {
+    return config.coderEffort ?? null;
+  }
+  if (stage) {
+    if (Object.prototype.hasOwnProperty.call(DEFAULT_STAGE_CODER_EFFORT, stage)) {
+      return DEFAULT_STAGE_CODER_EFFORT[stage];
+    }
+    for (const [prefix, eff] of Object.entries(DEFAULT_STAGE_CODER_EFFORT)) {
+      if (stage.startsWith(`${prefix}_`)) return eff;
+    }
+  }
+  return config.coderEffort;
 }
 
 export const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG);

@@ -11,6 +11,7 @@ export {
   getChangedFiles,
   extractAddedLineHints,
   writeDiffFile,
+  writeDiffStatFile,
   softResetToBase,
 } from './git-guard/diff.mjs';
 export {

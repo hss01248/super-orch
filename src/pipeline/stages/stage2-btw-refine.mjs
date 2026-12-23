@@ -40,6 +40,7 @@ export async function runStage2BtwRefine(ctx) {
     getLiveCasesResolution,
     getLocalLiveExcludes,
     getPlanText,
+    getPromptFlags,
     git,
     inspectPlan,
     isDone,
@@ -78,6 +79,7 @@ export async function runStage2BtwRefine(ctx) {
             mode: state.mode || mode,
             casesFile: btwCasesRel,
             prdEnabled: state.prdEnabled,
+            ...getPromptFlags(),
           }),
           initialSessionId: null,
           title: 'Super-Orch btw_refine (read-only)',
@@ -151,6 +153,7 @@ export async function runStage2BtwRefine(ctx) {
             prompt: PROMPTS.neoRefineAnswer(1, 1, {
               casesFile: btwCasesRel,
               prdEnabled: state.prdEnabled,
+              ...getPromptFlags(),
             }),
             schemaName: 'btw-refine-answer',
             schemaObj: REFINE_ANSWER_SCHEMA,

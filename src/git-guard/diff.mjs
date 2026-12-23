@@ -364,6 +364,14 @@ export function writeDiffFile(
     }
   }
 
+  const changedFileSet = new Set();
+  for (const line of diff.split('\n')) {
+    const m = line.match(/^diff --git a\/.+? b\/(.+?)$/);
+    if (m) changedFileSet.add(m[1].replace(/\\/g, '/'));
+  }
+  for (const rel of untrackedFiles) changedFileSet.add(rel.replace(/\\/g, '/'));
+  const changedFiles = [...changedFileSet].sort();
+
   fs.writeFileSync(outPath, content, 'utf8');
   return {
     chars: content.length,
@@ -371,10 +379,62 @@ export function writeDiffFile(
     truncatedFiles,
     omittedFiles,
     stat,
+    changedFiles,
     hygieneHints,
     empty: !stat && !diff.trim(),
     untrackedCount: untrackedFiles.length,
     omittedUntracked,
+  };
+}
+
+/**
+ * Write a lightweight diff stat summary (`git diff --stat` + untracked file names) without
+ * materializing full patches, untracked file contents, or hygiene scans.
+ */
+export function writeDiffStatFile(
+  cwd,
+  {
+    fromRef = null,
+    toRef = null,
+    outPath,
+    diffExcludes = [],
+  },
+) {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  if (!isGitRepo(cwd)) {
+    fs.writeFileSync(outPath, '# Not a git repository\n', 'utf8');
+    return { chars: 0, stat: '', empty: true, untrackedCount: 0 };
+  }
+  const excludes = normalizeExcludes(diffExcludes);
+  let stat = '';
+  let untrackedFiles = [];
+  if (fromRef && toRef) {
+    stat = (git(cwd, ['diff', '--stat', `${fromRef}..${toRef}`, '--', '.', ...excludes], { allowFail: true }) || '').trim();
+  } else if (fromRef) {
+    stat = (git(cwd, ['diff', '--stat', fromRef, '--', '.', ...excludes], { allowFail: true }) || '').trim();
+    untrackedFiles = collectUntrackedFiles(cwd, excludes);
+  } else {
+    stat = getStatusShort(cwd);
+    untrackedFiles = collectUntrackedFiles(cwd, excludes);
+  }
+  if (untrackedFiles.length > 0) {
+    const untrackedLine = `# Untracked files (${untrackedFiles.length}): ${untrackedFiles.slice(0, 30).join(', ')}${untrackedFiles.length > 30 ? ` ... (+${untrackedFiles.length - 30} more)` : ''}`;
+    stat = stat ? `${stat}\n${untrackedLine}` : untrackedLine;
+  }
+  const shortRef = (ref) => String(ref).slice(0, 12);
+  const rangeLabel =
+    fromRef && toRef
+      ? `${shortRef(fromRef)}..${shortRef(toRef)}`
+      : fromRef
+        ? `${shortRef(fromRef)}..working-tree`
+        : 'working-tree';
+  const content = `# Diff Context\n- Range: ${rangeLabel}\n\n# Diff Stat\n${stat || '(no tracked changes)'}\n`;
+  fs.writeFileSync(outPath, content, 'utf8');
+  return {
+    chars: content.length,
+    stat,
+    empty: !stat,
+    untrackedCount: untrackedFiles.length,
   };
 }
 

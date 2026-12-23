@@ -53,6 +53,7 @@ export async function runStage2RefineMain(ctx) {
     getLiveCasesResolution,
     getLiveReadinessBreakdown,
     getLocalLiveExcludes,
+    getPromptFlags,
     git,
     inspectPlan,
     isDone,
@@ -141,6 +142,7 @@ export async function runStage2RefineMain(ctx) {
             resumedSession: Boolean(reuseRefineSession),
             casesFile: beforeCasesInfo.casesFile?.relPath || null,
             prdEnabled: state.prdEnabled,
+            ...getPromptFlags(),
           }),
           initialSessionId: reuseRefineSession,
           title: `Super-Orch refine-ask #${round}`,
@@ -298,7 +300,7 @@ export async function runStage2RefineMain(ctx) {
           : [];
         const answerExtraExcludes = getCasesExtraExcludes(beforeAnswerPlan);
         const beforeAnswerStatus =
-          typeof git.getStatusShort === 'function'
+          typeof git.getChangedFiles !== 'function' && typeof git.getStatusShort === 'function'
             ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
             : '';
         const beforeAnswerChangedSnapshot = captureChangedPathsSnapshot(git, cwd, beforeAnswerStatus);
@@ -311,6 +313,7 @@ export async function runStage2RefineMain(ctx) {
           prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds, {
             casesFile: beforeAnswerCasesRel,
             prdEnabled: state.prdEnabled,
+            ...getPromptFlags(),
           }),
           schemaName: `refine-answer-r${round}`,
           schemaObj: REFINE_ANSWER_SCHEMA,

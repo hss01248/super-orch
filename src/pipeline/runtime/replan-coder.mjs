@@ -285,6 +285,7 @@ export function createReplanCoderHelpers(ctx) {
     initialPrompt,
     initialTitle,
     forceFreshInitial = false,
+    fallbackSessionId = null,
     rollbackRef = null,
     canSafeRollback = false,
     protectedAiExtras = [],
@@ -330,7 +331,7 @@ export function createReplanCoderHelpers(ctx) {
       stageLabel,
       sessionKey,
       prompt: initialPrompt,
-      initialSessionId: forceFreshInitial ? null : ctx.state.sessions[sessionKey] || null,
+      initialSessionId: forceFreshInitial ? null : ctx.state.sessions[sessionKey] || fallbackSessionId || null,
       title: initialTitle,
     });
 

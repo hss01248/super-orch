@@ -113,6 +113,8 @@ export const CORE_PROMPTS = {
       resumedSession = false,
       casesFile = null,
       prdEnabled = false,
+      liveVerifyEnabled = true,
+      hasLiveTestsDir = true,
     } = {},
   ) {
     const isFollowUp = round > 1;
@@ -131,10 +133,20 @@ export const CORE_PROMPTS = {
     return [
       `Refine Round ${round}/${maxRounds}${resumedSession ? ' (continuing previous refine session)' : ''}.`,
       'Read `.ai/plan.md` and inspect the relevant source files in the repository BEFORE asking anything; cite concrete repository evidence.',
-      'When `## Live Verification Plan` is present and not `none`, read `## Live Verification Plan` AND the independent `Test Cases File`' + (casesFile ? ` (\`${casesFile}\`)` : ' (or `.ai/live-verify-cases.md`)') + ' (including its `## Required Human Inputs` and `## Test Cases`) plus any `Base Suite` files, and cross-check them against the real codebase: routes, accessible labels/text, Android Activity/resource-id, startup/install commands, API/log assertions, whether critical regression scenarios are missing, whether any real account/data could be polluted, and whether Required Human Inputs are complete (missing env keys, device/account/pre-login prerequisites, how they can be supplied via `.ai/live-inputs.local.env`).',
-      'Perform a mandatory reverse reconciliation from `Scope & Files` (and repo evidence) affected surfaces to E2E coverage: every affected surface must have at least one valid E2E case declaring `Surface:` with a compatible `Driver:` (`backend`/`web`: orca-browser or playwright; `desktop`: orca-computer or deskdive; `android`: adb), or an explicit `Surface Exemptions` entry with a concrete non-empty reason. Android paths in Scope (`.java`/`.kt`/`.kts`/`.gradle`/`AndroidManifest.xml`/`res/`) with no android E2E case and no exemption MUST be returned as a blocking `Q<n>` question (`blocking: true`) — do NOT only review the already-written case syntax, and do not weaken or delete surface coverage to simplify.',
-      'When `.live-tests/` exists, audit `Selected Suites`/`Suite Exemptions` against path-hit L2/L3 and core L1 suites (missing valid selection/exemption is blocking), account `dataMode` redlines (`readonly` account with `isolated-write`/`destructive` case is blocking), `Fixtures:` manifest registration, isolated-write `Teardown:` presence, and optional `Promote:`/`Tier:` metadata; never echo credential values.',
-      'Route every issue (including missing surface coverage, incompatible Driver, duplicate E2E IDs, missing Surface metadata, missing Required Human Inputs, and credential leakage) through the unified structured JSON `questions[]` as stable `Q<n>` items with `blocking: true` when it breaks coverage/executability and concrete evidence.',
+      ...(liveVerifyEnabled
+        ? [
+            'When `## Live Verification Plan` is present and not `none`, read `## Live Verification Plan` AND the independent `Test Cases File`' + (casesFile ? ` (\`${casesFile}\`)` : ' (or `.ai/live-verify-cases.md`)') + ' (including its `## Required Human Inputs` and `## Test Cases`) plus any `Base Suite` files, and cross-check them against the real codebase: routes, accessible labels/text, Android Activity/resource-id, startup/install commands, API/log assertions, whether critical regression scenarios are missing, whether any real account/data could be polluted, and whether Required Human Inputs are complete (missing env keys, device/account/pre-login prerequisites, how they can be supplied via `.ai/live-inputs.local.env`).',
+            'Perform a mandatory reverse reconciliation from `Scope & Files` (and repo evidence) affected surfaces to E2E coverage: every affected surface must have at least one valid E2E case declaring `Surface:` with a compatible `Driver:` (`backend`/`web`: orca-browser or playwright; `desktop`: orca-computer or deskdive; `android`: adb), or an explicit `Surface Exemptions` entry with a concrete non-empty reason. Android paths in Scope (`.java`/`.kt`/`.kts`/`.gradle`/`AndroidManifest.xml`/`res/`) with no android E2E case and no exemption MUST be returned as a blocking `Q<n>` question (`blocking: true`) — do NOT only review the already-written case syntax, and do not weaken or delete surface coverage to simplify.',
+            ...(hasLiveTestsDir
+              ? [
+                  'When `.live-tests/` exists, audit `Selected Suites`/`Suite Exemptions` against path-hit L2/L3 and core L1 suites (missing valid selection/exemption is blocking), account `dataMode` redlines (`readonly` account with `isolated-write`/`destructive` case is blocking), `Fixtures:` manifest registration, isolated-write `Teardown:` presence, and optional `Promote:`/`Tier:` metadata; never echo credential values.',
+                ]
+              : []),
+            'Route every issue (including missing surface coverage, incompatible Driver, duplicate E2E IDs, missing Surface metadata, missing Required Human Inputs, and credential leakage) through the unified structured JSON `questions[]` as stable `Q<n>` items with `blocking: true` when it breaks coverage/executability and concrete evidence.',
+          ]
+        : [
+            'Route every issue (including missing verification steps, broken contracts, and credential leakage) through the unified structured JSON `questions[]` as stable `Q<n>` items with `blocking: true` when it breaks correctness/executability and concrete evidence.',
+          ]),
       'Do NOT ask about or echo credentials—flag any suspected credential leakage in the plan or cases file as a blocking question without repeating the secret.',
       focusClause,
       preflightClause,
@@ -155,16 +167,22 @@ export const CORE_PROMPTS = {
       .join(' ');
   },
 
-  neoRefineAnswer(round, maxRounds, { casesFile = null, prdEnabled = false } = {}) {
+  neoRefineAnswer(round, maxRounds, { casesFile = null, prdEnabled = false, liveVerifyEnabled = true, hasLiveTestsDir = true } = {}) {
     const isFinal = round >= maxRounds;
     const casesNote = casesFile ? `\`${casesFile}\`` : '`Test Cases File` (default `.ai/live-verify-cases.md`)';
     return [
       `Plan Alignment Round ${round}/${maxRounds}.`,
       'Read `.ai/plan.md` (especially `## Open Questions (Q&A)`) and inspect ONLY repository files referenced as evidence there; avoid rescanning unrelated files.',
       'Answer every open question inline in `## Open Questions (Q&A)` by its stable ID (e.g. `Q1: [RESOLVED] ...`). Preserve existing `[RESOLVED]` and `[AUTO-DEFAULT]` items and mark newly answered items `[RESOLVED]`.',
-      'Reconcile the plan with your answers: update `## Locked Plan` with the concrete, unambiguous step-by-step implementation checklist (no TODO/TBD placeholders), remove contradictions in `## Approach` / `## Scope & Files` / `## Replan Triggers`, ensure `## Verify Commands` has accurate local verification commands (or explicit `none`), and revise/lock `## Live Verification Plan` AND the independent ' + casesNote + ' so they match the actual codebase and test preconditions.',
-      'When revising/locking `## Live Verification Plan`, update its metadata (`Test Cases File`, multi-driver `Drivers` combination, `Affected Surfaces`, `Surface Exemptions`, and when `.live-tests/` exists `Selected Suites`/`Suite Exemptions`) and synchronously revise the independent cases file: add/complete missed affected-surface E2E cases and compatible `Driver:` metadata (or an explicitly confirmed `Surface Exemptions` with concrete reason), keep `Account:`/`Fixtures:`/`DataMode:`/`Promote:`/`Tier:` metadata valid (respect readonly account DataMode redlines, isolated-write non-empty `Teardown:`, registered `Fixtures:` IDs, execution order L0 Smoke -> L3 Delta -> L2 Branch/L3 Regression -> L1 Core), and complete the machine-readable `## Required Human Inputs` env/manual checklist (selected suite/account `envKeys` are merged automatically). Never delete affected surfaces merely to simplify; coverage must remain at least one valid case per non-exempt affected surface.',
-      'Lock readiness requires `liveCasesReady && liveCoverageReady` in addition to plan readiness: no cases-file path conflict/invalid/reserved path, no missing/unreadable cases file, no duplicate E2E IDs across inline/cases/Base Suite/Selected Suites, no invalid case `Surface:`/`Driver:` or credential-leak findings, no account `dataMode` redline violation or unregistered `Fixtures:` reference, no missing required `Selected Suites` (or valid `Suite Exemptions`), and every affected surface covered or explicitly exempted.',
+      liveVerifyEnabled
+        ? 'Reconcile the plan with your answers: update `## Locked Plan` with the concrete, unambiguous step-by-step implementation checklist (no TODO/TBD placeholders), remove contradictions in `## Approach` / `## Scope & Files` / `## Replan Triggers`, ensure `## Verify Commands` has accurate local verification commands (or explicit `none`), and revise/lock `## Live Verification Plan` AND the independent ' + casesNote + ' so they match the actual codebase and test preconditions.'
+        : 'Reconcile the plan with your answers: update `## Locked Plan` with the concrete, unambiguous step-by-step implementation checklist (no TODO/TBD placeholders), remove contradictions in `## Approach` / `## Scope & Files` / `## Replan Triggers`, and ensure `## Verify Commands` has accurate local verification commands (or explicit `none`).',
+      ...(liveVerifyEnabled
+        ? [
+            'When revising/locking `## Live Verification Plan`, update its metadata (`Test Cases File`, multi-driver `Drivers` combination, `Affected Surfaces`, `Surface Exemptions`' + (hasLiveTestsDir ? ', and when `.live-tests/` exists `Selected Suites`/`Suite Exemptions`' : '') + ') and synchronously revise the independent cases file: add/complete missed affected-surface E2E cases and compatible `Driver:` metadata (or an explicitly confirmed `Surface Exemptions` with concrete reason)' + (hasLiveTestsDir ? ', keep `Account:`/`Fixtures:`/`DataMode:`/`Promote:`/`Tier:` metadata valid (respect readonly account DataMode redlines, isolated-write non-empty `Teardown:`, registered `Fixtures:` IDs, execution order L0 Smoke -> L3 Delta -> L2 Branch/L3 Regression -> L1 Core)' : '') + ', and complete the machine-readable `## Required Human Inputs` env/manual checklist' + (hasLiveTestsDir ? ' (selected suite/account `envKeys` are merged automatically)' : '') + '. Never delete affected surfaces merely to simplify; coverage must remain at least one valid case per non-exempt affected surface.',
+            'Lock readiness requires `liveCasesReady && liveCoverageReady` in addition to plan readiness: no cases-file path conflict/invalid/reserved path, no missing/unreadable cases file, no duplicate E2E IDs across inline/cases/Base Suite' + (hasLiveTestsDir ? '/Selected Suites' : '') + ', no invalid case `Surface:`/`Driver:` or credential-leak findings' + (hasLiveTestsDir ? ', no account `dataMode` redline violation or unregistered `Fixtures:` reference, no missing required `Selected Suites` (or valid `Suite Exemptions`)' : '') + ', and every affected surface covered or explicitly exempted.',
+          ]
+        : []),
       'If any blocking ambiguity remains, keep it `[OPEN]` and set `locked: false` with an accurate `open_count`. Only set `locked: true` when `open_count` is 0, no `[OPEN]` items remain, `## Locked Plan` is concrete, `## Verify Commands` is ready, and `## Live Verification Plan` (with the independent cases file, Required Human Inputs and coverage matrix) is ready (or explicitly `none`).',
       'If an unresolved blocking question requires an explicit human product/business/credential/test-account/environment/redline decision (cannot be resolved from the codebase), keep it `[OPEN]`, set `locked: false`, and set `needs_human: true`. Otherwise set `needs_human: false`.',
       isFinal
@@ -176,8 +194,12 @@ export const CORE_PROMPTS = {
           ]
         : []),
       prdEnabled
-        ? 'Do NOT modify business source code—only update `.ai/plan.md`, the independent live cases file, and (when needed) `.ai/prd.md`.'
-        : 'Do NOT modify business source code—only update `.ai/plan.md` and the independent live cases file.',
+        ? liveVerifyEnabled
+          ? 'Do NOT modify business source code—only update `.ai/plan.md`, the independent live cases file, and (when needed) `.ai/prd.md`.'
+          : 'Do NOT modify business source code—only update `.ai/plan.md` and (when needed) `.ai/prd.md`.'
+        : liveVerifyEnabled
+          ? 'Do NOT modify business source code—only update `.ai/plan.md` and the independent live cases file.'
+          : 'Do NOT modify business source code—only update `.ai/plan.md`.',
     ].join(' ');
   },
 
@@ -253,6 +275,7 @@ export const CORE_PROMPTS = {
       'Read `.ai/verify-error.log` and `.ai/plan.md`, diagnose the root cause, and fix the code so verification passes.',
       ...(steeringContext ? [steeringContext] : []),
       'Do not weaken tests or bypass checks unless the plan explicitly says to.',
+      'Run ONLY the failed check or targeted tests for the files you changed; do NOT re-run the full `## Verify Commands` suite yourself—the harness re-runs it automatically right after your turn.',
       'If the failure proves an assumption in `.ai/plan.md` is invalid, write the concrete root cause to `.ai/blocker.md` and put `NEED_REPLAN` on its own line instead of hacking around it. When fixed normally, do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
@@ -338,12 +361,16 @@ export const CORE_PROMPTS = {
     prdEnabled = false,
     steeringNotes = [],
     activeSteering = null,
+    liveVerifyEnabled = true,
+    hasLiveTestsDir = true,
   } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the `Test Cases File` (default `.ai/live-verify-cases.md`)';
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'You are starting a FRESH independent code self-review session.',
-      'Read `.ai/plan.md` (especially `## Locked Plan`, `## Live Verification Plan`, and `## Verify Commands`), `.ai/self.diff`, and the independent live cases file ' + casesNote + ' (when Live Verification Plan is enabled).',
+      liveVerifyEnabled
+        ? 'Read `.ai/plan.md` (especially `## Locked Plan`, `## Live Verification Plan`, and `## Verify Commands`), `.ai/self.diff`, and the independent live cases file ' + casesNote + ' (when Live Verification Plan is enabled).'
+        : 'Read `.ai/plan.md` (especially `## Locked Plan` and `## Verify Commands`) and `.ai/self.diff`.',
       ...(steeringContext ? [steeringContext] : []),
       'Critically inspect the diff for bugs, missed plan requirements, edge cases, resource leaks, type errors, or formatting regressions.',
       ...(prdEnabled
@@ -351,51 +378,73 @@ export const CORE_PROMPTS = {
             'Requirement compliance audit: compare the implementation in `.ai/self.diff` against `.ai/prd.md`—verify core business logic/rules, interaction state feedback, and business boundary handling match the PRD; record any deviation in `.ai/self-review.md` as a Finding with `path:line`, `[blocking]`/`[recommended]`, and suggested fix. Do NOT edit `.ai/prd.md` (protected read-only business source).',
           ]
         : []),
-      'Live verification drift check (when a Live Verification Plan exists): compare the actual `.ai/self.diff` affected surfaces against `Affected Surfaces` (including any Android/Web/Desktop files added outside the plan), check every new/modified route, Android Activity, UI label/control, assertion, and data precondition has a matching E2E case, check existing E2E Steps/Assertions are not stale after implementation changes, and check `Required Human Inputs` are still accurate. When `.live-tests/` exists, also verify L0-L3 suite selection (`Selected Suites`/`Suite Exemptions`), `Account:`/`DataMode:` redlines, `Fixtures:` manifest registration, and `Promote:`/`Tier:` annotations remain valid. Report cases-file drift/cases file findings in `.ai/self-review.md` with stable ID, `path:line`, `[blocking]`/`[recommended]`, and suggested fix; do NOT edit the cases file itself.',
+      ...(liveVerifyEnabled
+        ? [
+            'Live verification drift check (when a Live Verification Plan exists): compare the actual `.ai/self.diff` affected surfaces against `Affected Surfaces` (including any Android/Web/Desktop files added outside the plan), check every new/modified route, Android Activity, UI label/control, assertion, and data precondition has a matching E2E case, check existing E2E Steps/Assertions are not stale after implementation changes, and check `Required Human Inputs` are still accurate.' +
+              (hasLiveTestsDir
+                ? ' When `.live-tests/` exists, also verify L0-L3 suite selection (`Selected Suites`/`Suite Exemptions`), `Account:`/`DataMode:` redlines, `Fixtures:` manifest registration, and `Promote:`/`Tier:` annotations remain valid.'
+                : '') +
+              ' Report cases-file drift/cases file findings in `.ai/self-review.md` with stable ID, `path:line`, `[blocking]`/`[recommended]`, and suggested fix; do NOT edit the cases file itself.',
+          ]
+        : []),
       'Directly fix any real defects you find in the codebase. Do not make cosmetic churn if code is already correct. Run ONLY targeted checks for files you actually edited (do NOT run the full `## Verify Commands` suite before or after editing—the harness runs it automatically once right after your turn when code changed).',
       'Write a concise `.ai/self-review.md` with sections `## Findings` (each with `path:line` and severity), `## Fixes Applied` (what changed and why), and `## Not Changed (Rationale)` (suspicious findings intentionally left as-is).',
-      `Do NOT edit \`.ai/plan.md\`, the independent live cases file, \`.ai/review-*.md\`, or \`.ai/self.diff\`—they are protected harness inputs.${prdEnabled ? ' `.ai/prd.md` is also protected and must not be edited.' : ''}`,
+      `Do NOT edit \`.ai/plan.md\`${liveVerifyEnabled ? ', the independent live cases file' : ''}, \`.ai/review-*.md\`, or \`.ai/self.diff\`—they are protected harness inputs.${prdEnabled ? ' `.ai/prd.md` is also protected and must not be edited.' : ''}`,
     ].join(' ');
   },
 
-  neoAudit({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null } = {}) {
-    return PROMPTS.neoAudit1({ casesFile, prdEnabled, steeringNotes, activeSteering });
+  neoAudit({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true, hasLiveTestsDir = true } = {}) {
+    return PROMPTS.neoAudit1({ casesFile, prdEnabled, steeringNotes, activeSteering, liveVerifyEnabled, hasLiveTestsDir });
   },
 
-  neoAudit1({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null } = {}) {
+  neoAudit1({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true, hasLiveTestsDir = true } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the `Test Cases File` (default `.ai/live-verify-cases.md`)';
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Perform Audit 1 (deep engineering review) of the implementation.',
-      'Read `.ai/plan.md`, `.ai/review-1.diff`, and `.ai/self-review.md` if present (especially `## Not Changed (Rationale)` for deferred risks; inspect surrounding repo files if needed for context). When a Live Verification Plan exists, also read the independent live cases file ' + casesNote + ' (including `## Required Human Inputs` and `## Test Cases`).',
+      'Read `.ai/plan.md`, `.ai/review-1.diff`, and `.ai/self-review.md` if present (especially `## Not Changed (Rationale)` for deferred risks; inspect surrounding repo files if needed for context).' +
+        (liveVerifyEnabled ? ' When a Live Verification Plan exists, also read the independent live cases file ' + casesNote + ' (including `## Required Human Inputs` and `## Test Cases`).' : ''),
       ...(steeringContext ? [steeringContext] : []),
-      'Review the `# Diff Context` header carefully for pre-audit facts (Verify status, Scope Drift, Live verification coverage summary/surface drift, Dirty Start warnings, added-line hygiene hints). If the diff contains a `[TRUNCATED]` marker or file-level truncation notice, use the preserved stat plus `git diff` / direct file reads to inspect omitted changes before deciding.',
+      'Review the `# Diff Context` header carefully for pre-audit facts (Verify status, Scope Drift' + (liveVerifyEnabled ? ', Live verification coverage summary/surface drift' : '') + ', Dirty Start warnings, added-line hygiene hints). If the diff contains a `[TRUNCATED]` marker or file-level truncation notice, use the preserved stat plus `git diff` / direct file reads to inspect omitted changes before deciding.',
       'Check correctness against `## Locked Plan`, logic bugs, concurrency/lifecycle/memory issues, security, edge cases, and meaningful optimizations.',
       ...(prdEnabled
         ? [
             'Requirement compliance audit: read `.ai/prd.md` and verify the implementation against its core business logic/rules, interaction state feedback, UI expectations, and business boundaries; record every deviation as a Finding in `.ai/review-1.md` with stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete suggested fix. Do NOT edit `.ai/prd.md`.',
           ]
         : []),
-      'Audit the live cases file against the actual diff: (1) `Affected Surfaces` matches all surfaces actually changed by the diff (flag plan-outside Android/Web/Desktop changes); (2) every new/modified route, Activity, control label, assertion, or data precondition has a corresponding E2E case; (3) existing E2E steps/assertions are not stale; (4) `Required Human Inputs` remain accurate; (5) when `.live-tests/` exists, `Selected Suites`/`Suite Exemptions` cover scope-matched L1/L2/L3 suites, `Account:`/`DataMode:` redlines hold, `Fixtures:` are registered, isolated-write cases have Teardown, and `Promote:`/`Tier:` metadata is consistent; (6) every issue is a finding with a stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete suggested fix in `.ai/review-1.md`. Do NOT edit the cases file.',
+      ...(liveVerifyEnabled
+        ? [
+            'Audit the live cases file against the actual diff: (1) `Affected Surfaces` matches all surfaces actually changed by the diff (flag plan-outside Android/Web/Desktop changes); (2) every new/modified route, Activity, control label, assertion, or data precondition has a corresponding E2E case; (3) existing E2E steps/assertions are not stale; (4) `Required Human Inputs` remain accurate; ' +
+              (hasLiveTestsDir
+                ? '(5) when `.live-tests/` exists, `Selected Suites`/`Suite Exemptions` cover scope-matched L1/L2/L3 suites, `Account:`/`DataMode:` redlines hold, `Fixtures:` are registered, isolated-write cases have Teardown, and `Promote:`/`Tier:` metadata is consistent; (6) '
+                : '(5) ') +
+              'every issue is a finding with a stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete suggested fix in `.ai/review-1.md`. Do NOT edit the cases file.',
+          ]
+        : []),
       'Write your structured findings to `.ai/review-1.md` grouped into `## Blocking Issues`, `## Recommended Improvements`, and `## Verdict`. Every finding MUST have a stable ID (`B1`, `B2`... for blocking; `R1`, `R2`... for recommended), a severity tag `[blocking]` or `[recommended]`, a `path:line` location, observed vs expected behavior/impact, and a concrete suggested fix.',
       'JSON verdict counts MUST match `.ai/review-1.md`: `blocking_count` = number of Blocking Issues entries; `action_items_count` = total entries in Blocking Issues + Recommended Improvements (0 when none); `key_issues` = up to 6 concise ID + `path:line`-tagged bullets; `summary` = 1-2 sentences. `verdict` = `APPROVE` ONLY when `blocking_count` is 0 and no further Neo review is needed; otherwise `RE_REVIEW`.',
       'Set `needs_human: true` ONLY when a blocking item requires an explicit human product/business/credential decision that cannot be resolved from the repository (explain it in `.ai/review-1.md`); otherwise set `needs_human: false`.',
-      'Do NOT edit business source code or protected `.ai` inputs including the cases file—only write `.ai/review-1.md`.',
+      `Do NOT edit business source code or protected \`.ai\` inputs${liveVerifyEnabled ? ' including the cases file' : ''}—only write \`.ai/review-1.md\`.`,
       'Finish with a JSON object matching the schema: `{verdict, blocking_count, action_items_count, needs_human, summary, key_issues}`.',
     ].join(' ');
   },
 
-  coderFixAudit1({ casesFile = null, steeringNotes = [], activeSteering = null } = {}) {
+  coderFixAudit1({ casesFile = null, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
-      'Read `.ai/review-1.md`, `.ai/plan.md`, and `.ai/review-1.diff` (inspect repo source files as needed). If the review explicitly requests a cases-file update, also read ' + casesNote + '.',
+      'Read `.ai/review-1.md`, `.ai/plan.md`, and `.ai/review-1.diff` (inspect repo source files as needed).' +
+        (liveVerifyEnabled ? ' If the review explicitly requests a cases-file update, also read ' + casesNote + '.' : ''),
       ...(steeringContext ? [steeringContext] : []),
       'Fix all Blocking Issues (`B*`) and worthwhile Recommended Improvements (`R*`) listed in `.ai/review-1.md`.',
-      'Only when `.ai/review-1.md` explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + ', do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-1-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
+      ...(liveVerifyEnabled
+        ? [
+            'Only when `.ai/review-1.md` explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + ', do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-1-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
+          ]
+        : []),
       'Keep changes minimal, clean, and consistent with existing code style. Run ONLY targeted checks for the items you changed; do NOT run the full `## Verify Commands` suite yourself—the harness runs it once right after your turn.',
       'Do NOT edit `.ai/review-1.md`, `.ai/review-1.diff`, or `.ai/plan.md`; they are protected harness inputs.',
-      'Write `.ai/fix-1-response.md` listing every review item by its stable ID as `- [fixed|not_fixed|conflict] B1 — <files changed / reason>` so Audit 2 can verify your work (include a `cases-updated` item when the cases file was legitimately updated).',
+      `Write \`.ai/fix-1-response.md\` listing every review item by its stable ID as \`- [fixed|not_fixed|conflict] B1 — <files changed / reason>\` so Audit 2 can verify your work${liveVerifyEnabled ? ' (include a `cases-updated` item when the cases file was legitimately updated)' : ''}.`,
       'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
@@ -409,6 +458,8 @@ export const CORE_PROMPTS = {
     prdEnabled = false,
     steeringNotes = [],
     activeSteering = null,
+    liveVerifyEnabled = true,
+    hasLiveTestsDir = true,
   } = {}) {
     const label = isFinalRound ? `Audit ${round} (incremental final review)` : `Audit ${round} (incremental review)`;
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
@@ -422,29 +473,41 @@ export const CORE_PROMPTS = {
             'Requirement compliance audit: while verifying fixes and remaining issues, compare the diff against `.ai/prd.md` core business logic/rules, interaction/UI expectations, and business acceptance criteria; report any deviation as a remaining issue with stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete fix. Do NOT edit `.ai/prd.md`.',
           ]
         : []),
-      `When a Live Verification Plan exists, also read ${casesNote} and any updated cases-file claim in \`${prevResponseFile}\`; check Affected Surfaces against actual diff surfaces (including Android/Web/Desktop files added outside the plan), that new/modified routes/Activities/controls/assertions/data preconditions have matching E2E cases, existing E2E steps/assertions are not stale, and \`Required Human Inputs\` remain accurate. When \`.live-tests/\` exists, verify \`Selected Suites\`/\`Suite Exemptions\` coverage, \`Account:\`/\`DataMode:\` redlines, \`Fixtures:\` registration, isolated-write Teardown, and \`Promote:\`/\`Tier:\` annotations. Report drift as findings with stable ID, \`path:line\`, \`[blocking]\`/\`[recommended]\`, and suggested fix; do NOT edit the cases file.`,
+      ...(liveVerifyEnabled
+        ? [
+            `When a Live Verification Plan exists, also read ${casesNote} and any updated cases-file claim in \`${prevResponseFile}\`; check Affected Surfaces against actual diff surfaces (including Android/Web/Desktop files added outside the plan), that new/modified routes/Activities/controls/assertions/data preconditions have matching E2E cases, existing E2E steps/assertions are not stale, and \`Required Human Inputs\` remain accurate.` +
+              (hasLiveTestsDir
+                ? ' When `.live-tests/` exists, verify `Selected Suites`/`Suite Exemptions` coverage, `Account:`/`DataMode:` redlines, `Fixtures:` registration, isolated-write Teardown, and `Promote:`/`Tier:` annotations.'
+                : '') +
+              ' Report drift as findings with stable ID, `path:line`, `[blocking]`/`[recommended]`, and suggested fix; do NOT edit the cases file.',
+          ]
+        : []),
       'The diff file header states the actual range, pre-audit notes, and any missing response IDs. If it says the diff is a full diff (not incremental) or contains a `[TRUNCATED]` marker, inspect omitted/all changed files directly via `git diff` / file reads before deciding.',
-      `Verify that every blocking issue ID from Audit ${round - 1} (and every \`[fixed]\` claim in \`${prevResponseFile}\`) is properly fixed without introducing regressions. If \`${prevResponseFile}\` claims \`cases-updated\`, verify the cases file change is consistent and still covers all affected surfaces.`,
+      `Verify that every blocking issue ID from Audit ${round - 1} (and every \`[fixed]\` claim in \`${prevResponseFile}\`) is properly fixed without introducing regressions.${liveVerifyEnabled ? ` If \`${prevResponseFile}\` claims \`cases-updated\`, verify the cases file change is consistent and still covers all affected surfaces.` : ''}`,
       `Write your findings to \`.ai/review-${round}.md\` with sections \`## Verification of Audit ${round - 1} Fixes\`, \`## Remaining Issues\`, and \`## Verdict\`. Every remaining issue MUST have a stable ID (\`B${round}-1\`, \`R${round}-1\`...), \`[blocking]\` or \`[recommended]\`, a \`path:line\` location, observed vs expected behavior/impact, and a concrete fix.`,
       `JSON verdict counts MUST match \`.ai/review-${round}.md\`: \`blocking_count\` = remaining \`[blocking]\` entries in \`## Remaining Issues\`; \`action_items_count\` = total remaining entries in \`## Remaining Issues\` (0 if none); \`key_issues\` = up to 6 concise ID + \`path:line\`-tagged bullets; \`summary\` = 1-2 sentences. Use \`APPROVE\` ONLY when \`blocking_count\` is 0 and no actionable issue remains; otherwise \`RE_REVIEW\`.`,
       'Set `needs_human: true` ONLY when a remaining issue requires an explicit human product/business/credential decision that cannot be resolved from repository evidence; otherwise set `needs_human: false`.',
-      `Do NOT edit business source code or protected \`.ai\` inputs including the cases file—only write \`.ai/review-${round}.md\`.`,
+      `Do NOT edit business source code or protected \`.ai\` inputs${liveVerifyEnabled ? ' including the cases file' : ''}—only write \`.ai/review-${round}.md\`.`,
       'Finish with a JSON object matching the schema: `{verdict, blocking_count, action_items_count, needs_human, summary, key_issues}`.',
     ].join(' ');
   },
 
-  coderFixAudit2({ round = 2, casesFile = null, steeringNotes = [], activeSteering = null } = {}) {
+  coderFixAudit2({ round = 2, casesFile = null, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true } = {}) {
     const prevReviews = Array.from({ length: round }, (_, idx) => `.ai/review-${idx + 1}.md`).join(', ');
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
-      `Read \`.ai/review-${round}.md\`${round > 1 ? `, \`.ai/review-${round - 1}.md\`` : ''}, and \`.ai/plan.md\`.`,
+      `Read \`.ai/review-${round}.md\` and \`.ai/plan.md\` (only open earlier review files if a finding explicitly references an unresolved prior ID).`,
       'Apply only the remaining fixes requested there, prioritizing `[blocking]` items.',
       ...(steeringContext ? [steeringContext] : []),
-      'Only when the corresponding review file explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + '; do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-' + round + '-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
+      ...(liveVerifyEnabled
+        ? [
+            'Only when the corresponding review file explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + '; do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-' + round + '-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
+          ]
+        : []),
       'Keep changes surgical and run ONLY targeted checks for the items you changed; do NOT run the full `## Verify Commands` suite yourself—the harness runs it once right after your turn.',
       `Do NOT edit ${prevReviews}, \`.ai/review-${round}.diff\`, or \`.ai/plan.md\`; they are protected harness inputs.`,
-      `Write \`.ai/fix-${round}-response.md\` listing each requested item by its stable ID as \`- [fixed|not_fixed|conflict] <ID> — <files changed / reason>\` (include a \`cases-updated\` item if the cases file was legitimately updated).`,
+      `Write \`.ai/fix-${round}-response.md\` listing each requested item by its stable ID as \`- [fixed|not_fixed|conflict] <ID> — <files changed / reason>\`${liveVerifyEnabled ? ' (include a `cases-updated` item if the cases file was legitimately updated)' : ''}.`,
       'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
@@ -456,6 +519,9 @@ export const CORE_PROMPTS = {
     prdEnabled = false,
     steeringNotes = [],
     activeSteering = null,
+    liveVerifyEnabled = true,
+    hasLiveTestsDir = true,
+    reusedSyncPrdSession = false,
   } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
@@ -494,7 +560,9 @@ export const CORE_PROMPTS = {
     })();
     return [
       'Write a clean, human-readable development report in Simplified Chinese to `.ai/report.md`.',
-      'Read `.ai/plan.md`, `.ai/summary.md`, `.ai/final-stat.txt`, ' + casesNote + ', and any existing `.ai/self-review.md` / `.ai/fix-*-response.md` / `.ai/review-*.md` / `.ai/replan-handoff.md` / `.ai/e2e-report.md` / `.ai/live-fix-response.md` / `.ai/review-post-live.md` / `.ai/fix-post-live-response.md`.',
+      reusedSyncPrdSession
+        ? 'Reuse the repository/plan/PRD context already loaded in this session, and read `.ai/summary.md`, `.ai/final-stat.txt`, and any existing `.ai/self-review.md` / `.ai/fix-*-response.md` / `.ai/review-*.md` / `.ai/replan-handoff.md`' + (liveVerifyEnabled ? ' / `.ai/e2e-report.md` / `.ai/live-fix-response.md` / `.ai/review-post-live.md` / `.ai/fix-post-live-response.md`' : '') + ' as needed.'
+        : 'Read `.ai/plan.md`, `.ai/summary.md`, `.ai/final-stat.txt`' + (liveVerifyEnabled ? ', ' + casesNote : '') + ', and any existing `.ai/self-review.md` / `.ai/fix-*-response.md` / `.ai/review-*.md` / `.ai/replan-handoff.md`' + (liveVerifyEnabled ? ' / `.ai/e2e-report.md` / `.ai/live-fix-response.md` / `.ai/review-post-live.md` / `.ai/fix-post-live-response.md`' : '') + '.',
       ...(prdEnabled
         ? [
             'Product documentation reference: read `.ai/prd.md` and summarize requirement compliance under `## 4. 验证与审计结论` (implemented behavior vs PRD business rules and acceptance criteria). Do not add your own PRD link line or duplicate `.ai/prd.md` content; the harness will prepend the published PRD link at the top of the report. `.ai/prd.md` is strictly read-only.',
@@ -502,7 +570,13 @@ export const CORE_PROMPTS = {
         : []),
       'Distill ONLY final outcomes and decisions—omit intermediate Q&A chatter and already-resolved draft noise (if `## Replan Log` exists, summarize key pivots under `## 2. 关键设计决策`).',
       'If `.ai/summary.md` reports a `Review Unresolved Warning` (final audit still `RE_REVIEW` after final fixes, not re-audited), explicitly call it out under `## 5. 已知限制与后续待办`.',
-      'Under `## 4. 验证与审计结论`, summarize the sanitized Stage 7 Live Verification outcome (affected surfaces/cases coverage, driver/account DataMode compliance, drivers used, pass rate/case counts, live_fix rounds/triage decisions, post-live incremental audit and fix_post_live conclusion, including skipped when not applicable) alongside static verification and audit results. Also mention the independent cases file path, L0-L3 suite selection tiers, and pre-implement input gate status (key names/status only). Include a distinct “测试资产沉淀清单” paragraph listing promoted cases (tier/id/target `.live-tests/` file), core additions requiring human `git diff` review, promoted/routed-local/deduped fixtures, skipped secret/duplicate counts, and remind that promoted changes remain uncommitted in the working tree for human review. NEVER include credentials, private data, raw screenshots, or secret values—only sanitized conclusions and artifact paths; never copy values from `.ai/live-inputs.local.env` or `.live-tests/local/`.',
+      liveVerifyEnabled
+        ? 'Under `## 4. 验证与审计结论`, summarize the sanitized Stage 7 Live Verification outcome (affected surfaces/cases coverage, driver/account DataMode compliance, drivers used, pass rate/case counts, live_fix rounds/triage decisions, post-live incremental audit and fix_post_live conclusion, including skipped when not applicable) alongside static verification and audit results.' +
+          (hasLiveTestsDir
+            ? ' Also mention the independent cases file path, L0-L3 suite selection tiers, and pre-implement input gate status (key names/status only). Include a distinct “测试资产沉淀清单” paragraph listing promoted cases (tier/id/target `.live-tests/` file), core additions requiring human `git diff` review, promoted/routed-local/deduped fixtures, skipped secret/duplicate counts, and remind that promoted changes remain uncommitted in the working tree for human review.'
+            : ' Also mention the independent cases file path and pre-implement input gate status (key names/status only).') +
+          ' NEVER include credentials, private data, raw screenshots, or secret values—only sanitized conclusions and artifact paths; never copy values from `.ai/live-inputs.local.env` or `.live-tests/local/`.'
+        : 'Under `## 4. 验证与审计结论`, summarize static verification and audit results clearly (note that Live Verification was skipped/disabled if relevant). NEVER include credentials, private data, or secret values—only sanitized conclusions and artifact paths.',
       ...(promotionContext ? [promotionContext] : []),
       ...(steeringContext
         ? [
@@ -512,7 +586,7 @@ export const CORE_PROMPTS = {
         : []),
       'Use these exact 5 headings:',
       '`## 1. 背景与目标`, `## 2. 关键设计决策`, `## 3. 代码改动清单`, `## 4. 验证与审计结论`, `## 5. 已知限制与后续待办`.',
-      'STRICTLY READ-ONLY for business source code and protected `.ai`/`.live-tests/` inputs including the independent cases file—only write `.ai/report.md`.',
+      `STRICTLY READ-ONLY for business source code and protected \`.ai\`${hasLiveTestsDir ? '/`.live-tests/`' : ''} inputs${liveVerifyEnabled ? ' including the independent cases file' : ''}—only write \`.ai/report.md\`.`,
     ].join(' ');
   },
 };

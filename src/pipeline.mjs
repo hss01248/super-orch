@@ -252,7 +252,57 @@ export async function runPipeline({
       // best-effort redaction initialization
     }
   };
-  const inspectPlan = (planText, extra = {}) => inspectLiveVerificationPlan(planText ?? '', { cwd, config, ...extra });
+  let cachedPlanKey = null;
+  let cachedPlanInfo = null;
+  const liveTestsDirRel = config?.liveTestsDir || '.live-tests';
+  const hasLiveTestsDir = () => {
+    try {
+      return fs.existsSync(path.resolve(cwd, liveTestsDirRel));
+    } catch {
+      return false;
+    }
+  };
+  const safeStatSig = (targetPath) => {
+    try {
+      const st = fs.statSync(targetPath);
+      return `${st.size}:${st.mtimeMs}`;
+    } catch {
+      return 'missing';
+    }
+  };
+  const inspectPlan = (planText, extra = {}) => {
+    const text = planText ?? '';
+    const hasExtra = extra && Object.keys(extra).length > 0;
+    if (hasExtra) {
+      return inspectLiveVerificationPlan(text, { cwd, config, ...extra });
+    }
+    const casesHintMatch = text.match(/Test\s+Cases\s+File\s*:\s*`?([^\r\n`]+)`?/i);
+    const casesHint = casesHintMatch ? casesHintMatch[1].trim() : config?.liveCasesFile || '.ai/live-verify-cases.md';
+    const casesAbs = path.isAbsolute(casesHint) ? casesHint : path.resolve(cwd, casesHint);
+    const liveRoot = path.resolve(cwd, liveTestsDirRel);
+    const key = [
+      text.length,
+      text,
+      safeStatSig(casesAbs),
+      safeStatSig(liveRoot),
+      safeStatSig(path.join(liveRoot, 'config.json')),
+      safeStatSig(path.join(liveRoot, 'accounts.json')),
+      safeStatSig(path.join(liveRoot, 'fixtures', 'manifest.json')),
+      safeStatSig(path.join(liveRoot, 'suites', 'smoke.md')),
+      safeStatSig(path.join(liveRoot, 'suites', 'core-flows.md')),
+    ].join('\0');
+    if (cachedPlanKey === key && cachedPlanInfo) {
+      return cachedPlanInfo;
+    }
+    const info = inspectLiveVerificationPlan(text, { cwd, config });
+    cachedPlanKey = key;
+    cachedPlanInfo = info;
+    return info;
+  };
+  const getPromptFlags = () => ({
+    liveVerifyEnabled: liveVerifyPlanEnabled(),
+    hasLiveTestsDir: hasLiveTestsDir(),
+  });
   const getLiveCasesResolution = (planText = getPlanText()) => {
     const info = inspectPlan(planText);
     const casesFile =
@@ -264,7 +314,6 @@ export async function runPipeline({
       });
     return { info, casesFile };
   };
-  const liveTestsDirRel = config?.liveTestsDir || '.live-tests';
   const getLocalLiveExcludes = () => [`${liveTestsDirRel}/local`];
   const getCasesExtraExcludes = (planText = getPlanText()) => {
     const extra = [];
@@ -368,7 +417,7 @@ export async function runPipeline({
     inspectPlan, getLiveCasesResolution, liveTestsDirRel,
     getLocalLiveExcludes, getCasesExtraExcludes, getProtectedRollbackExcludes,
     getDiffExcludes, getLiveCasesProtectionEntries, getLiveAssetsProtectionEntries,
-    getLiveTestsReportProtectionEntries, liveVerifyPlanEnabled, stageTag,
+    getLiveTestsReportProtectionEntries, liveVerifyPlanEnabled, hasLiveTestsDir, getPromptFlags, stageTag,
     clearStaleLiveVerifyBlocker,
     getCurrentRedactionValues: () => currentRedactionValues,
     get state() { return state; },

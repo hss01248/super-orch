@@ -51,6 +51,7 @@ export async function runFinalize(ctx) {
     getLiveTestsReportProtectionEntries,
     getLocalLiveExcludes,
     getPlanText,
+    getPromptFlags,
     getVerifyInfo,
     git,
     isDone,
@@ -83,13 +84,22 @@ export async function runFinalize(ctx) {
       ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
       : '';
     const finalStatPath = path.join(cwd, '.ai', 'final-stat.txt');
-    git.writeDiffFile(cwd, {
-      fromRef: state.baseCommit,
-      toRef: null,
-      outPath: finalStatPath,
-      maxChars: 24_000,
-      diffExcludes: getDiffExcludes(getPlanText()),
-    });
+    if (typeof git.writeDiffStatFile === 'function') {
+      git.writeDiffStatFile(cwd, {
+        fromRef: state.baseCommit,
+        toRef: null,
+        outPath: finalStatPath,
+        diffExcludes: getDiffExcludes(getPlanText()),
+      });
+    } else {
+      git.writeDiffFile(cwd, {
+        fromRef: state.baseCommit,
+        toRef: null,
+        outPath: finalStatPath,
+        maxChars: 24_000,
+        diffExcludes: getDiffExcludes(getPlanText()),
+      });
+    }
 
     state.finishedAt = new Date().toISOString();
     ensureRedactionValuesInitialized();
@@ -122,6 +132,14 @@ export async function runFinalize(ctx) {
           typeof git.getWorkingTreeFingerprint === 'function'
             ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: reportFingerprintExcludes })
             : null;
+        const syncPrdStep = state.steps.sync_prd;
+        const reusableSyncSessionId =
+          syncPrdStep &&
+          syncPrdStep.sessionId &&
+          !syncPrdStep.skippedReason &&
+          !syncPrdStep.fallback
+            ? syncPrdStep.sessionId
+            : null;
         const res = await callOpencode({
           stageLabel: 'report',
           prompt: PROMPTS.coderGenerateReport({
@@ -131,8 +149,10 @@ export async function runFinalize(ctx) {
             prdEnabled: state.prdEnabled,
             steeringNotes: state.steeringNotes,
             activeSteering: state.activeSteering,
+            reusedSyncPrdSession: Boolean(reusableSyncSessionId),
+            ...getPromptFlags(),
           }),
-          initialSessionId: null,
+          initialSessionId: reusableSyncSessionId,
           title: 'Super-Orch report',
           timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
         });

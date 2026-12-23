@@ -72,14 +72,25 @@ export function hasWorkingChanges(cwd, { extraExcludes = [] } = {}) {
   return getStatusShort(cwd, { extraExcludes }).length > 0;
 }
 
+export const FINGERPRINT_FULL_HASH_LIMIT = 256 * 1024;
+const FINGERPRINT_SAMPLE_BYTES = 4096;
+
 /**
  * Content-sensitive fingerprint of repository state and business workspace changes (excluding .ai/).
  * Covers HEAD commit, staged/unstaged diffs, status entries, and untracked file contents so
  * read-only / plan-refine turns cannot slip edits through `git add` or `git commit`.
+ * Large untracked files (>256 KB) hash size + mtimeMs + head/tail samples to avoid stalling on logs/binaries.
  */
 export function getWorkingTreeFingerprint(cwd, { extraExcludes = [] } = {}) {
-  if (!isGitRepo(cwd)) return null;
-  const head = getHeadCommit(cwd) || '<no-head>';
+  const headRaw = git(cwd, ['rev-parse', '--verify', 'HEAD'], { allowFail: true });
+  const inRepo =
+    headRaw !== null ||
+    (() => {
+      const flag = git(cwd, ['rev-parse', '--is-inside-work-tree'], { allowFail: true });
+      return flag !== null && flag.trim() === 'true';
+    })();
+  if (!inRepo) return null;
+  const head = headRaw ? headRaw.trim() : '<no-head>';
   const pathspec = statusPathspec(extraExcludes);
   const status = git(cwd, ['status', '--porcelain', '--', ...pathspec], { allowFail: true }) || '';
   const diff =
@@ -101,8 +112,27 @@ export function getWorkingTreeFingerprint(cwd, { extraExcludes = [] } = {}) {
     .update(`diff:${diff}`);
   for (const rel of untracked) {
     hash.update(`\n--- untracked:${rel} ---\n`);
+    const full = path.join(cwd, rel);
     try {
-      hash.update(fs.readFileSync(path.join(cwd, rel)));
+      const stat = fs.statSync(full);
+      if (stat.isFile() && stat.size > FINGERPRINT_FULL_HASH_LIMIT) {
+        const fd = fs.openSync(full, 'r');
+        try {
+          const headBuf = Buffer.allocUnsafe(FINGERPRINT_SAMPLE_BYTES);
+          const headRead = fs.readSync(fd, headBuf, 0, FINGERPRINT_SAMPLE_BYTES, 0);
+          const tailOffset = Math.max(0, stat.size - FINGERPRINT_SAMPLE_BYTES);
+          const tailBuf = Buffer.allocUnsafe(FINGERPRINT_SAMPLE_BYTES);
+          const tailRead = fs.readSync(fd, tailBuf, 0, FINGERPRINT_SAMPLE_BYTES, tailOffset);
+          hash
+            .update(`large:${stat.size}:${stat.mtimeMs}\n`)
+            .update(headBuf.subarray(0, headRead))
+            .update(tailBuf.subarray(0, tailRead));
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        hash.update(fs.readFileSync(full));
+      }
     } catch {
       hash.update('<unreadable>');
     }

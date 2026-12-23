@@ -3,6 +3,9 @@ import {
   saveState,
 } from '../../state.mjs';
 import {
+  resolveStageCoderEffort,
+} from '../../config.mjs';
+import {
   PROMPTS,
 } from '../../prompts.mjs';
 import {
@@ -332,7 +335,7 @@ export function createRunnerBridge(ctx) {
             cwd,
             prompt: attemptPrompt,
             model: config.coderModel,
-            effort: config.coderEffort ?? null,
+            effort: resolveStageCoderEffort(config, stageLabel),
             sessionId: attemptSessionId,
             standalone: config.standalone,
             title: attempt > 0 ? `${title} [retry #${attempt}]` : title,

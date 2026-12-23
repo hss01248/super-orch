@@ -15,6 +15,7 @@ import {
   getChangedFiles,
   softResetToBase,
   writeDiffFile,
+  writeDiffStatFile,
 } from './diff.mjs';
 
 export function copyDirTreeBestEffort(src, dest) {
@@ -215,6 +216,7 @@ export function createGitGuard() {
     getChangedFiles,
     createCheckpoint,
     writeDiffFile,
+    writeDiffStatFile,
     softResetToBase,
     rollbackWorkingTreeTo,
   };

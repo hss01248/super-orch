@@ -61,6 +61,7 @@ export function createAuditFixHelpers(ctx) {
     getLiveReadinessBreakdown,
     getLocalLiveExcludes,
     getPlanText,
+    getPromptFlags,
     getProtectedRollbackExcludes,
     getVerifyInfo,
     git,
@@ -121,16 +122,43 @@ export function createAuditFixHelpers(ctx) {
       const verifyInfo = getVerifyInfo();
       const auditPlanTextForDiff = getPlanText();
       const auditDiffExcludes = getDiffExcludes(auditPlanTextForDiff);
-      const changedFiles =
-        typeof git.getChangedFiles === 'function'
-          ? git.getChangedFiles(cwd, {
-              fromRef,
-              toRef: effectiveToRef,
-              diffExcludes: auditDiffExcludes,
-            })
-          : [];
       const selfReviewExists =
         round === 1 && fs.existsSync(path.join(cwd, '.ai', 'self-review.md'));
+      const selfDiffPath = path.join(cwd, '.ai', 'self.diff');
+      const canReuseSelfDiff = Boolean(
+        round === 1 &&
+          state.steps.self_review?.changedFiles === false &&
+          state.checkpoints.cp0 &&
+          effectiveToRef === state.checkpoints.cp0 &&
+          !humanEditNote &&
+          fs.existsSync(selfDiffPath),
+      );
+      let reusableSelfDiffBody = null;
+      let changedFiles = [];
+      if (canReuseSelfDiff) {
+        try {
+          const selfDiffRaw = fs.readFileSync(selfDiffPath, 'utf8');
+          const statIdx = selfDiffRaw.indexOf('# Diff Stat\n');
+          if (statIdx >= 0 && !selfDiffRaw.includes('... [TRUNCATED:')) {
+            reusableSelfDiffBody = selfDiffRaw.slice(statIdx);
+            const reusedFiles = new Set();
+            for (const line of reusableSelfDiffBody.split('\n')) {
+              const m = line.match(/^diff --git a\/.+? b\/(.+?)$/);
+              if (m) reusedFiles.add(m[1].replace(/\\/g, '/'));
+            }
+            changedFiles = [...reusedFiles].sort();
+          }
+        } catch {
+          reusableSelfDiffBody = null;
+        }
+      }
+      if (!reusableSelfDiffBody && typeof git.getChangedFiles === 'function') {
+        changedFiles = git.getChangedFiles(cwd, {
+          fromRef,
+          toRef: effectiveToRef,
+          diffExcludes: auditDiffExcludes,
+        });
+      }
       const preAuditLines = buildPreAuditContext({
         cwd,
         state,
@@ -145,15 +173,42 @@ export function createAuditFixHelpers(ctx) {
         config,
       });
 
-      const diffResult = git.writeDiffFile(cwd, {
-        fromRef,
-        toRef: effectiveToRef,
-        outPath: diffPath,
-        maxChars: config.maxDiffChars,
-        note: diffNote,
-        diffExcludes: auditDiffExcludes,
-        extraContextLines: preAuditLines,
-      });
+      let diffResult;
+      if (reusableSelfDiffBody !== null) {
+        const shortRef = (ref) => String(ref).slice(0, 12);
+        const rangeLabel =
+          fromRef && effectiveToRef
+            ? `${shortRef(fromRef)}..${shortRef(effectiveToRef)}`
+            : fromRef
+              ? `${shortRef(fromRef)}..working-tree`
+              : 'working-tree';
+        const headerLines = [
+          '# Diff Context',
+          `- Range: ${rangeLabel}`,
+          ...(diffNote ? [`- Note: ${diffNote}`] : []),
+          '- Reused unchanged `.ai/self.diff` (self_review made no business edits)',
+          ...preAuditLines.filter(Boolean).map((l) => `- ${l}`),
+          '',
+          '',
+        ];
+        const reusedContent = `${headerLines.join('\n')}${reusableSelfDiffBody}`;
+        if (reusedContent.length <= config.maxDiffChars) {
+          fs.mkdirSync(path.dirname(diffPath), { recursive: true });
+          fs.writeFileSync(diffPath, reusedContent, 'utf8');
+          diffResult = { chars: reusedContent.length, truncated: false, reused: true };
+        }
+      }
+      if (!diffResult) {
+        diffResult = git.writeDiffFile(cwd, {
+          fromRef,
+          toRef: effectiveToRef,
+          outPath: diffPath,
+          maxChars: config.maxDiffChars,
+          note: diffNote,
+          diffExcludes: auditDiffExcludes,
+          extraContextLines: preAuditLines,
+        });
+      }
       if (diffResult?.truncated) {
         ensureReviewMetrics().diffTruncatedCount += 1;
         logger.warn(
@@ -182,6 +237,7 @@ export function createAuditFixHelpers(ctx) {
         ...getLiveCasesProtectionEntries(),
         ...getLiveAssetsProtectionEntries(),
       ]).filter((item) => !PROTECTED_CODER_AI_FILES.includes(item.name));
+      const promptFlags = getPromptFlags();
       const prompt =
         round === 1
           ? PROMPTS.neoAudit1({
@@ -189,6 +245,7 @@ export function createAuditFixHelpers(ctx) {
               prdEnabled: state.prdEnabled,
               steeringNotes: state.steeringNotes,
               activeSteering: state.activeSteering,
+              ...promptFlags,
             })
           : PROMPTS.neoAudit2({
               round,
@@ -199,6 +256,7 @@ export function createAuditFixHelpers(ctx) {
               prdEnabled: state.prdEnabled,
               steeringNotes: state.steeringNotes,
               activeSteering: state.activeSteering,
+              ...promptFlags,
             });
       const res = await callAgy({
         stageLabel: stepName,
@@ -346,26 +404,33 @@ export function createAuditFixHelpers(ctx) {
       const casesBeforeFix = casesRelPath && fs.existsSync(path.resolve(cwd, casesRelPath))
         ? fs.readFileSync(path.resolve(cwd, casesRelPath), 'utf8')
         : null;
+      const prevFixSessionId =
+        round > 1 ? state.sessions[`coderFix${round - 1}`] || null : null;
+      const fixPromptFlags = getPromptFlags();
       const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
         stageLabel: fixStep,
         sessionKey: `coderFix${round}`,
+        fallbackSessionId: prevFixSessionId,
         initialPrompt:
           round === 1
             ? PROMPTS.coderFixAudit1({
                 casesFile: casesRelPath,
                 steeringNotes: state.steeringNotes,
                 activeSteering: state.activeSteering,
+                liveVerifyEnabled: fixPromptFlags.liveVerifyEnabled,
               })
             : PROMPTS.coderFixAudit2({
                 round,
                 casesFile: casesRelPath,
                 steeringNotes: state.steeringNotes,
                 activeSteering: state.activeSteering,
+                liveVerifyEnabled: fixPromptFlags.liveVerifyEnabled,
               }),
         initialTitle: round === 1 ? 'Super-Orch fix-1' : round === 2 ? 'Super-Orch fix-2 (final)' : `Super-Orch fix-${round} (final)`,
         rollbackRef,
         canSafeRollback: Boolean(rollbackRef),
         protectedAiExtras: [`review-${round}.diff`],
+        skipVerifyIfUnchanged: true,
         allowCasesUpdate,
       });
       if (allowCasesUpdate && casesRelPath) {
