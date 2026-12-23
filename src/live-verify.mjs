@@ -1085,7 +1085,10 @@ export function detectSurfacesFromScope(cwd, scopeText = '', planText = '') {
  * Parse and validate the optional `## Live Verification Plan` section of `.ai/plan.md`.
  * Missing section or an explicit `none`/`n/a`/`skip`/`无` body yields `enabled: false`.
  */
-export function inspectLiveVerificationPlan(planText, { cwd = null, config = null } = {}) {
+export function inspectLiveVerificationPlan(
+  planText,
+  { cwd = null, config = null, casesContentOverride = null } = {},
+) {
   const rawSection = extractMarkdownSection(planText, LIVE_VERIFY_SECTION_RE);
   if (!rawSection) {
     if (!cwd) return createEmptyInfo({ hasSection: false });
@@ -1230,7 +1233,15 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
   let casesContent = null;
   let casesFileHasPlaceholder = false;
   let casesFileHasTestCasesSection = false;
-  if (!casesFile.invalid && !casesFile.conflict && casesFile.exists && casesFile.absPath) {
+  const hasCasesContentOverride = typeof casesContentOverride === 'string';
+  let effectiveCasesFile = casesFile;
+  if (hasCasesContentOverride && !casesFile.invalid && !casesFile.conflict) {
+    // In-memory cases content (e.g. 0ms /super-orch-btw validation) replaces the disk read and
+    // is treated as an existing cases file so Plan + Cases + Live Coverage can be checked without
+    // writing to the hot workspace path first.
+    casesContent = casesContentOverride;
+    effectiveCasesFile = { ...casesFile, exists: true };
+  } else if (!casesFile.invalid && !casesFile.conflict && casesFile.exists && casesFile.absPath) {
     try {
       const stat = fs.statSync(casesFile.absPath);
       if (!stat.isFile()) {
@@ -1243,11 +1254,11 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
     }
   }
   const casesFileMissing = Boolean(
-    !casesFile.invalid &&
-      !casesFile.conflict &&
+    !effectiveCasesFile.invalid &&
+      !effectiveCasesFile.conflict &&
       !casesFileUnreadable &&
-      !casesFile.exists &&
-      casesFile.source !== 'legacy' &&
+      !effectiveCasesFile.exists &&
+      effectiveCasesFile.source !== 'legacy' &&
       (hasTestCasesFileField || config?.liveCasesFileExplicit === true),
   );
   if (casesContent !== null) {
@@ -1400,13 +1411,13 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
     hasTestCasesFileField,
     testCasesFileRaw,
     testCasesFile: testCasesFileRaw,
-    casesFile,
-    casesFileRelPath: casesFile.relPath,
-    casesFileAbsPath: casesFile.absPath,
-    casesFileExists: Boolean(casesFile.exists),
-    casesFileInvalid: Boolean(casesFile.invalid),
-    casesFileInvalidReason: casesFile.invalidReason || null,
-    casesFileConflict: Boolean(casesFile.conflict),
+    casesFile: effectiveCasesFile,
+    casesFileRelPath: effectiveCasesFile.relPath,
+    casesFileAbsPath: effectiveCasesFile.absPath,
+    casesFileExists: Boolean(effectiveCasesFile.exists),
+    casesFileInvalid: Boolean(effectiveCasesFile.invalid),
+    casesFileInvalidReason: effectiveCasesFile.invalidReason || null,
+    casesFileConflict: Boolean(effectiveCasesFile.conflict),
     casesFileMissing,
     casesFileUnreadable,
     casesFileUsed: Boolean(casesContent !== null),
@@ -1467,9 +1478,12 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
   });
 }
 
-export function isLiveVerifyPlanReady(planText, { cwd = null, config = null } = {}) {
+export function isLiveVerifyPlanReady(
+  planText,
+  { cwd = null, config = null, casesContentOverride = null } = {},
+) {
   if (config && config.liveVerify === false) return true;
-  const info = inspectLiveVerificationPlan(planText, { cwd, config });
+  const info = inspectLiveVerificationPlan(planText, { cwd, config, casesContentOverride });
   if (!info.enabled) return true;
   return Boolean(
     info.drivers.length > 0 &&
@@ -2672,7 +2686,7 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
     let output = '';
     try {
       const out = exec('adb devices', {
-        cwd: resolvedCwd,
+        cwd: os.tmpdir(),
         encoding: 'utf8',
         timeout: 10_000,
         stdio: ['ignore', 'pipe', 'ignore'],

@@ -296,6 +296,32 @@ super-orch --from-plan --live-cases-file docs/e2e/cases.md --live-human-wait-tim
 super-orch --from-plan --no-live-promote
 ```
 
+### 中途掌舵 `/super-orch-btw` 与增量二期
+
+在任务启动后的**同一 Orca 对话窗口**随时输入 `/super-orch-btw <问题或调整>`（Skill 名 `super-orch-btw`，避免与原生 `/btw` 冲突），或使用底层无锁 CLI：
+
+```powershell
+# 查看后台存活态、state 摘要、待消费队列、链式基线路径与最近消费回执（不获取 .ai/run.lock）
+super-orch btw status [--json]
+
+# 对暂存变更包做 0ms Shift-Left 校验（格式/变更类型/PRD 完整性/占位符/凭据防泄露/合并态 plan+cases+覆盖预检）
+super-orch btw validate --dir .ai/btw/staging/<draft-id> [--json]
+
+# 校验通过后原子迁入 .ai/btw/inbox/<id>/，返回 id/changeType/summary/backendRunning/currentStep/effectiveAfterStep/queuedCount/cancelCommand
+super-orch btw submit --dir .ai/btw/staging/<draft-id> [--json]
+
+# 查看待消费与最近已消费记录；仅可撤销仍在 inbox 中未被后台消费的变更包
+super-orch btw list [--json]
+super-orch btw cancel <id> [--json]
+```
+
+- **L0 纯问答**：`/super-orch-btw 现在到哪一步了/为什么失败` 直接基于 `btw status`/状态文件答复，不创建变更包、不打断、不改路线。
+- **四类变更包**（`.ai/btw/staging/` 草稿 → `validate` → `submit`）：`note_only`（追加 Steering Notes/Log 注入后续步骤，不回退）、`patch_tests`（更新校验命令或 Live Cases；修改 Verify Commands 时保留 implement 但强制重跑新校验，仅改 cases/Live Plan 按需重跑 input_gate / live_verify）、`delta_implement`（默认跳过 refine 直接增量实施，`needRefine: true` 时补跑 1 轮只读 `btw_refine`；保留一期成果并合并利用审计待修项 `merged-review.md`）、`rollback_and_redo`（回滚到指定 checkpoint 重做；`startedDirty` 时禁止回滚 `base` 并安全降级为 `delta_implement`）。
+- **连续追发链式叠加**：`btw status --json` 的 `effectiveBaselinePaths` 指向最后一条携带该文件的排队包内路径；后台在安全点按 FIFO 一次性合并（文件取最新、delta/steeringNotes 按序拼接、changeType 取最高优先级、needRefine 取逻辑或）并原子应用，不消耗 `replanCount`，单独累计 `steeringCount` 与 `steeringHistory`，`--status` 输出 `steeringCount`/`deltaCycle`/`pendingBtwCount`/`steeringHistory`。
+- **二次确认护栏**：`rollback_and_redo` 投递前必须经交互式提问卡片明确确认；后台非运行态（暂停/等待人工/熔断/已完成）投递成功后必须弹窗选择 `立即拉起后台继续执行（推荐）` 或 `仅排队暂不拉起`，确认后才运行 `super-orch --resume --spawn`，不静默拉起。
+- **已完成任务增量二期**：`completed` 且未提交状态检测到待消费 inbox 时，`--resume` 免 `--force` 唤醒并递增 `deltaCycle`、保留一期 `baseCommit`/`publishedPrd`/`formalReportPath`/`calls[]`；增量实施、审计与验收后原位更新同一份已发布 PRD 与正式开发报告（不生成 `-2.md` 重复副本），同时生成新的过程快照归档（保留一期归档），`summary.md` 与 Orca 侧边栏同步呈现 Steering 消费摘要。
+- **Skill 安装**：`npm run install-skill` 会同时安装 `super-orch` 与 `super-orch-btw` 到 `~/.agents/skills/` 与 `~/.gemini/config/skills/`。
+
 ### Orca 原生 needs-input / 任务完成状态对接（默认关闭，opt-in）
 
 默认**不**启用 Orca 原生 agent hook 上报，以保持终端输出在 Orca Desktop / Mobile 中默认可见。原因：Super-Orch 通过 `/hook/opencode2`（或 `/hook/opencode`）以 `opencode2` 智能体身份上报状态后，Orca 会把这个终端窗格识别成可聊天的 OpenCode 2 智能体会话，手机端/桌面端默认显示 native chat 视图（空的“与 OpenCode 2 开始聊天”）而不是终端 stdout，需要手动切回终端模式才能看到输出。
@@ -468,7 +494,7 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
 | `--resume` | - | 从 `.ai/state.json` 断点续跑（默认恢复保存的完整运行配置，CLI 显式覆盖） |
 | `--ignore-saved-config` | `false` | `--resume` 时忽略 `state.config` 快照，按 `.ai/flow.json` / 默认值 / CLI 重新解析配置 |
 | `--force` | `false` | 允许对已完成（`completed`）的运行执行幂等收尾重跑（不重复发布报告/归档） |
-| `--status` | - | 输出当前进度 JSON（含最近 10 条 `errorHistory`、`prdEnabled`/`prdSourcePath`/`prdGateNeedsHuman`/`prdGateApproved`/`publishedPrd`、cases 文件路径/覆盖矩阵、输入门控与 Stage 7 原地等待状态及缺失键名）与已跑步骤/分模型耗时 Token 看板 |
+| `--status` | - | 输出当前进度 JSON（含最近 10 条 `errorHistory`、`steeringCount`/`deltaCycle`/`pendingBtwCount`/`steeringHistory`、`prdEnabled`/`prdSourcePath`/`prdGateNeedsHuman`/`prdGateApproved`/`publishedPrd`、cases 文件路径/覆盖矩阵、输入门控与 Stage 7 原地等待状态及缺失键名）与已跑步骤/分模型耗时 Token 看板 |
 | `--stats` | - | 扫描 `.ai/archive/*/state.json` 汇总历次任务分模型耗时与 Token |
 | `--spawn` | `false` | 通过 `orca terminal create` 在当前 Worktree 开托管终端异步运行 |
 | `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |

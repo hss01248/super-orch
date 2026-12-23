@@ -269,6 +269,37 @@ export const LIVE_TRIAGE_SCHEMA = {
   additionalProperties: false,
 };
 
+function formatSteeringPromptContext({ steeringNotes = [], activeSteering = null } = {}) {
+  const notes = (Array.isArray(steeringNotes) ? steeringNotes : steeringNotes ? [steeringNotes] : [])
+    .map((note) => String(note ?? '').trim())
+    .filter(Boolean);
+  const active = activeSteering && typeof activeSteering === 'object' ? activeSteering : null;
+  if (notes.length === 0 && !active) return '';
+  const lines = [
+    'Mid-run /super-orch-btw steering context (user-initiated, high priority; apply alongside `.ai/plan.md`):',
+  ];
+  if (active) {
+    const parts = [];
+    if (active.changeType) parts.push(`changeType=${active.changeType}`);
+    if (active.action) parts.push(`action=${active.action}`);
+    if (active.deltaFile) parts.push(`deltaFile=${active.deltaFile}`);
+    if (active.steeringBaseCp) parts.push(`steeringBaseCp=${String(active.steeringBaseCp).slice(0, 12)}`);
+    if (active.mergedAuditReview) {
+      const mergedPath =
+        typeof active.mergedAuditReview === 'string'
+          ? active.mergedAuditReview
+          : active.mergedAuditReview.path || 'merged-review.md';
+      parts.push(`mergedAuditReview=${mergedPath}`);
+    }
+    if (active.summary) parts.push(`summary=${active.summary}`);
+    if (parts.length > 0) lines.push(`- Active steering: ${parts.join('; ')}.`);
+  }
+  if (notes.length > 0) {
+    lines.push(`- Steering notes: ${notes.map((note) => note.replace(/\s+/g, ' ').trim()).join(' | ')}`);
+  }
+  return lines.join(' ');
+}
+
 export const PROMPTS = {
   interactiveGrill(taskHint = '', { prdEnabled = false } = {}) {
     const base = [
@@ -314,11 +345,13 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderSyncPrd({ diffPath = '.ai/prd-sync.diff' } = {}) {
+  coderSyncPrd({ diffPath = '.ai/prd-sync.diff', steeringNotes = [], activeSteering = null } = {}) {
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Perform the final anti-drift calibration of the product documentation during Finalize.',
       `Read \`.ai/prd.md\`, \`${diffPath}\` (complete diff from the base commit to the final working tree), \`.ai/plan.md\`, and \`.ai/summary.md\` if it exists.`,
       'Reconcile `.ai/prd.md` with what was actually implemented and verified: update business rules, interaction/UI expectations, and acceptance criteria that drifted from the final delivered behavior, and append a concise entry under `## 6. 变更记录` for every material adjustment.',
+      ...(steeringContext ? [steeringContext] : []),
       'Keep `.ai/prd.md` strictly pure-business (no source file paths, function signatures, or code snippets); preserve its exact 6 sections (`## 1. 需求背景与目标`, `## 2. 业务核心改动`, `## 3. 核心业务逻辑与规则`, `## 4. 关键交互与 UI 设计` or `无界面交互改动`, `## 5. 业务验收标准`, `## 6. 变更记录`), no unresolved placeholders (`[TODO]`/`[TBD]`/`[OPEN]`/`[UNRESOLVED]`/`[PENDING]`), and NEVER write plaintext credentials or secrets.',
       'STRICTLY READ-ONLY for everything except `.ai/prd.md`: do NOT edit business source code, tests, `.ai/plan.md`, reports, or any other `.ai`/`.live-tests` file. If nothing drifted, leave `.ai/prd.md` unchanged.',
       'Finish with a concise summary of the calibration (or state that no changes were needed).',
@@ -418,19 +451,77 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderImplement() {
+  coderImplement({ steeringNotes = [], activeSteering = null } = {}) {
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Read `.ai/plan.md` and strictly implement every item in `## Locked Plan`.',
+      ...(steeringContext ? [steeringContext] : []),
       'Follow existing repository conventions and formatting. Do not touch unrelated files or leave placeholder TODOs.',
       'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.ai/blocker.md` and put `NEED_REPLAN` on its own standalone line so Neo can revise the plan. When completing normally, do NOT create `.ai/blocker.md` and do NOT mention the token `NEED_REPLAN` in your summary.',
       'Run relevant local checks if helpful and ensure your changes compile cleanly.',
     ].join(' ');
   },
 
-  coderFixVerify(attempt, maxRetries, stageLabel) {
+  coderDeltaImplement(options = {}) {
+    const opts = typeof options === 'string' ? { deltaFile: options } : options || {};
+    const {
+      deltaFile = null,
+      seq = null,
+      steeringBaseCp = null,
+      mergedReviewFile = null,
+      steeringNotes = [],
+      activeSteering = null,
+    } = opts;
+    const active = activeSteering && typeof activeSteering === 'object' ? activeSteering : null;
+    const resolvedSeq = seq ?? active?.seq ?? 1;
+    const resolvedDeltaFile = deltaFile || active?.deltaFile || `.ai/btw-delta-${resolvedSeq}.md`;
+    const baseline = steeringBaseCp || active?.steeringBaseCp || null;
+    const resolvedMerged =
+      mergedReviewFile ||
+      (typeof active?.mergedAuditReview === 'string'
+        ? active.mergedAuditReview
+        : active?.mergedAuditReview?.path || null);
+    const steeringContext = formatSteeringPromptContext({
+      steeringNotes,
+      activeSteering: active || { changeType: 'delta_implement', deltaFile: resolvedDeltaFile, steeringBaseCp: baseline },
+    });
+    return [
+      'You are starting a fresh incremental (delta) implementation session for a user-initiated `/super-orch-btw` change.',
+      `Read \`${resolvedDeltaFile}\` (the incremental change package), \`.ai/plan.md\` (especially \`## Locked Plan\` and \`## Verify Commands\`), and inspect the existing workspace code before editing.`,
+      baseline
+        ? `Baseline checkpoint \`${String(baseline).slice(0, 12)}\` already contains the completed first-phase work: PRESERVE its working implementation and existing behavior; do NOT discard, revert, or rewrite prior-phase code that already satisfies the plan—implement ONLY the incremental scope in \`${resolvedDeltaFile}\` on top of it.`
+        : `PRESERVE all existing working implementation and prior-phase behavior; implement ONLY the incremental scope in \`${resolvedDeltaFile}\` instead of redoing completed work.`,
+      ...(resolvedMerged
+        ? [
+            `A prior audit produced still-valid findings archived at \`${resolvedMerged}\` (merged-review.md): read it and fix every still-applicable blocking/recommended issue (\`B*\`/\`R*\`) together with the delta implementation.`,
+          ]
+        : []),
+      steeringContext,
+      'Follow existing repository conventions and formatting. Do not touch unrelated files or leave placeholder TODOs.',
+      'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.ai/blocker.md` and put `NEED_REPLAN` on its own standalone line so Neo can revise the plan. When completing normally, do NOT create `.ai/blocker.md` and do NOT mention the token `NEED_REPLAN` in your summary.',
+      'Run relevant local checks if helpful and ensure your changes compile cleanly.',
+    ]
+      .filter(Boolean)
+      .join(' ');
+  },
+
+  coderFix({ steeringNotes = [], activeSteering = null, casesFile = null } = {}) {
+    const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
+    return [
+      'Read the current `.ai/review-*.md` finding file, `.ai/plan.md`, and the related diff; inspect repo source files as needed.',
+      'Fix all requested blocking issues and worthwhile recommended improvements, keeping changes minimal and consistent with existing code style.',
+      `Do not edit protected harness inputs (including \`.ai/plan.md\`, review files, and ${casesNote}).`,
+      ...(steeringContext ? [steeringContext] : []),
+    ].join(' ');
+  },
+
+  coderFixVerify(attempt, maxRetries, stageLabel, { steeringNotes = [], activeSteering = null } = {}) {
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       `Verification failed after ${stageLabel} (auto-fix attempt ${attempt}/${maxRetries}).`,
       'Read `.ai/verify-error.log` and `.ai/plan.md`, diagnose the root cause, and fix the code so verification passes.',
+      ...(steeringContext ? [steeringContext] : []),
       'Do not weaken tests or bypass checks unless the plan explicitly says to.',
       'If the failure proves an assumption in `.ai/plan.md` is invalid, write the concrete root cause to `.ai/blocker.md` and put `NEED_REPLAN` on its own line instead of hacking around it. When fixed normally, do NOT mention `NEED_REPLAN`.',
     ].join(' ');
@@ -512,11 +603,18 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderSelfReviewFresh({ casesFile = null, prdEnabled = false } = {}) {
+  coderSelfReviewFresh({
+    casesFile = null,
+    prdEnabled = false,
+    steeringNotes = [],
+    activeSteering = null,
+  } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the `Test Cases File` (default `.ai/live-verify-cases.md`)';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'You are starting a FRESH independent code self-review session.',
       'Read `.ai/plan.md` (especially `## Locked Plan`, `## Live Verification Plan`, and `## Verify Commands`), `.ai/self.diff`, and the independent live cases file ' + casesNote + ' (when Live Verification Plan is enabled).',
+      ...(steeringContext ? [steeringContext] : []),
       'Critically inspect the diff for bugs, missed plan requirements, edge cases, resource leaks, type errors, or formatting regressions.',
       ...(prdEnabled
         ? [
@@ -530,11 +628,17 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  neoAudit1({ casesFile = null, prdEnabled = false } = {}) {
+  neoAudit({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null } = {}) {
+    return PROMPTS.neoAudit1({ casesFile, prdEnabled, steeringNotes, activeSteering });
+  },
+
+  neoAudit1({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the `Test Cases File` (default `.ai/live-verify-cases.md`)';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Perform Audit 1 (deep engineering review) of the implementation.',
       'Read `.ai/plan.md`, `.ai/review-1.diff`, and `.ai/self-review.md` if present (especially `## Not Changed (Rationale)` for deferred risks; inspect surrounding repo files if needed for context). When a Live Verification Plan exists, also read the independent live cases file ' + casesNote + ' (including `## Required Human Inputs` and `## Test Cases`).',
+      ...(steeringContext ? [steeringContext] : []),
       'Review the `# Diff Context` header carefully for pre-audit facts (Verify status, Scope Drift, Live verification coverage summary/surface drift, Dirty Start warnings, added-line hygiene hints). If the diff contains a `[TRUNCATED]` marker or file-level truncation notice, use the preserved stat plus `git diff` / direct file reads to inspect omitted changes before deciding.',
       'Check correctness against `## Locked Plan`, logic bugs, concurrency/lifecycle/memory issues, security, edge cases, and meaningful optimizations.',
       ...(prdEnabled
@@ -551,10 +655,12 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderFixAudit1({ casesFile = null } = {}) {
+  coderFixAudit1({ casesFile = null, steeringNotes = [], activeSteering = null } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Read `.ai/review-1.md`, `.ai/plan.md`, and `.ai/review-1.diff` (inspect repo source files as needed). If the review explicitly requests a cases-file update, also read ' + casesNote + '.',
+      ...(steeringContext ? [steeringContext] : []),
       'Fix all Blocking Issues (`B*`) and worthwhile Recommended Improvements (`R*`) listed in `.ai/review-1.md`.',
       'Only when `.ai/review-1.md` explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + ', do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-1-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
       'Keep changes minimal, clean, and consistent with existing code style.',
@@ -571,12 +677,16 @@ export const PROMPTS = {
     isFinalRound = true,
     casesFile = null,
     prdEnabled = false,
+    steeringNotes = [],
+    activeSteering = null,
   } = {}) {
     const label = isFinalRound ? `Audit ${round} (incremental final review)` : `Audit ${round} (incremental review)`;
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       `Perform ${label}.`,
       `Read \`${prevReviewFile}\`, \`.ai/review-${round}.diff\`, \`${prevResponseFile}\` (if present), and \`.ai/plan.md\`. Also read \`## Replan Log\` and \`.ai/replan-handoff.md\` (if present): if the plan changed after a replan, verify the diff still covers the revised \`## Locked Plan\`.`,
+      ...(steeringContext ? [steeringContext] : []),
       ...(prdEnabled
         ? [
             'Requirement compliance audit: while verifying fixes and remaining issues, compare the diff against `.ai/prd.md` core business logic/rules, interaction/UI expectations, and business acceptance criteria; report any deviation as a remaining issue with stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete fix. Do NOT edit `.ai/prd.md`.',
@@ -593,12 +703,14 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderFixAudit2({ round = 2, casesFile = null } = {}) {
+  coderFixAudit2({ round = 2, casesFile = null, steeringNotes = [], activeSteering = null } = {}) {
     const prevReviews = Array.from({ length: round }, (_, idx) => `.ai/review-${idx + 1}.md`).join(', ');
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       `Read \`.ai/review-${round}.md\`${round > 1 ? `, \`.ai/review-${round - 1}.md\`` : ''}, and \`.ai/plan.md\`.`,
       'Apply only the remaining fixes requested there, prioritizing `[blocking]` items.',
+      ...(steeringContext ? [steeringContext] : []),
       'Only when the corresponding review file explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + '; do not weaken/delete affected-surface coverage, and record `cases-updated` in `.ai/fix-' + round + '-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
       'Keep changes surgical and ensure everything builds and passes verification.',
       `Do NOT edit ${prevReviews}, \`.ai/review-${round}.diff\`, or \`.ai/plan.md\`; they are protected harness inputs.`,
@@ -607,8 +719,16 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderGenerateReport({ casesFile = null, promoteSummary = null, suiteSelection = null, prdEnabled = false } = {}) {
+  coderGenerateReport({
+    casesFile = null,
+    promoteSummary = null,
+    suiteSelection = null,
+    prdEnabled = false,
+    steeringNotes = [],
+    activeSteering = null,
+  } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     const promotionContext = (() => {
       const parts = [];
       if (promoteSummary && typeof promoteSummary === 'object') {
@@ -654,6 +774,12 @@ export const PROMPTS = {
       'If `.ai/summary.md` reports a `Review Unresolved Warning` (final audit still `RE_REVIEW` after final fixes, not re-audited), explicitly call it out under `## 5. 已知限制与后续待办`.',
       'Under `## 4. 验证与审计结论`, summarize the sanitized Stage 7 Live Verification outcome (affected surfaces/cases coverage, driver/account DataMode compliance, drivers used, pass rate/case counts, live_fix rounds/triage decisions, post-live incremental audit and fix_post_live conclusion, including skipped when not applicable) alongside static verification and audit results. Also mention the independent cases file path, L0-L3 suite selection tiers, and pre-implement input gate status (key names/status only). Include a distinct “测试资产沉淀清单” paragraph listing promoted cases (tier/id/target `.live-tests/` file), core additions requiring human `git diff` review, promoted/routed-local/deduped fixtures, skipped secret/duplicate counts, and remind that promoted changes remain uncommitted in the working tree for human review. NEVER include credentials, private data, raw screenshots, or secret values—only sanitized conclusions and artifact paths; never copy values from `.ai/live-inputs.local.env` or `.live-tests/local/`.',
       ...(promotionContext ? [promotionContext] : []),
+      ...(steeringContext
+        ? [
+            steeringContext,
+            'Under `## 2. 关键设计决策`, summarize any mid-run `/super-orch-btw` steering changes recorded in `.ai/summary.md` (change IDs, change types, rebuilt route) when present.',
+          ]
+        : []),
       'Use these exact 5 headings:',
       '`## 1. 背景与目标`, `## 2. 关键设计决策`, `## 3. 代码改动清单`, `## 4. 验证与审计结论`, `## 5. 已知限制与后续待办`.',
       'STRICTLY READ-ONLY for business source code and protected `.ai`/`.live-tests/` inputs including the independent cases file—only write `.ai/report.md`.',
@@ -673,7 +799,10 @@ export const PROMPTS = {
     adbSerial = null,
     androidPackage = null,
     prdEnabled = false,
+    steeringNotes = [],
+    activeSteering = null,
   } = {}) {
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     const pendingNote =
       Array.isArray(pendingCases) && pendingCases.length > 0
         ? `pendingCases: ${pendingCases.join(', ')}.`
@@ -698,6 +827,7 @@ export const PROMPTS = {
             'PRD acceptance expectations: read `.ai/prd.md` (especially `## 4. 关键交互与 UI 设计` and `## 5. 业务验收标准`) and include its UI/interaction states, feedback, and business acceptance expectations in real-environment verification and assertions; `.ai/prd.md` is strictly read-only.',
           ]
         : []),
+      ...(steeringContext ? [steeringContext] : []),
       'Execution order is MANDATORY: run L0 Smoke first, then the changed affected subset (Delta), then L2 Branch / L3 Regression suites, then L1 Core last (`L0 Smoke -> L3 Delta -> L2 Branch / L3 Regression -> L1 Core`). Respect `Tier:` and `DataMode:`: a `readonly` account MUST NEVER run `isolated-write` or `destructive` cases, and `isolated-write` cases must use isolated namespaces and leave their declared Teardown clean.',
       'Multi-driver execution is a COMBINATION, not a single-end priority chain: execute ALL ends required by `Affected Surfaces` and by each case\'s `Surface:`/`Driver:` metadata; never stop after running only one end. Backend/Web use browser (`orca browser`/Playwright) or HTTP/API checks, Desktop uses `orca computer`, Android uses `adb`, and mixed plans (for example `orca-browser, adb`) must run every required driver.',
       'Driver rules:',
@@ -717,14 +847,24 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderLiveFix({ attempt = 1, maxRounds = 3, guidance = false, fixRound = attempt, casesFile = null } = {}) {
+  coderLiveFix({
+    attempt = 1,
+    maxRounds = 3,
+    guidance = false,
+    fixRound = attempt,
+    casesFile = null,
+    steeringNotes = [],
+    activeSteering = null,
+  } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       guidance
         ? `Apply a localized code fix in a FRESH session following Neo's lightweight live-triage guidance (fix round ${fixRound}/${maxRounds}).`
         : `Fix real product code defects found by Stage 7 Live Verify (live_fix round ${fixRound}/${maxRounds}).`,
       'Read `.ai/plan.md` (especially `## Locked Plan` and `## Live Verification Plan`), ' + casesNote + ', `.ai/e2e-report.md`, and `.ai/live-fix-response.md` if present.',
       ...(guidance ? ['Also read `.ai/replan-handoff.md` and follow its localized guidance precisely; keep existing architecture and all non-conflicting code.'] : []),
+      ...(steeringContext ? [steeringContext] : []),
       'Fix the actual implementation bugs so the failing E2E cases pass while keeping existing behavior and tests intact. Do NOT weaken tests, modify `.ai/plan.md`, the independent cases file, `.ai/e2e-report.md`, `.live-tests/` protected assets, or review files; keep changes surgical. Required local input env values and resolved `LIVE_ASSET_ROOT_*`/`LIVE_FIXTURE_*` paths are injected by the harness for Stage 7; never print them into responses/logs. Only stage new candidate fixtures under `.ai/live-fixtures-staging/` when a task explicitly needs promotion candidates.',
       'Write `.ai/live-fix-response.md` summarizing root cause, files changed, failing case IDs addressed, and verification notes.',
       'If you confirm this is NOT an implementation bug but a wrong test case or invalid local plan premise/precondition, DO NOT hack around it: write exact facts to `.ai/blocker.md` and put `NEED_REPLAN` on its own standalone line in your reply so Neo can perform lightweight live_triage. When fixed normally, do NOT create `.ai/blocker.md` and do NOT mention the token `NEED_REPLAN`.',
@@ -751,8 +891,11 @@ export const PROMPTS = {
     diffPath = '.ai/review-post-live.diff',
     casesFile = null,
     prdEnabled = false,
+    steeringNotes = [],
+    activeSteering = null,
   } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Perform one incremental post-live Neo audit after `live_fix` modified business code and Live Verify passed.',
       `Read \`.ai/plan.md\`, \`${diffPath}\`, \`.ai/e2e-report.md\`, \`.ai/live-fix-response.md\` (if present), prior \`.ai/review-*.md\` / \`.ai/fix-*-response.md\` (if present), and the independent cases file ${casesNote} when a Live Verification Plan exists. Diff range: ${String(preLiveCp || '(base)').slice(0, 12)}..${String(cp5 || 'working-tree').slice(0, 12)}.`,
@@ -762,6 +905,7 @@ export const PROMPTS = {
             'Requirement compliance audit: compare the post-live diff and delivered behavior against `.ai/prd.md` core business logic/rules, interaction/UI expectations, and business boundaries; report any drift as a finding with stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete fix. Do NOT edit `.ai/prd.md`.',
           ]
         : []),
+      ...(steeringContext ? [steeringContext] : []),
       'Check live cases consistency against the actual post-live diff: `Affected Surfaces` matches all changed surfaces (including Android/Web/Desktop files added outside plan), new/modified routes/Activities/control labels/assertions/data preconditions have matching E2E cases, existing E2E steps/assertions are not stale, and `Required Human Inputs` remain accurate. When `.live-tests/` exists, verify `Selected Suites`/`Suite Exemptions` coverage, `Account:`/`DataMode:` redlines, `Fixtures:` registration, isolated-write Teardown, and `Promote:`/`Tier:` metadata. Report drift as findings with stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete fix; do NOT edit the cases file.',
       'Write your findings to `.ai/review-post-live.md` with sections `## Blocking Issues`, `## Recommended Improvements`, and `## Verdict`. Every finding MUST have a stable ID (`B1`, `R1`...), `[blocking]` or `[recommended]`, a `path:line` location, observed vs expected impact, and a concrete fix.',
       'JSON verdict counts MUST match `.ai/review-post-live.md`: `blocking_count` = number of `[blocking]` entries; `action_items_count` = total Blocking Issues + Recommended Improvements entries; `key_issues` = concise ID + path:line bullets; `summary` = 1-2 sentences. `verdict` = `APPROVE` only when blocking_count is 0 and no actionable item remains; otherwise `RE_REVIEW`.',
@@ -771,11 +915,13 @@ export const PROMPTS = {
     ].join(' ');
   },
 
-  coderFixPostLive({ casesFile = null } = {}) {
+  coderFixPostLive({ casesFile = null, steeringNotes = [], activeSteering = null } = {}) {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
+    const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Fix the remaining post-live audit findings in `.ai/review-post-live.md`.',
       'Read `.ai/review-post-live.md`, `.ai/review-post-live.diff` (and `.ai/plan.md` / `.ai/e2e-report.md` / ' + casesNote + ' if needed).',
+      ...(steeringContext ? [steeringContext] : []),
       'Apply minimal surgical fixes for all `[blocking]` issues first, then worthwhile `[recommended]` items. Keep changes consistent with existing style and do not weaken verification.',
       'Only when `.ai/review-post-live.md` explicitly contains a finding pointing at the cases file with an explicit update request may you update ONLY the requested region of ' + casesNote + '; do not weaken/delete affected-surface coverage, and record a `cases-updated` item in `.ai/fix-post-live-response.md`. Otherwise do NOT modify the cases file (it is protected and will be restored).',
       'Do NOT edit `.ai/review-post-live.md`, `.ai/review-post-live.diff`, `.ai/plan.md`, or `.ai/e2e-report.md`; they are protected harness inputs.',

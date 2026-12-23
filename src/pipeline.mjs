@@ -72,6 +72,12 @@ import {
   publishFormalReport,
 } from './archive.mjs';
 import {
+  applyBtwToState,
+  drainBtwInbox,
+  hasPendingBtwInbox,
+  writeBtwResult,
+} from './btw.mjs';
+import {
   DEFAULT_PRD_DIR,
   DEFAULT_PRD_FILE,
   DEFAULT_PRD_INITIAL_FILE,
@@ -1713,6 +1719,10 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
     `- **Models**: Neo=\`${state.config.neoModel}\`${state.config.neoEffort ? ` (effort=\`${state.config.neoEffort}\`)` : ''} | Coder=\`${state.config.coderModel}\`${state.config.coderEffort ? ` (effort=\`${state.config.coderEffort}\`)` : ''}`,
     `- **Token Totals**: Neo=${neoTokens.toLocaleString()} | Coder=${coderTokens.toLocaleString()}`,
     `- **Replans Triggered**: ${state.replanCount || 0}/${state.config.maxReplans ?? 1}`,
+    `- **Steering Adjustments**: ${state.steeringCount || 0} (deltaCycle=${state.deltaCycle || 0}, active=${state.activeSteering?.changeType || 'none'})`,
+    ...(Array.isArray(state.steeringNotes) && state.steeringNotes.length > 0
+      ? [`- **Steering Notes**: ${state.steeringNotes.map((note) => String(note).replace(/\s+/g, ' ').trim()).join(' | ')}`]
+      : []),
     `- **Audit 1 Verdict**: \`${state.audit1Verdict || 'N/A'}\` (blocking: ${state.audit1BlockingCount})`,
     `- **Audit 2 Verdict**: \`${state.audit2Verdict || 'SKIPPED'}\``,
     ...(state.steps?.audit_3 && !state.steps.audit_3.skipped
@@ -1843,6 +1853,16 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
           ...state.replans.map(
             (r, idx) =>
               `- #${idx + 1} [\`${r.stage}\`] **${r.decision}** (${r.trigger}): ${r.rootCause || 'n/a'}`,
+          ),
+        ]
+      : []),
+    ...(state.steeringHistory && state.steeringHistory.length > 0
+      ? [
+          '',
+          '## Steering History',
+          ...state.steeringHistory.map(
+            (h, idx) =>
+              `- #${h.seq || idx + 1} [\`${h.changeType || h.requestedChangeType || 'n/a'}\` → \`${h.action || h.effectiveChangeType || 'n/a'}\`] ids=${(h.ids || [h.id]).filter(Boolean).join(',') || 'n/a'}: ${h.summary || 'n/a'}${Array.isArray(h.clearedSteps) && h.clearedSteps.length > 0 ? ` (cleared: ${h.clearedSteps.join(', ')})` : ''}${h.forceVerifyOnSelfReview ? ' (forceVerifyOnSelfReview)' : ''}${h.needRefine ? ' (needRefine)' : ''}${h.degradedFromRollback ? ' (degraded: rollback_to_base_blocked)' : ''}`,
           ),
         ]
       : []),
@@ -1998,6 +2018,21 @@ export async function runPipeline({
     if (rel && !rel.startsWith('.ai/') && !extra.includes(rel)) extra.push(rel);
     return extra;
   };
+  const getProtectedRollbackExcludes = (planText = getPlanText()) => {
+    const excludes = new Set(getCasesExtraExcludes(planText));
+    const addProtected = (rawPath) => {
+      if (!rawPath || typeof rawPath !== 'string') return;
+      const abs = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
+      const rel = path.relative(cwd, abs);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        const norm = rel.replace(/\\/g, '/');
+        if (norm) excludes.add(norm);
+      }
+    };
+    addProtected(state?.formalReportPath || null);
+    addProtected(state?.publishedPrd?.fullPath || null);
+    return [...excludes];
+  };
   const getDiffExcludes = (planText = getPlanText()) => {
     const base = Array.isArray(config.diffExcludes) ? config.diffExcludes : [];
     const extra = getCasesExtraExcludes(planText).map((rel) => `:!${rel}`);
@@ -2066,12 +2101,15 @@ export async function runPipeline({
 
   let state;
   let resumedPrdGate = false;
+  let completedBtwWakeupPending = false;
   if (resume) {
     state = loadState(cwd);
     if (!state) {
       throw new Error('No .ai/state.json found to resume. Start with --from-plan or --task.');
     }
-    if (state.status === 'completed' && !force) {
+    const completedBtwWakeup =
+      state.status === 'completed' && !force && hasPendingBtwInbox(cwd);
+    if (state.status === 'completed' && !force && !completedBtwWakeup) {
       throw new Error(
         'This workspace run is already completed. Start a new run with --from-plan/--task, or pass --force to re-run idempotent finalize.',
       );
@@ -2085,6 +2123,24 @@ export async function runPipeline({
     state.config = { ...state.config, ...pickSavedConfig(config) };
     state.replanCount = state.replanCount || 0;
     state.replans = state.replans || [];
+    state.steeringCount = Number.isFinite(Number(state.steeringCount))
+      ? Math.max(0, Math.trunc(Number(state.steeringCount)))
+      : 0;
+    state.steeringHistory = Array.isArray(state.steeringHistory) ? state.steeringHistory : [];
+    state.steeringNotes = Array.isArray(state.steeringNotes)
+      ? state.steeringNotes.map(String).filter(Boolean)
+      : [];
+    state.activeSteering =
+      state.activeSteering && typeof state.activeSteering === 'object' ? state.activeSteering : null;
+    state.deltaCycle = Number.isFinite(Number(state.deltaCycle))
+      ? Math.max(0, Math.trunc(Number(state.deltaCycle)))
+      : 0;
+    if (completedBtwWakeup) {
+      completedBtwWakeupPending = true;
+      logger.info(
+        `[resume] Detected pending /super-orch-btw change(s) on a completed run — starting incremental phase #${state.deltaCycle + 1} (preserving baseCommit, publishedPrd, formalReportPath and calls).`,
+      );
+    }
     state.completedSteps = Array.isArray(state.completedSteps) ? state.completedSteps : [];
     state.steps = state.steps && typeof state.steps === 'object' ? state.steps : {};
     state.checkpoints = {
@@ -2748,6 +2804,103 @@ export async function runPipeline({
     return record;
   };
 
+  const drainBtwQueue = async ({ justFinishedStep = null, nextPlannedStep = null } = {}) => {
+    if (!hasPendingBtwInbox(cwd)) return { applied: false, restart: false };
+    let merged = null;
+    try {
+      merged = drainBtwInbox(cwd);
+    } catch (err) {
+      logger.warn(`[btw] Failed to drain steering inbox: ${err?.message || err}`);
+      return { applied: false, restart: false };
+    }
+    if (!merged) return { applied: false, restart: false };
+    const wasCompletedForApply = completedBtwWakeupPending;
+    completedBtwWakeupPending = false;
+    const result = applyBtwToState(cwd, state, merged, {
+      config,
+      git,
+      justFinishedStep,
+      nextPlannedStep,
+      wasCompleted: wasCompletedForApply,
+    });
+    const primaryId = merged.primaryId || merged.id;
+    if (!result.ok) {
+      const errorText = (result.errors || ['apply failed']).join('; ');
+      logger.err(`[btw] Failed to apply steering bundle(s) ${merged.mergedIds?.join(', ') || primaryId}: ${errorText}`);
+      try {
+        if (primaryId) {
+          writeBtwResult(cwd, primaryId, {
+            id: primaryId,
+            mergedIds: merged.mergedIds || (merged.id ? [merged.id] : []),
+            status: 'error',
+            error: errorText,
+            route: null,
+            at: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // result receipt is best-effort
+      }
+      return { applied: false, restart: false, error: errorText };
+    }
+    const summaryText = result.summary || merged.summary || '';
+    try {
+      if (primaryId) {
+        writeBtwResult(cwd, primaryId, {
+          id: primaryId,
+          mergedIds: result.ids || merged.mergedIds || [],
+          changeType: result.requestedChangeType,
+          effectiveChangeType: result.action,
+          action: result.action,
+          route: result.action,
+          summary: summaryText,
+          clearedSteps: result.clearedSteps || [],
+          forceVerifyOnSelfReview: Boolean(result.forceVerifyOnSelfReview),
+          needRefine: Boolean(result.needRefine),
+          steeringBaseCp: result.steeringBaseCp || null,
+          checkpoint: result.steeringBaseCp || null,
+          deltaFile: result.deltaFile || null,
+          mergedAuditReview: result.mergedAuditReview || null,
+          degradedFromRollback: Boolean(result.degradedFromRollback),
+          warnings: result.warnings || [],
+          message: `Absorbed steering change(s) ${result.ids.join(', ') || primaryId} (${result.action})`,
+          justFinishedStep,
+          nextPlannedStep,
+          at: new Date().toISOString(),
+        });
+      }
+    } catch (err) {
+      logger.warn(`[btw] Failed to write steering result receipt: ${err?.message || err}`);
+    }
+    try {
+      if (fs.existsSync(planPath)) {
+        const refreshed = inspectPlan(getPlanText());
+        if (refreshed.enabled) refreshLiveVerifyState(refreshed);
+      }
+    } catch {
+      // best-effort live coverage state refresh
+    }
+    saveState(cwd, state);
+    logger.ok(
+      `[btw] Absorbed steering change(s) ${result.ids.join(', ') || primaryId} (${result.requestedChangeType} -> ${result.action}): ${summaryText}${result.clearedSteps?.length ? ` · cleared=${result.clearedSteps.join(',')}` : ''}${result.steeringBaseCp ? ` · steeringBaseCp=${String(result.steeringBaseCp).slice(0, 8)}` : ''}${result.forceVerifyOnSelfReview ? ' · forceVerifyOnSelfReview=true' : ''}${result.needRefine ? ' · needRefine=true' : ''}`,
+    );
+    for (const warning of result.warnings || []) {
+      logger.warn(`[btw] ${warning}`);
+    }
+    syncOrcaBadge({
+      icon: '🎯',
+      tag: 'Steering',
+      comment: `Super-Orch 🎯 已吸收中途调整 (Steering ${result.action}): ${summaryText}${result.clearedSteps?.length ? ` · 新路线将重跑 ${result.clearedSteps.slice(0, 4).join(', ')}` : ' · 沿用当前路线'}`,
+      workspaceStatus: 'in-progress',
+    });
+    return {
+      applied: true,
+      restart: Boolean(result.restart),
+      result,
+      merged,
+    };
+  };
+
   const callAgy = async ({
     stageLabel,
     logicalStep = stageLabel,
@@ -3072,10 +3225,10 @@ export async function runPipeline({
         // best-effort document restore
       }
     };
-    const replanCasesExtraExcludes = getCasesExtraExcludes(beforeReplanPlan || '');
+    const replanRollbackExcludes = getProtectedRollbackExcludes(beforeReplanPlan || '');
     const beforeReplanFingerprint =
       typeof git.getWorkingTreeFingerprint === 'function'
-        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanCasesExtraExcludes })
+        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanRollbackExcludes })
         : null;
     let neoRes;
     try {
@@ -3093,7 +3246,7 @@ export async function runPipeline({
     }
     const afterReplanFingerprint =
       typeof git.getWorkingTreeFingerprint === 'function'
-        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanCasesExtraExcludes })
+        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanRollbackExcludes })
         : null;
     if (beforeReplanFingerprint && afterReplanFingerprint && beforeReplanFingerprint !== afterReplanFingerprint) {
       ensureReviewMetrics().sourceGuardTriggered += 1;
@@ -3168,8 +3321,8 @@ export async function runPipeline({
 
     if (decision === 'ROLLBACK_AND_REPLAN') {
       if (canRollback) {
-        git.rollbackWorkingTreeTo(cwd, rollbackRef, { extraExcludes: replanCasesExtraExcludes });
-        logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .ai/ and custom live cases file)`);
+        git.rollbackWorkingTreeTo(cwd, rollbackRef, { extraExcludes: replanRollbackExcludes });
+        logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .ai/, protected outputs and custom live cases file)`);
         // Remove partial stage response artifacts so stale claims cannot mislead later audits.
         const stageResponseMap = {
           self_review: 'self-review.md',
@@ -3402,7 +3555,10 @@ export async function runPipeline({
           stageLabel: `${stageLabel}_verify_fix_${attempt + 1}`,
           logicalStep: stageLabel,
           sessionKey,
-          prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
+          prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel, {
+            steeringNotes: state.steeringNotes,
+            activeSteering: state.activeSteering,
+          }),
           initialSessionId: state.sessions[sessionKey] || null,
           title: `Super-Orch verify-fix (${stageLabel} #${attempt + 1})`,
         });
@@ -3463,6 +3619,7 @@ export async function runPipeline({
   await reportOrcaAgentStatus({ state: 'working' });
 
   try {
+    stageLoop: while (true) {
     // =========================================================================
     // Stage 0: Product Documentation (PRD) generation, entry & confirmation gate
     // =========================================================================
@@ -3516,6 +3673,9 @@ export async function runPipeline({
       err.prdGateAlreadyNotified = true;
       throw err;
     };
+
+    const entryBtw = await drainBtwQueue({ justFinishedStep: null, nextPlannedStep: 'prd' });
+    if (entryBtw.restart) continue stageLoop;
 
     if (effectiveMode === 'task') {
       if (!isDone('prd')) {
@@ -3681,6 +3841,12 @@ export async function runPipeline({
       }
     }
 
+    const prdBtw = await drainBtwQueue({
+      justFinishedStep: isDone('prd_gate') ? 'prd_gate' : isDone('prd') ? 'prd' : null,
+      nextPlannedStep: 'plan',
+    });
+    if (prdBtw.restart) continue stageLoop;
+
     // =========================================================================
     // Stage 1: Initial Plan (Neo) — skipped if --from-plan with existing plan.md
     // =========================================================================
@@ -3771,6 +3937,12 @@ export async function runPipeline({
         saveState(cwd, state);
       }
     }
+
+    const planBtw = await drainBtwQueue({
+      justFinishedStep: isDone('plan') ? 'plan' : null,
+      nextPlannedStep: 'refine',
+    });
+    if (planBtw.restart) continue stageLoop;
 
     // =========================================================================
     // Stage 2: Challenge & Refine (DeepSeek <-> Neo, up to maxRefineRounds)
@@ -3945,6 +4117,11 @@ export async function runPipeline({
           ...(autoDefaultedCount > 0 ? { autoDefaultedCount } : {}),
           ...(guard.outOfScope ? { outOfScopePlanEdits: true } : {}),
         });
+        const refineAskBtw = await drainBtwQueue({
+          justFinishedStep: askStep,
+          nextPlannedStep: ansStep,
+        });
+        if (refineAskBtw.restart) continue stageLoop;
 
         if (noQuestions && lockedPlanReady && verifySectionReady && liveVerifyReady && askPrdReady && actualOpenQuestions === 0) {
           logger.ok(
@@ -4222,10 +4399,206 @@ export async function runPipeline({
         if (answerOut.summary) {
           logger.info(`  [Neo refine] ${answerOut.summary}`);
         }
+        const refineAnsBtw = await drainBtwQueue({
+          justFinishedStep: ansStep,
+          nextPlannedStep: round < config.maxRefineRounds ? `refine_${round + 1}_coder` : 'btw_refine',
+        });
+        if (refineAnsBtw.restart) continue stageLoop;
         if (locked) {
           logger.ok(`Plan locked after refine round ${round}`);
           break;
         }
+      }
+    }
+
+    const refineBtw = await drainBtwQueue({
+      justFinishedStep: isDone(`refine_${config.maxRefineRounds}_neo`)
+        ? `refine_${config.maxRefineRounds}_neo`
+        : state.refineLocked
+          ? 'refine_locked'
+          : null,
+      nextPlannedStep: 'btw_refine',
+    });
+    if (refineBtw.restart) continue stageLoop;
+
+    // Optional single read-only refine round requested via /super-orch-btw needRefine: true.
+    if (state.activeSteering?.needRefine && !isDone('btw_refine') && !isDone('implement')) {
+      setProgress('btw_refine', `${stageTag(2)} DeepSeek 只读核查增量方案 (btw_refine)`);
+      const btwPlanText = getPlanText();
+      const btwCasesInfo = getLiveCasesResolution(btwPlanText);
+      const btwCasesRel = btwCasesInfo.info.casesFileRelPath || btwCasesInfo.casesFile?.relPath || null;
+      const btwAskSnapshot = snapshotProtectedAiFiles(cwd, [
+        'plan.md',
+        'prd.md',
+        ...getLiveCasesProtectionEntries(btwPlanText),
+        ...getLiveAssetsProtectionEntries(),
+      ]);
+      const beforeBtwAskFingerprint =
+        typeof git.getWorkingTreeFingerprint === 'function'
+          ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+          : null;
+      try {
+        const refineAskRes = await callOpencode({
+          stageLabel: 'btw_refine_ask',
+          logicalStep: 'btw_refine',
+          sessionKey: 'coderRefine',
+          prompt: PROMPTS.coderRefine(1, 1, {
+            mode: state.mode || mode,
+            casesFile: btwCasesRel,
+            prdEnabled: state.prdEnabled,
+          }),
+          initialSessionId: null,
+          title: 'Super-Orch btw_refine (read-only)',
+          timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
+        });
+        const afterBtwAskFingerprint =
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+            : null;
+        restoreProtectedAiFiles(cwd, btwAskSnapshot, { logger, stageLabel: 'btw_refine_ask' });
+        if (
+          beforeBtwAskFingerprint &&
+          afterBtwAskFingerprint &&
+          beforeBtwAskFingerprint !== afterBtwAskFingerprint
+        ) {
+          ensureReviewMetrics().sourceGuardTriggered += 1;
+          saveState(cwd, state);
+          throw createTypedError(
+            'DeepSeek modified repository files outside .ai/ during btw_refine; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+            { kind: 'non_retryable', retryable: false },
+          );
+        }
+        const askParsed = parseRefineAskResult(refineAskRes.text, btwPlanText);
+        if (askParsed.source === 'json') {
+          const appended = appendQuestionsToPlan(btwPlanText, askParsed.questions, {
+            autoDefault: false,
+            markNoQuestions: askParsed.noQuestions && countOpenQuestions(btwPlanText) === 0,
+          });
+          if (appended.changed) {
+            fs.writeFileSync(planPath, appended.plan, 'utf8');
+          }
+        }
+        const btwPlanAfterAsk = getPlanText();
+        const btwAskNoQuestions = Boolean(
+          askParsed.noQuestions &&
+            (Array.isArray(askParsed.questions) ? askParsed.questions.length : 0) === 0,
+        );
+        const btwAskReadyForEarlyLock = Boolean(
+          btwAskNoQuestions &&
+            countOpenQuestions(btwPlanAfterAsk) === 0 &&
+            hasRealLockedPlan(btwPlanAfterAsk) &&
+            isVerifyReady(btwPlanAfterAsk, config) &&
+            isLiveVerifyPlanReady(btwPlanAfterAsk, { cwd, config }) &&
+            (!state.prdEnabled || isPrdFileReady()),
+        );
+        if (btwAskReadyForEarlyLock) {
+          logger.ok(
+            'DeepSeek reported no_questions during btw_refine and the plan is ready — locking early without Neo refine-answer.',
+          );
+          state.refineLocked = true;
+          state.refineUnresolvedWarning = null;
+          recordStepResult(state, 'btw_refine', {
+            skipped: true,
+            reason: 'no_questions_early_lock',
+            durationSec: refineAskRes.durationSec || 0,
+            usage: refineAskRes.usage ?? null,
+          });
+          saveState(cwd, state);
+        } else {
+          const btwAnswerSnapshot = snapshotProtectedAiFiles(cwd, [
+            ...getLiveAssetsProtectionEntries(),
+          ]).filter((item) => item.name !== 'plan.md' && item.name !== 'prd.md');
+          const btwAnswerExtraExcludes = getCasesExtraExcludes(btwPlanText);
+          const beforeBtwAnswerFingerprint =
+            typeof git.getWorkingTreeFingerprint === 'function'
+              ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: btwAnswerExtraExcludes })
+              : null;
+          const ansRes = await callAgy({
+            stageLabel: 'btw_refine_answer',
+            logicalStep: 'btw_refine',
+            prompt: PROMPTS.neoRefineAnswer(1, 1, {
+              casesFile: btwCasesRel,
+              prdEnabled: state.prdEnabled,
+            }),
+            schemaName: 'btw-refine-answer',
+            schemaObj: REFINE_ANSWER_SCHEMA,
+          });
+          const btwAnswerExtraExcludesAfter = (() => {
+            const set = new Set(btwAnswerExtraExcludes);
+            try {
+              const planAfter = getPlanText();
+              const info = inspectPlan(planAfter);
+              const rel = info.casesFileRelPath || info.casesFile?.relPath;
+              if (rel && !rel.startsWith('.ai/') && !set.has(rel)) set.add(rel);
+            } catch {
+              // fall back to pre-answer excludes
+            }
+            return [...set];
+          })();
+          const afterBtwAnswerFingerprint =
+            typeof git.getWorkingTreeFingerprint === 'function'
+              ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: btwAnswerExtraExcludesAfter })
+              : null;
+          restoreProtectedAiFiles(cwd, btwAnswerSnapshot, { logger, stageLabel: 'btw_refine_answer' });
+          if (
+            beforeBtwAnswerFingerprint &&
+            afterBtwAnswerFingerprint &&
+            beforeBtwAnswerFingerprint !== afterBtwAnswerFingerprint
+          ) {
+            ensureReviewMetrics().sourceGuardTriggered += 1;
+            saveState(cwd, state);
+            throw createTypedError(
+              'Neo modified repository files outside .ai/ during btw_refine; refusing to continue. Inspect `git status`, restore source files, and run `super-orch --resume`.',
+              { kind: 'non_retryable', retryable: false },
+            );
+          }
+          const answerOut = ansRes.structuredOutput || {};
+          if (Boolean(answerOut.needs_human)) {
+            state.refineNeedsHuman = {
+              round: 1,
+              summary: answerOut.summary ?? 'Human decision required during btw_refine',
+              at: new Date().toISOString(),
+            };
+            saveState(cwd, state);
+            const err = new Error(
+              `Neo requested human input during btw_refine: ${state.refineNeedsHuman.summary}. Resolve it and run \`super-orch --resume\`.`,
+            );
+            err.needsHuman = true;
+            err.retryable = false;
+            throw err;
+          }
+          const btwRefinePlan = getPlanText();
+          state.refineLocked = Boolean(
+            answerOut.locked &&
+              hasRealLockedPlan(btwRefinePlan) &&
+              isVerifyReady(btwRefinePlan, config) &&
+              isLiveVerifyPlanReady(btwRefinePlan, { cwd, config }),
+          );
+          if (state.refineLocked) state.refineUnresolvedWarning = null;
+          recordStepResult(state, 'btw_refine', {
+            runner: 'agy',
+            durationSec: (refineAskRes.durationSec || 0) + (ansRes.durationSec || 0),
+            usage: ansRes.usage ?? refineAskRes.usage ?? null,
+            conversationId: ansRes.conversationId || null,
+            summary: answerOut.summary ?? null,
+            locked: state.refineLocked,
+          });
+          saveState(cwd, state);
+        }
+        const btwRefineBtw = await drainBtwQueue({
+          justFinishedStep: 'btw_refine',
+          nextPlannedStep: 'input_gate',
+        });
+        if (btwRefineBtw.restart) continue stageLoop;
+      } catch (btwRefineErr) {
+        if (btwRefineErr?.errorKind === 'non_retryable' || btwRefineErr?.needsHuman) throw btwRefineErr;
+        logger.warn(`[btw_refine] Refine pass failed (non-fatal): ${btwRefineErr?.message || btwRefineErr}`);
+        recordStepResult(state, 'btw_refine', {
+          skipped: true,
+          reason: 'runner_error',
+          warning: btwRefineErr?.message || String(btwRefineErr),
+        });
+        saveState(cwd, state);
       }
     }
 
@@ -4336,7 +4709,7 @@ export async function runPipeline({
       const auditPlanTextBefore = auditPlanTextForDiff;
       const auditCasesInfo = getLiveCasesResolution(auditPlanTextBefore);
       const auditCasesRel = auditCasesInfo.info.casesFileRelPath || auditCasesInfo.casesFile?.relPath || null;
-      const auditCasesExtraExcludes = getCasesExtraExcludes(auditPlanTextBefore);
+      const auditRollbackExtraExcludes = getProtectedRollbackExcludes(auditPlanTextBefore);
       const auditCasesSnapshot = snapshotProtectedAiFiles(cwd, [
         ...(state.prdEnabled ? ['prd.md'] : []),
         ...getLiveCasesProtectionEntries(),
@@ -4344,7 +4717,12 @@ export async function runPipeline({
       ]).filter((item) => !PROTECTED_CODER_AI_FILES.includes(item.name));
       const prompt =
         round === 1
-          ? PROMPTS.neoAudit1({ casesFile: auditCasesRel, prdEnabled: state.prdEnabled })
+          ? PROMPTS.neoAudit1({
+              casesFile: auditCasesRel,
+              prdEnabled: state.prdEnabled,
+              steeringNotes: state.steeringNotes,
+              activeSteering: state.activeSteering,
+            })
           : PROMPTS.neoAudit2({
               round,
               prevReviewFile: prevReviewFile || `.ai/review-${round - 1}.md`,
@@ -4352,6 +4730,8 @@ export async function runPipeline({
               isFinalRound,
               casesFile: auditCasesRel,
               prdEnabled: state.prdEnabled,
+              steeringNotes: state.steeringNotes,
+              activeSteering: state.activeSteering,
             });
       const res = await callAgy({
         stageLabel: stepName,
@@ -4377,7 +4757,7 @@ export async function runPipeline({
         if (effectiveToRef && typeof git.rollbackWorkingTreeTo === 'function') {
           try {
             restored = git.rollbackWorkingTreeTo(cwd, effectiveToRef, {
-              extraExcludes: auditCasesExtraExcludes,
+              extraExcludes: auditRollbackExtraExcludes,
             });
           } catch {
             restored = false;
@@ -4504,8 +4884,17 @@ export async function runPipeline({
         sessionKey: `coderFix${round}`,
         initialPrompt:
           round === 1
-            ? PROMPTS.coderFixAudit1({ casesFile: casesRelPath })
-            : PROMPTS.coderFixAudit2({ round, casesFile: casesRelPath }),
+            ? PROMPTS.coderFixAudit1({
+                casesFile: casesRelPath,
+                steeringNotes: state.steeringNotes,
+                activeSteering: state.activeSteering,
+              })
+            : PROMPTS.coderFixAudit2({
+                round,
+                casesFile: casesRelPath,
+                steeringNotes: state.steeringNotes,
+                activeSteering: state.activeSteering,
+              }),
         initialTitle: round === 1 ? 'Super-Orch fix-1' : round === 2 ? 'Super-Orch fix-2 (final)' : `Super-Orch fix-${round} (final)`,
         rollbackRef,
         canSafeRollback: Boolean(rollbackRef),
@@ -4579,7 +4968,12 @@ export async function runPipeline({
     // Validates Required Human Inputs (.ai/live-inputs.local.env template/readiness)
     // and Android/adb environment prerequisites without rerunning refine on --resume.
     // =========================================================================
-    if (!isDone('input_gate') && !isDone('implement')) {
+    const rerunInputGateForPatchBtw = Boolean(
+      state.activeSteering?.changeType === 'patch_tests' &&
+        state.activeSteering?.clearInputGate &&
+        !isDone('input_gate'),
+    );
+    if (!isDone('input_gate') && (!isDone('implement') || rerunInputGateForPatchBtw)) {
       const gatePlanText = getPlanText();
       const gateInfo = inspectPlan(gatePlanText);
       if (config.liveVerify !== false && gateInfo.enabled) {
@@ -4777,19 +5171,55 @@ export async function runPipeline({
         saveState(cwd, state);
       }
     }
+    if (
+      state.activeSteering &&
+      state.activeSteering.clearInputGate &&
+      isDone('input_gate')
+    ) {
+      state.activeSteering.clearInputGate = false;
+      saveState(cwd, state);
+    }
+
+    const inputGateBtw = await drainBtwQueue({
+      justFinishedStep: isDone('input_gate') ? 'input_gate' : null,
+      nextPlannedStep: 'implement',
+    });
+    if (inputGateBtw.restart) continue stageLoop;
 
     // =========================================================================
     // Stage 3: Implement (DeepSeek) + Verify Circuit Breaker + Bounded Replan + CP0
     // =========================================================================
     if (!isDone('implement')) {
       setProgress('implement', `${stageTag(3)} DeepSeek 按 Locked Plan 实施编码`);
+      const implementSteering = state.activeSteering && typeof state.activeSteering === 'object' ? state.activeSteering : null;
+      const incrementalImplement = Boolean(
+        implementSteering?.incrementalImplement && implementSteering?.deltaFile,
+      );
+      const implementRollbackRef = incrementalImplement
+        ? implementSteering.steeringBaseCp || state.baseCommit
+        : state.baseCommit;
+      const implementCanRollback = incrementalImplement
+        ? Boolean(implementSteering.steeringBaseCp)
+        : Boolean(state.baseCommit && !state.startedDirty);
       const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
         stageLabel: 'implement',
         sessionKey: 'coderImpl',
-        initialPrompt: PROMPTS.coderImplement(),
-        initialTitle: 'Super-Orch implement',
-        rollbackRef: state.baseCommit,
-        canSafeRollback: Boolean(state.baseCommit && !state.startedDirty),
+        initialPrompt: incrementalImplement
+          ? PROMPTS.coderDeltaImplement({
+              deltaFile: implementSteering.deltaFile,
+              seq: implementSteering.seq,
+              steeringBaseCp: implementSteering.steeringBaseCp,
+              mergedReviewFile: implementSteering.mergedAuditReview || null,
+              steeringNotes: state.steeringNotes,
+              activeSteering: implementSteering,
+            })
+          : PROMPTS.coderImplement({
+              steeringNotes: state.steeringNotes,
+              activeSteering: implementSteering,
+            }),
+        initialTitle: incrementalImplement ? 'Super-Orch incremental implement' : 'Super-Orch implement',
+        rollbackRef: implementRollbackRef,
+        canSafeRollback: implementCanRollback,
       });
       const cp0 = git.createCheckpoint(cwd, 'checkpoint-0 after implement', {
         extraExcludes: getCasesExtraExcludes(),
@@ -4803,10 +5233,18 @@ export async function runPipeline({
         verifyRetries: retries,
         replans,
         checkpoint: cp0,
+        ...(incrementalImplement
+          ? { incremental: true, deltaFile: implementSteering.deltaFile, steeringBaseCp: implementSteering.steeringBaseCp }
+          : {}),
         ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
       });
       saveState(cwd, state);
     }
+    const implementBtw = await drainBtwQueue({
+      justFinishedStep: 'implement',
+      nextPlannedStep: 'self_review',
+    });
+    if (implementBtw.restart) continue stageLoop;
 
     // =========================================================================
     // Stage 4: Objective Self-Review (Fresh DeepSeek Session) + Verify + CP1
@@ -4835,13 +5273,20 @@ export async function runPipeline({
         await runCoderStageWithVerifyAndReplan({
           stageLabel: 'self_review',
           sessionKey: 'coderSelfReview',
-          initialPrompt: PROMPTS.coderSelfReviewFresh({ casesFile: selfCasesRel, prdEnabled: state.prdEnabled }),
+          initialPrompt: PROMPTS.coderSelfReviewFresh({
+            casesFile: selfCasesRel,
+            prdEnabled: state.prdEnabled,
+            steeringNotes: state.steeringNotes,
+            activeSteering: state.activeSteering,
+          }),
           initialTitle: 'Super-Orch self-review (fresh)',
           forceFreshInitial: true,
           rollbackRef: selfRollbackRef,
           canSafeRollback: canRollbackSelf,
           protectedAiExtras: ['self.diff'],
-          skipVerifyIfUnchanged: Boolean(state.checkpoints.cp0),
+          skipVerifyIfUnchanged: Boolean(
+            state.checkpoints.cp0 && !state.activeSteering?.forceVerifyOnSelfReview,
+          ),
         });
 
       const rm = ensureReviewMetrics();
@@ -4867,8 +5312,17 @@ export async function runPipeline({
         checkpoint: cp1,
         ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
       });
+      if (state.activeSteering?.forceVerifyOnSelfReview) {
+        delete state.activeSteering.forceVerifyOnSelfReview;
+        state.activeSteering.forceVerifyClearedAt = new Date().toISOString();
+      }
       saveState(cwd, state);
     }
+    const selfReviewBtw = await drainBtwQueue({
+      justFinishedStep: 'self_review',
+      nextPlannedStep: 'audit_1',
+    });
+    if (selfReviewBtw.restart) continue stageLoop;
 
     // =========================================================================
     // Stage 5: Audit 1 (Neo) + Fix 1 (DeepSeek) + Verify + CP2
@@ -4883,6 +5337,11 @@ export async function runPipeline({
         isFinalRound: maxAuditRounds === 1,
       });
     }
+    const audit1Btw = await drainBtwQueue({
+      justFinishedStep: 'audit_1',
+      nextPlannedStep: 'fix_1',
+    });
+    if (audit1Btw.restart) continue stageLoop;
 
     if (!isDone('fix_1')) {
       const audit1Info = state.steps.audit_1 || {};
@@ -4900,6 +5359,11 @@ export async function runPipeline({
         hasActionItems: hasAudit1ActionItems,
       });
     }
+    const fix1Btw = await drainBtwQueue({
+      justFinishedStep: 'fix_1',
+      nextPlannedStep: 'audit_2',
+    });
+    if (fix1Btw.restart) continue stageLoop;
 
     // =========================================================================
     // Stage 6: Conditional Audit 2 (+ optional Audit 3 when maxAuditRounds >= 3)
@@ -4945,6 +5409,11 @@ export async function runPipeline({
         });
       }
     }
+    const audit2Btw = await drainBtwQueue({
+      justFinishedStep: 'audit_2',
+      nextPlannedStep: 'fix_2',
+    });
+    if (audit2Btw.restart) continue stageLoop;
 
     if (!isDone('fix_2')) {
       const audit2Info = state.steps.audit_2 || {};
@@ -4962,6 +5431,11 @@ export async function runPipeline({
         hasActionItems: needFix2,
       });
     }
+    const fix2Btw = await drainBtwQueue({
+      justFinishedStep: 'fix_2',
+      nextPlannedStep: 'audit_3',
+    });
+    if (fix2Btw.restart) continue stageLoop;
 
     // Optional Audit 3 + Fix 3 when maxAuditRounds >= 3 and blocking issues or fix_2 replan remain.
     const audit2InfoForR3 = state.steps.audit_2 || {};
@@ -4991,6 +5465,11 @@ export async function runPipeline({
           isFinalRound: true,
         });
       }
+      const audit3Btw = await drainBtwQueue({
+        justFinishedStep: 'audit_3',
+        nextPlannedStep: 'fix_3',
+      });
+      if (audit3Btw.restart) continue stageLoop;
 
       if (!isDone('fix_3')) {
         const audit3Info = state.steps.audit_3 || {};
@@ -5007,7 +5486,18 @@ export async function runPipeline({
           hasActionItems: needFix3,
         });
       }
+      const fix3Btw = await drainBtwQueue({
+        justFinishedStep: 'fix_3',
+        nextPlannedStep: 'live_verify',
+      });
+      if (fix3Btw.restart) continue stageLoop;
     }
+
+    const auditStageBtw = await drainBtwQueue({
+      justFinishedStep: isDone('fix_2') ? 'fix_2' : isDone('audit_2') ? 'audit_2' : null,
+      nextPlannedStep: 'live_verify',
+    });
+    if (auditStageBtw.restart) continue stageLoop;
 
     // Track final audit verdict & unresolved warning before Finalize / Strict Audit gate.
     const executedAuditRounds = [1, 2, 3]
@@ -5211,7 +5701,10 @@ export async function runPipeline({
           stageLabel: `${stageLabel}_verify_fix_${attempt + 1}`,
           logicalStep,
           sessionKey,
-          prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
+          prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel, {
+            steeringNotes: state.steeringNotes,
+            activeSteering: state.activeSteering,
+          }),
           initialSessionId: state.sessions[sessionKey] || null,
           title: `Super-Orch verify-fix (${stageLabel} #${attempt + 1})`,
         });
@@ -5491,7 +5984,7 @@ export async function runPipeline({
             const postLiveCasesRes = getLiveCasesResolution(planTextNow);
             const postLiveCasesRel =
               postLiveCasesRes.info.casesFileRelPath || postLiveCasesRes.casesFile?.relPath || null;
-            const postLiveCasesExtraExcludes = getCasesExtraExcludes(planTextNow);
+            const postLiveRollbackExtraExcludes = getProtectedRollbackExcludes(planTextNow);
             const auditProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
               'e2e-report.md',
               'live-fix-response.md',
@@ -5510,6 +6003,8 @@ export async function runPipeline({
                 diffPath: '.ai/review-post-live.diff',
                 casesFile: postLiveCasesRel,
                 prdEnabled: state.prdEnabled,
+                steeringNotes: state.steeringNotes,
+                activeSteering: state.activeSteering,
               }),
               schemaName: 'audit-post-live-verdict',
               schemaObj: AUDIT_VERDICT_SCHEMA,
@@ -5530,7 +6025,7 @@ export async function runPipeline({
               if (rollbackTarget && typeof git.rollbackWorkingTreeTo === 'function') {
                 try {
                   restored = git.rollbackWorkingTreeTo(cwd, rollbackTarget, {
-                    extraExcludes: postLiveCasesExtraExcludes,
+                    extraExcludes: postLiveRollbackExtraExcludes,
                   });
                 } catch {
                   restored = false;
@@ -5595,6 +6090,11 @@ export async function runPipeline({
               ...(restoredAudit.length > 0 ? { protectedAiRestored: restoredAudit } : {}),
             });
             saveState(cwd, state);
+            const postLiveAuditBtw = await drainBtwQueue({
+              justFinishedStep: 'audit_post_live',
+              nextPlannedStep: 'fix_post_live',
+            });
+            if (postLiveAuditBtw.restart) continue stageLoop;
             const hasPostActionItems =
               audit.actionItemsCount > 0 || audit.blockingCount > 0 || audit.verdict === 'RE_REVIEW';
             if (hasPostActionItems) {
@@ -5628,7 +6128,11 @@ export async function runPipeline({
               stageLabel: 'fix_post_live',
               logicalStep: 'fix_post_live',
               sessionKey: 'coderFixPostLive',
-              initialPrompt: PROMPTS.coderFixPostLive({ casesFile: postFixCasesRel }),
+              initialPrompt: PROMPTS.coderFixPostLive({
+                casesFile: postFixCasesRel,
+                steeringNotes: state.steeringNotes,
+                activeSteering: state.activeSteering,
+              }),
               initialTitle: 'Super-Orch fix-post-live',
               forceFreshInitial: true,
               protectedExtras: ['live-fix-response.md'],
@@ -5714,6 +6218,11 @@ export async function runPipeline({
             progress.lastStatus = null;
             saveState(cwd, state);
             logger.ok('[fix_post_live] checkpoint cp6 recorded; scheduling final live_verify confirmation.');
+            const fixPostLiveBtw = await drainBtwQueue({
+              justFinishedStep: 'fix_post_live',
+              nextPlannedStep: 'live_verify',
+            });
+            if (fixPostLiveBtw.restart) continue stageLoop;
             continue;
           }
 
@@ -5831,6 +6340,8 @@ export async function runPipeline({
               adbSerial: planInfo.adbSerial || null,
               androidPackage: planInfo.androidPackage || null,
               prdEnabled: state.prdEnabled,
+              steeringNotes: state.steeringNotes,
+              activeSteering: state.activeSteering,
             });
             const beforeFp = fingerprint();
             const liveProtectedSnapshot = snapshotProtectedAiFiles(cwd, [
@@ -5943,6 +6454,16 @@ export async function runPipeline({
           logger.info(
             `[live_verify_r${attemptNum}] status=${parsedRes.status} (passed=${parsedRes.passedCount}, failed=${parsedRes.failedCount}, blocked=${parsedRes.blockedCount}${parsedRes.driversUsed.length ? `, drivers=${parsedRes.driversUsed.join('+')}` : ''})`,
           );
+          const liveAttemptBtw = await drainBtwQueue({
+            justFinishedStep: 'live_verify',
+            nextPlannedStep:
+              parsedRes.status === 'PASS'
+                ? 'audit_post_live'
+                : parsedRes.status === 'FAIL'
+                  ? 'live_fix'
+                  : 'live_verify',
+          });
+          if (liveAttemptBtw.restart) continue stageLoop;
 
           if (
             parsedRes.fallbackRequested &&
@@ -6275,6 +6796,8 @@ export async function runPipeline({
               maxRounds: maxLiveFixRounds,
               fixRound: fixRoundNum,
               casesFile: liveFixCasesRel,
+              steeringNotes: state.steeringNotes,
+              activeSteering: state.activeSteering,
             }),
             initialTitle: `Super-Orch live_fix #${fixRoundNum}`,
             forceFreshInitial: true,
@@ -6511,6 +7034,11 @@ export async function runPipeline({
               logger.ok(
                 `[${triageStageLabel}] decision=PATCH_TEST_CASES — independent cases file updated${casesRejected ? ' (invalid/coverage-reducing update rejected and restored)' : ''}; zero business code change, skipping static verify and fix-round consumption.`,
               );
+              const triagePatchBtw = await drainBtwQueue({
+                justFinishedStep: 'live_triage',
+                nextPlannedStep: 'live_verify',
+              });
+              if (triagePatchBtw.restart) continue stageLoop;
               continue;
             }
 
@@ -6536,6 +7064,8 @@ export async function runPipeline({
                 guidance: true,
                 fixRound: fixRoundNum,
                 casesFile: liveFixCasesRel,
+                steeringNotes: state.steeringNotes,
+                activeSteering: state.activeSteering,
               }),
               initialTitle: `Super-Orch live_fix guidance #${fixRoundNum}`,
               forceFreshInitial: true,
@@ -6596,6 +7126,11 @@ export async function runPipeline({
             logger.ok(
               `[${triageStageLabel}] decision=PATCH_CODE_GUIDANCE — localized fix applied and static verify passed; re-running live_verify.`,
             );
+            const liveFixGuidanceBtw = await drainBtwQueue({
+              justFinishedStep: 'live_fix',
+              nextPlannedStep: 'live_verify',
+            });
+            if (liveFixGuidanceBtw.restart) continue stageLoop;
             continue;
           }
           if (fixRes.verifyFailed) {
@@ -6638,10 +7173,21 @@ export async function runPipeline({
           logger.ok(
             `[live_fix_r${fixRoundNum}] static verify passed and checkpoint cp5 recorded; re-running live_verify.`,
           );
+          const liveFixBtw = await drainBtwQueue({
+            justFinishedStep: 'live_fix',
+            nextPlannedStep: 'live_verify',
+          });
+          if (liveFixBtw.restart) continue stageLoop;
           continue;
         }
       }
     }
+
+    const liveVerifyBtw = await drainBtwQueue({
+      justFinishedStep: isDone('live_verify') ? 'live_verify' : null,
+      nextPlannedStep: 'live_promote',
+    });
+    if (liveVerifyBtw.restart) continue stageLoop;
 
     // =========================================================================
     // Stage 7 Post-Live Asset Promotion (deterministic 5-gate, no auto-commit)
@@ -6789,6 +7335,12 @@ export async function runPipeline({
       }
     }
 
+    const syncPrdBtw = await drainBtwQueue({
+      justFinishedStep: isDone('live_promote') ? 'live_promote' : null,
+      nextPlannedStep: 'sync_prd',
+    });
+    if (syncPrdBtw.restart) continue stageLoop;
+
     // =========================================================================
     // Stage C: Final PRD anti-drift sync (before squash soft reset)
     // =========================================================================
@@ -6811,7 +7363,7 @@ export async function runPipeline({
         ...getLiveCasesProtectionEntries(),
         ...getLiveTestsReportProtectionEntries(),
       ]);
-      const syncExtraExcludes = getCasesExtraExcludes(getPlanText());
+      const syncExtraExcludes = getProtectedRollbackExcludes(getPlanText());
       const syncFingerprintExcludes = [`${liveTestsDirRel}/local`];
       const canSafeSyncRollback = Boolean(
         git.isGitRepo(cwd) &&
@@ -6932,7 +7484,10 @@ export async function runPipeline({
           const syncRes = await callOpencode({
             stageLabel: 'sync_prd',
             logicalStep: 'sync_prd',
-            prompt: PROMPTS.coderSyncPrd(),
+            prompt: PROMPTS.coderSyncPrd({
+              steeringNotes: state.steeringNotes,
+              activeSteering: state.activeSteering,
+            }),
             initialSessionId: null,
             title: 'Super-Orch sync-prd',
             timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
@@ -7013,6 +7568,11 @@ export async function runPipeline({
       recordStepResult(state, 'sync_prd', syncRecord || { changed: false });
       saveState(cwd, state);
     }
+    const syncPrdDoneBtw = await drainBtwQueue({
+      justFinishedStep: isDone('sync_prd') ? 'sync_prd' : null,
+      nextPlannedStep: 'report',
+    });
+    if (syncPrdDoneBtw.restart) continue stageLoop;
 
     // =========================================================================
     // Finalize: squash WIP checkpoints, distill report, archive, publish formal report
@@ -7077,6 +7637,8 @@ export async function runPipeline({
             promoteSummary: state.livePromoteSummary,
             suiteSelection: state.liveVerifyCoverage?.suiteSelection || null,
             prdEnabled: state.prdEnabled,
+            steeringNotes: state.steeringNotes,
+            activeSteering: state.activeSteering,
           }),
           initialSessionId: null,
           title: 'Super-Orch report',
@@ -7125,6 +7687,11 @@ export async function runPipeline({
       }
       saveState(cwd, state);
     }
+    const reportBtw = await drainBtwQueue({
+      justFinishedStep: isDone('report') ? 'report' : null,
+      nextPlannedStep: 'publish_prd',
+    });
+    if (reportBtw.restart) continue stageLoop;
 
     const finalizeNow = new Date();
     state.finishedAt = finalizeNow.toISOString();
@@ -7149,12 +7716,29 @@ export async function runPipeline({
         );
         recordStepResult(state, 'publish_prd', { skipped: true, reason: 'secret_guard' });
       } else {
+        let prdPublishSourcePath = state.prdSourcePath || null;
+        let prdPublishSourceInside = Boolean(state.prdSourceInsidePrdDir);
+        const existingPublishedPrdFull = state.publishedPrd?.fullPath
+          ? path.isAbsolute(String(state.publishedPrd.fullPath))
+            ? path.resolve(String(state.publishedPrd.fullPath))
+            : path.resolve(cwd, String(state.publishedPrd.fullPath))
+          : null;
+        if (existingPublishedPrdFull && fs.existsSync(existingPublishedPrdFull) && config.prdDir) {
+          const prdDirAbs = path.isAbsolute(String(config.prdDir))
+            ? path.resolve(String(config.prdDir))
+            : path.resolve(cwd, String(config.prdDir));
+          const relToPrdDir = path.relative(prdDirAbs, existingPublishedPrdFull);
+          if (relToPrdDir && !relToPrdDir.startsWith('..') && !path.isAbsolute(relToPrdDir)) {
+            prdPublishSourcePath = existingPublishedPrdFull;
+            prdPublishSourceInside = true;
+          }
+        }
         const publishedPrd = publishFormalPrd(cwd, {
           prdDir: config.prdDir,
           slug,
           prdPath,
-          sourcePath: state.prdSourcePath || null,
-          sourceInsidePrdDir: Boolean(state.prdSourceInsidePrdDir),
+          sourcePath: prdPublishSourcePath,
+          sourceInsidePrdDir: prdPublishSourceInside,
           now: finalizeNow,
         });
         if (publishedPrd) {
@@ -7226,6 +7810,7 @@ export async function runPipeline({
         slug,
         reportPath,
         now: finalizeNow,
+        existingTargetPath: state.formalReportPath || null,
       });
       if (published) {
         formalReportPath = published.displayPath;
@@ -7280,6 +7865,12 @@ export async function runPipeline({
       logger.info(`[finalize] Run archive already exists at ${archiveDir} — skipping duplicate archive.`);
     }
 
+    const finalBtw = await drainBtwQueue({
+      justFinishedStep: isDone('archive') ? 'archive' : isDone('publish') ? 'publish' : null,
+      nextPlannedStep: 'completed',
+    });
+    if (finalBtw.restart) continue stageLoop;
+
     state.status = 'completed';
     state.currentStep = null;
     state.finishedAt = new Date().toISOString();
@@ -7309,15 +7900,20 @@ export async function runPipeline({
     const unresolvedRound = unresolvedReview?.stage?.replace('audit_', '') || '2';
     const unresolvedHasBlocking = Number(unresolvedReview?.blockingCount || 0) > 0;
     const doneIcon = unresolvedHasBlocking ? '⚠️' : '✅';
-    const doneComment = unresolvedReview
-      ? unresolvedHasBlocking
-        ? `⚠️ Super-Orch 完成但终审仍有 ${unresolvedReview.blockingCount} 个 blocking 未复审 · 请查看 .ai/review-${unresolvedRound}.md 与 .ai/report.md`
+    const steeringCommentSuffix =
+      state.steeringCount > 0
+        ? ` · 🎯 Steering×${state.steeringCount}${state.deltaCycle ? ` (deltaCycle=${state.deltaCycle})` : ''}`
+        : '';
+    const doneComment =
+      (unresolvedReview
+        ? unresolvedHasBlocking
+          ? `⚠️ Super-Orch 完成但终审仍有 ${unresolvedReview.blockingCount} 个 blocking 未复审 · 请查看 .ai/review-${unresolvedRound}.md 与 .ai/report.md`
+          : formalReportPath
+            ? `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 报告已写入 ${formalReportPath}`
+            : `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 请查看 .ai/review-${unresolvedRound}.md 与 .ai/report.md`
         : formalReportPath
-          ? `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 报告已写入 ${formalReportPath}`
-          : `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 请查看 .ai/review-${unresolvedRound}.md 与 .ai/report.md`
-      : formalReportPath
-        ? `✅ Super-Orch 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
-        : `✅ Super-Orch 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
+          ? `✅ Super-Orch 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
+          : `✅ Super-Orch 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`) + steeringCommentSuffix;
     syncOrcaBadge({
       icon: doneIcon,
       comment: doneComment,
@@ -7351,6 +7947,7 @@ export async function runPipeline({
       archiveDir,
       formalReportPath,
     };
+    }
   } catch (err) {
     const safeErrMessage = redactWithCurrentSecrets(err?.message || 'Unknown error');
     if (err && typeof err === 'object' && err.message !== safeErrMessage) {

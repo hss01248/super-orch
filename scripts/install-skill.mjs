@@ -6,23 +6,31 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const srcSkill = path.join(repoRoot, 'skill', 'super-orch', 'SKILL.md');
+const skills = [
+  { name: 'super-orch', src: path.join(repoRoot, 'skill', 'super-orch', 'SKILL.md') },
+  { name: 'super-orch-btw', src: path.join(repoRoot, 'skill', 'super-orch-btw', 'SKILL.md') },
+];
 
-if (!fs.existsSync(srcSkill)) {
-  console.error(`Source skill not found: ${srcSkill}`);
-  process.exit(1);
+for (const skill of skills) {
+  if (!fs.existsSync(skill.src)) {
+    console.error(`Source skill not found: ${skill.src}`);
+    process.exit(1);
+  }
 }
 
 const home = os.homedir();
-const targets = [
-  path.join(home, '.agents', 'skills', 'super-orch', 'SKILL.md'),
-  path.join(home, '.gemini', 'config', 'skills', 'super-orch', 'SKILL.md'),
+const skillRoots = [
+  path.join(home, '.agents', 'skills'),
+  path.join(home, '.gemini', 'config', 'skills'),
 ];
 
-for (const dest of targets) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(srcSkill, dest);
-  console.log(`Installed skill -> ${dest}`);
+for (const root of skillRoots) {
+  for (const skill of skills) {
+    const dest = path.join(root, skill.name, 'SKILL.md');
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(skill.src, dest);
+    console.log(`Installed skill -> ${dest}`);
+  }
 }
 
 // Clean up legacy pre-rename deepflow/duoflow/superorch skill directories to avoid duplicate slash commands

@@ -7346,7 +7346,9 @@ test('live-verify: detectSurfacesFromScope detects Android changes and preflight
     const info = inspectLiveVerificationPlan(plan, { cwd: dir });
     assert.equal(info.scopeAndroidUncovered, true);
     assert.equal(isLiveVerifyPlanReady(plan, { cwd: dir }), false);
-    const preflight = preflightPlan(dir, plan, resolveConfig(dir));
+    const preflight = preflightPlan(dir, plan, resolveConfig(dir), {
+      probeLiveEnv: () => ({ ok: false, blockedReason: 'adb_no_online_device', humanAction: 'mock', details: {} }),
+    });
     assert.equal(preflight.liveVerifyReady, false);
     assert.ok(
       preflight.notes.some((n) =>

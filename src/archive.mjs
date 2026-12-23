@@ -179,6 +179,29 @@ export function cleanStaleRunArtifacts(cwd, { cleanPrd = false, preservePaths = 
       }
     }
   }
+  // Clean stale /super-orch-btw steering artifacts (queue + incremental delta files) on a new task start.
+  try {
+    const btwDir = path.join(aiDir, 'btw');
+    if (fs.existsSync(btwDir) && !preserved.has(path.resolve(btwDir))) {
+      fs.rmSync(btwDir, { recursive: true, force: true });
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    for (const entry of fs.readdirSync(aiDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^btw-delta-.*\.md$/i.test(entry.name)) continue;
+      const full = path.join(aiDir, entry.name);
+      if (preserved.has(path.resolve(full))) continue;
+      try {
+        fs.unlinkSync(full);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
   const artifactsDir = path.join(aiDir, 'e2e-artifacts');
   if (fs.existsSync(artifactsDir)) {
     try {
@@ -217,6 +240,50 @@ export function archiveRunArtifacts(cwd, { slug, now = new Date(), liveCasesFile
       fs.copyFileSync(src, path.join(destDir, fileName));
       copied.push(fileName);
     }
+  }
+
+  // Archive /super-orch-btw incremental delta files.
+  try {
+    for (const entry of fs.readdirSync(aiDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^btw-delta-.*\.md$/i.test(entry.name)) continue;
+      if (isExcludedLocalInputFile(entry.name)) continue;
+      const src = path.join(aiDir, entry.name);
+      fs.copyFileSync(src, path.join(destDir, entry.name));
+      if (!copied.includes(entry.name)) copied.push(entry.name);
+    }
+  } catch {
+    // ignore btw delta archive failures
+  }
+
+  // Archive sanitized /super-orch-btw processed bundle metadata (strictly excluding any
+  // local sensitive env/profile/json files even if someone placed one there manually).
+  try {
+    const processedRoot = path.join(aiDir, 'btw', 'processed');
+    if (fs.existsSync(processedRoot) && fs.statSync(processedRoot).isDirectory()) {
+      const walkProcessed = (current) => {
+        for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+          const full = path.join(current, entry.name);
+          const relToAi = path.relative(aiDir, full).replace(/\\/g, '/');
+          if (isExcludedPrivateLivePath(relToAi) || relToAi.split('/').some((seg) => isExcludedLocalInputFile(seg))) {
+            continue;
+          }
+          if (entry.isDirectory()) {
+            walkProcessed(full);
+          } else if (entry.isFile()) {
+            const rel = relToAi.replace(/^btw\//, 'btw/');
+            const dest = path.resolve(destDir, rel);
+            const destRel = path.relative(destDir, dest);
+            if (!destRel || destRel.startsWith('..') || path.isAbsolute(destRel)) continue;
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.copyFileSync(full, dest);
+            if (!copied.includes(rel)) copied.push(rel);
+          }
+        }
+      };
+      walkProcessed(processedRoot);
+    }
+  } catch {
+    // ignore btw processed archive failures
   }
 
   // Archive a custom independent cases file only when it lives under .ai/
@@ -264,16 +331,41 @@ export function archiveRunArtifacts(cwd, { slug, now = new Date(), liveCasesFile
   };
 }
 
-export function publishFormalReport(cwd, { reportDir, slug, reportPath, now = new Date() }) {
+export function publishFormalReport(
+  cwd,
+  { reportDir, slug, reportPath, now = new Date(), existingTargetPath = null },
+) {
   if (!reportDir || !reportPath || !fs.existsSync(reportPath)) {
     return null;
   }
   const targetDir = path.isAbsolute(reportDir) ? reportDir : path.resolve(cwd, reportDir);
   fs.mkdirSync(targetDir, { recursive: true });
 
-  const { dateStr } = formatLocalTimestamp(now);
-  const safeSlug = sanitizeSlug(slug);
-  const destPath = pickUniquePath(path.join(targetDir, `${dateStr}-${safeSlug}.md`), false);
+  let destPath = null;
+  if (typeof existingTargetPath === 'string' && existingTargetPath.trim()) {
+    const existingFull = path.isAbsolute(existingTargetPath.trim())
+      ? path.resolve(existingTargetPath.trim())
+      : path.resolve(cwd, existingTargetPath.trim());
+    const relToTarget = path.relative(targetDir, existingFull);
+    try {
+      if (
+        relToTarget &&
+        !relToTarget.startsWith('..') &&
+        !path.isAbsolute(relToTarget) &&
+        fs.existsSync(existingFull) &&
+        fs.statSync(existingFull).isFile()
+      ) {
+        destPath = existingFull;
+      }
+    } catch {
+      destPath = null;
+    }
+  }
+  if (!destPath) {
+    const { dateStr } = formatLocalTimestamp(now);
+    const safeSlug = sanitizeSlug(slug);
+    destPath = pickUniquePath(path.join(targetDir, `${dateStr}-${safeSlug}.md`), false);
+  }
   fs.copyFileSync(reportPath, destPath);
 
   const rel = path.relative(cwd, destPath);
