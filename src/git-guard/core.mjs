@@ -1,0 +1,167 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+  execFileSync,
+} from 'node:child_process';
+
+export function git(cwd, args, { allowFail = false } = {}) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 25 * 1024 * 1024,
+    });
+  } catch (err) {
+    if (allowFail) return null;
+    const msg = (err.stderr || err.stdout || err.message || '').toString().trim();
+    throw new Error(`git ${args.join(' ')} failed: ${msg}`);
+  }
+}
+
+export function isGitRepo(cwd) {
+  const out = git(cwd, ['rev-parse', '--is-inside-work-tree'], { allowFail: true });
+  return out !== null && out.trim() === 'true';
+}
+
+export function getHeadCommit(cwd) {
+  const out = git(cwd, ['rev-parse', '--verify', 'HEAD'], { allowFail: true });
+  return out ? out.trim() : null;
+}
+
+export function normalizeExtraExcludePaths(extraExcludes = []) {
+  const out = [];
+  for (const item of Array.isArray(extraExcludes) ? extraExcludes : []) {
+    let raw = String(item || '').trim();
+    if (!raw) continue;
+    if (raw.startsWith(':!')) raw = raw.slice(2);
+    raw = raw.replace(/\\/g, '/').replace(/^\.\/+/, '');
+    while (raw.startsWith('./')) raw = raw.slice(2);
+    if (!raw || raw.includes('\0')) continue;
+    if (path.posix.isAbsolute(raw) || /^[A-Za-z]:/.test(raw) || raw.startsWith('/')) continue;
+    const normalized = path.posix.normalize(raw);
+    if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) continue;
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+export function extraExcludeSpecs(extraExcludes = []) {
+  return normalizeExtraExcludePaths(extraExcludes).map((rel) => `:!${rel}`);
+}
+
+export function statusPathspec(extraExcludes = []) {
+  const defaultSpecs = defaultPrivateExcludeSpecs(extraExcludes);
+  return ['.', ':!.ai', ...defaultSpecs, ...extraExcludeSpecs(extraExcludes)];
+}
+
+export function defaultPrivateExcludeSpecs(existing = []) {
+  const normalizedExisting = normalizeExtraExcludePaths(existing);
+  return normalizedExisting.includes(DEFAULT_LIVE_LOCAL_EXCLUDE)
+    ? []
+    : [`:!${DEFAULT_LIVE_LOCAL_EXCLUDE}`];
+}
+
+export function getStatusShort(cwd, { extraExcludes = [] } = {}) {
+  const out = git(cwd, ['status', '--short', '--', ...statusPathspec(extraExcludes)], { allowFail: true });
+  return (out || '').trim();
+}
+
+export function hasWorkingChanges(cwd, { extraExcludes = [] } = {}) {
+  return getStatusShort(cwd, { extraExcludes }).length > 0;
+}
+
+/**
+ * Content-sensitive fingerprint of repository state and business workspace changes (excluding .ai/).
+ * Covers HEAD commit, staged/unstaged diffs, status entries, and untracked file contents so
+ * read-only / plan-refine turns cannot slip edits through `git add` or `git commit`.
+ */
+export function getWorkingTreeFingerprint(cwd, { extraExcludes = [] } = {}) {
+  if (!isGitRepo(cwd)) return null;
+  const head = getHeadCommit(cwd) || '<no-head>';
+  const pathspec = statusPathspec(extraExcludes);
+  const status = git(cwd, ['status', '--porcelain', '--', ...pathspec], { allowFail: true }) || '';
+  const diff =
+    head !== '<no-head>'
+      ? git(cwd, ['diff', 'HEAD', '--', ...pathspec], { allowFail: true }) || ''
+      : [
+          git(cwd, ['diff', '--', ...pathspec], { allowFail: true }) || '',
+          git(cwd, ['diff', '--cached', '--', ...pathspec], { allowFail: true }) || '',
+        ].join('\n--- staged ---\n');
+  const untracked = (git(cwd, ['ls-files', '--others', '--exclude-standard', '--', ...pathspec], { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort();
+  const hash = crypto
+    .createHash('sha256')
+    .update(`head:${head}\n`)
+    .update(`status:${status}\n`)
+    .update(`diff:${diff}`);
+  for (const rel of untracked) {
+    hash.update(`\n--- untracked:${rel} ---\n`);
+    try {
+      hash.update(fs.readFileSync(path.join(cwd, rel)));
+    } catch {
+      hash.update('<unreadable>');
+    }
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * Commit current workspace changes (excluding .ai/ and extraExcludes) as a temporary WIP checkpoint
+ * so later Neo audits only inspect clean incremental diffs.
+ */
+export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
+  if (!isGitRepo(cwd)) return null;
+  const excludes = normalizeExtraExcludePaths(extraExcludes);
+  if (!hasWorkingChanges(cwd, { extraExcludes: excludes })) {
+    return getHeadCommit(cwd);
+  }
+  git(cwd, ['add', '-A']);
+  const resetPaths = [
+    ...new Set([
+      '.ai',
+      DEFAULT_LIVE_LOCAL_EXCLUDE,
+      ...excludes.filter((rel) => rel !== '.ai' && !rel.startsWith('.ai/')),
+    ]),
+  ];
+  git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths], { allowFail: true });
+  const staged = git(cwd, ['diff', '--cached', '--name-only'], { allowFail: true });
+  if (!staged || !staged.trim()) {
+    return getHeadCommit(cwd);
+  }
+  git(cwd, ['commit', '--no-verify', '-m', `chore(super-orch-wip): ${label}`]);
+  return getHeadCommit(cwd);
+}
+
+export const DEFAULT_NOISE_EXCLUDES = [
+  ':!.ai',
+  ':!.live-tests/local',
+  ':!package-lock.json',
+  ':!pnpm-lock.yaml',
+  ':!yarn.lock',
+  ':!*.lock',
+  ':!*.min.js',
+  ':!*.min.css',
+  ':!*.map',
+  ':!*.snap',
+];
+export const DEFAULT_LIVE_LOCAL_EXCLUDE = '.live-tests/local';
+
+export const UNTRACKED_PATCH_FILE_LIMIT = 30;
+export const UNTRACKED_FILE_CHAR_LIMIT = 8000;
+
+export function normalizeExcludes(extraExcludes = []) {
+  const result = [...DEFAULT_NOISE_EXCLUDES];
+  if (!result.includes(':!.live-tests/local')) result.push(':!.live-tests/local');
+  for (const item of Array.isArray(extraExcludes) ? extraExcludes : []) {
+    const raw = String(item || '').trim();
+    if (!raw) continue;
+    const spec = raw.startsWith(':!') ? raw : `:!${raw}`;
+    if (!result.includes(spec)) result.push(spec);
+  }
+  return result;
+}
