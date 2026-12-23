@@ -14,7 +14,7 @@
 
 ![Gemini_Generated_Image_bb7bdecec58f4555](https://oss.timefly.art/imgs/2026/12/b620d7af951eb9b9eb91ec9f4ca7a684.jpg)
 
-输出统计：
+输出统计（统计表区分 **`调用`** = runner 子进程次数、**`请求`** = 底层 LLM API 请求轮次、**`工具`** = 工具调用总次数；失败/超时中断时会从已收到的流式事件尽量保留部分计数，单轮可并行调用多个工具，历史旧记录与 `(本地校验)` 行显示 `-`）：
 
 ![image-20261222215553694](https://oss.timefly.art/imgs/2026/12/1bc6ef32e082a3052c39adbc436f20a9.jpg)
 
@@ -104,7 +104,7 @@
   - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git；含 `.ai/prd.md`、`.ai/prd-initial.md` 与 `.ai/` 下的独立 cases 文件，但**明确排除 `.ai/live-inputs.local.env` 与任何本地敏感输入文件**）
   - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录、阶段 7 状态/驱动/用例/修复/增量审计摘要、选集层级、自动晋升资产沉淀计数与 coreAdditions 高亮、cases 文件路径、覆盖矩阵状态与输入门控/等待状态，仅键名/状态不含值），并在正式报告末尾自动追加确定性统计附录（含阶段 7 小计）
   - 归档自动纳入脱敏文本报告与响应文件（`e2e-report.md` / `live-fix-response.md` / `review-post-live.md` / `fix-post-live-response.md`），**绝不归档 `.ai/e2e-artifacts/` 原始截图目录**
-  - 终端实时打印每条模型调用耗时与 Token，收尾打印中英文宽字符对齐的步骤明细 + 分模型汇总两张 Unicode 看板表
+  - 终端实时打印每条模型调用耗时、请求/工具数（`req` / `tool`）与 Token，收尾打印中英文宽字符对齐的步骤明细 + 分模型汇总两张 Unicode 看板表（含 **`调用`** / **`请求`** / **`工具`** 列，失败/中断尽量保留流式部分计数）
   - 将 Orca 卡片置为 `in-review` + 点亮未读红点
 ```
 
@@ -130,16 +130,39 @@
 
 ---
 
-## 三、文档与过程产物的四层管理
+## 三、文档、测试资产与过程产物的五层管理
 
-为了做到**既不污染业务仓库、又不丢失决策上下文、还能沉淀高质量工程资产**，Super-Orch 将产出分为四层：
+为了做到**既不污染业务仓库、又不丢失决策上下文、还能沉淀高质量工程与测试资产**，Super-Orch 将产出分为五层：
 
 | 层级 | 内容 | 位置 | 是否进 Git | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. 当前热态** | 正在执行的 `prd.md`、`prd-initial.md`、`plan.md`、`review-*.md`、`*.diff`、`state.json`、`run.log` | `.ai/` | 否（自动写入 `.git/info/exclude`） | 供状态机流转与 `--resume` 断点续跑；新任务开始清理旧热态时默认保留 Stage A 写好的 `.ai/prd.md`（`--task` 新任务才清理） |
+| **1. 当前热态** | 正在执行的 `prd.md`、`prd-initial.md`、`plan.md`、`live-verify-cases.md`、`review-*.md`、`*.diff`、`state.json`、`run.log` | `.ai/` | 否（自动写入 `.git/info/exclude`） | 供状态机流转与 `--resume` 断点续跑；新任务开始清理旧热态时默认保留 Stage A 写好的 `.ai/prd.md`（`--task` 新任务才清理） |
 | **2. 产品文档（PRD）** | 纯业务产品需求文档（6 节：背景目标/业务改动/业务规则/交互 UI/验收标准/变更记录），与工程计划、报告同源 | 热态 `.ai/prd.md` + 正式 `docs/prd/<YYYY-MM-DD>-<slug>.md`（默认自动输出；`prdDir` 可配；`--from-prd` 位于目录内时原位回写；`--no-prd-dir` 关闭发布） | **是**（正式 PRD 随代码待审查提交；`.ai/` 不入库） | 业务真源：Stage A/`--task` 事前确认，Refine/实现/审计/真实验收对照合规，Finalize `sync_prd` 终版反漂移校准，并与开发报告顶部互链 |
-| **3. 过程归档** | 每次任务结束后的完整原始过程快照（自动排除超大 `*.diff`） | `.ai/archive/<YYYYMMDD-HHMM>-<slug>/` | 否 | 防止同一 Worktree 下次任务覆盖，保留完整原始审计/重规划轨迹（含 `prd.md` 与 `prd-initial.md`） |
+| **3. 过程归档** | 每次任务结束后的完整原始过程快照（自动排除超大 `*.diff` 及本地敏感文件/原始截图目录） | `.ai/archive/<YYYYMMDD-HHMM>-<slug>/` | 否 | 防止同一 Worktree 下次任务覆盖，保留完整原始审计/重规划轨迹（含 `prd.md`、`prd-initial.md` 与 `.ai/` 下用例文件） |
 | **4. 正式开发报告** | 将 `plan + review + Replan Log + diff` **提炼去噪**后的 5 节中文报告，顶部互链已发布 PRD | `docs/dev-reports/<YYYY-MM-DD>-<slug>.md`（默认自动输出） | **是**（随本次代码一起待审查提交） | 沉淀为正式文档、PR 描述或技术文章一手素材（可用 `--no-report-dir` 关闭或 `--report-dir` 改目录） |
+| **5. 真实测试资产库** | 项目级可复用 E2E 套件（L0–L3）、账号元数据、黄金样本与小体积生成样本（`super-orch --init-live` 幂等初始化；目录可通过 `--live-tests-dir` 配置） | `.live-tests/`（可入库资产）+ `.live-tests/local/`（私有 env / 外部大素材路径 / 超限文件） | **资产进 Git；`local/` 永不入库**（自动写入 `.git/info/exclude`） | 跨任务持续积累真实测试回归资产：Stage 7 按 Scope 自动选集并按 `L0 → L3 Delta → L2/L3 → L1` 执行，PASS 后经 5 道门禁自动晋升（不自动 commit，`Promote: core` 高亮供人工复核） |
+
+`.live-tests/` 标准目录结构：
+
+```text
+.live-tests/
+├── .gitignore                 # 忽略 local/、*.local.env、*.local.json
+├── config.json                # 项目级 asset 配置与 fixtureMaxBytes 安全上限
+├── accounts.json              # 账号角色 / dataMode / envKeys 元数据（零明文凭据）
+├── fixtures/
+│   ├── manifest.json          # 样本登记表与外部大素材根定义（默认 readonly: true）
+│   ├── reference/             # 黄金基准样本（AI 全程只读）
+│   └── generated/             # 小体积生成样本（默认上限 1MB）
+├── suites/
+│   ├── smoke.md               # L0 Smoke（冒烟核心回归）
+│   ├── core-flows.md          # L1 Core（核心业务主流程，仅追加且人工复核）
+│   ├── branches/<module>.md   # L2 Branch（模块分支场景）
+│   └── regressions/<module>.md# L3 Regression（历史 Bug 回归场景）
+└── local/                     # 永不入库、不进入检查点/回滚/归档
+    ├── profiles.local.env     # 真实账号环境变量
+    ├── paths.local.json       # 本机外部大素材根路径映射
+    └── fixtures/              # 超体积上限的本地私有大文件
+```
 
 正式开发报告固定包含 5 个去噪章节：
 1. `## 1. 背景与目标`
