@@ -26,11 +26,19 @@ const ARCHIVE_FILES = [
   'run.log',
 ];
 
-const ARCHIVE_EXCLUDED_LOCAL_INPUT_RE = /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$/i;
+const ARCHIVE_EXCLUDED_LOCAL_INPUT_RE =
+  /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$|\.local\.(?:env|json)$/i;
+const ARCHIVE_EXCLUDED_PRIVATE_PATH_RE = /(?:^|\/)\.live-tests\/local(?:\/|$)|(?:^|\/)profiles\.local\.env$|(?:^|\/)paths\.local\.json$/i;
 
 function isExcludedLocalInputFile(fileName) {
   const base = path.basename(String(fileName || ''));
   return ARCHIVE_EXCLUDED_LOCAL_INPUT_RE.test(base);
+}
+
+function isExcludedPrivateLivePath(relPath) {
+  const posix = String(relPath || '').replace(/\\/g, '/');
+  if (ARCHIVE_EXCLUDED_PRIVATE_PATH_RE.test(posix)) return true;
+  return posix.split('/').some((seg) => isExcludedLocalInputFile(seg));
 }
 
 const DEFAULT_BRANCHES = new Set(['main', 'master', 'dev', 'develop', 'HEAD', '']);
@@ -167,6 +175,16 @@ export function cleanStaleRunArtifacts(cwd) {
       // ignore
     }
   }
+  // Task-hot candidate fixture staging is cleaned between runs; project-level
+  // `.live-tests/local/` and other local private files are never touched here.
+  const liveStagingDir = path.join(aiDir, 'live-fixtures-staging');
+  if (fs.existsSync(liveStagingDir)) {
+    try {
+      fs.rmSync(liveStagingDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function archiveRunArtifacts(cwd, { slug, now = new Date(), liveCasesFile = null } = {}) {
@@ -193,7 +211,11 @@ export function archiveRunArtifacts(cwd, { slug, now = new Date(), liveCasesFile
   // (never archive .ai/live-inputs.local.env or any other local sensitive input file).
   if (typeof liveCasesFile === 'string' && liveCasesFile.trim()) {
     const posixRel = path.posix.normalize(liveCasesFile.replace(/\\/g, '/').replace(/^\.\/+/, ''));
-    if (posixRel.startsWith('.ai/') && !posixRel.split('/').some((seg) => isExcludedLocalInputFile(seg))) {
+    if (
+      posixRel.startsWith('.ai/') &&
+      !posixRel.split('/').some((seg) => isExcludedLocalInputFile(seg)) &&
+      !isExcludedPrivateLivePath(posixRel)
+    ) {
       const insideAi = posixRel.slice('.ai/'.length);
       const src = path.resolve(cwd, posixRel);
       const relInside = path.relative(cwd, src);

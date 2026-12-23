@@ -41,8 +41,9 @@
                           └─ 否则 Neo (`--json-schema`) 逐条 `[RESOLVED]` 并同步修订锁定 `## Live Verification Plan` 与独立 cases 文件（补齐受端用例/Driver 或经确认的 `Surface Exemptions`、完善 `Required Human Inputs`）；Round 2 续接 Round 1 会话 + `.ai/refine-plan.diff`；需人工拍板测试账号/环境前提/红线禁区时置 `needs_human: true` 暂停亮红点
         │
   Pre-Implement Input Gate  独立门控（refine 锁定后、implement 前）：首次缺失时生成 `.ai/live-inputs.local.env` 模板（已有文件绝不覆盖），
-                          按 OS 环境变量优先于本地文件合并校验 required env 键（含占位符/空值）与 manual ACK，并在 Android/adb 场景做明细环境探测；
-                          未就绪则保存 `inputGateNeedsHuman` / `needs_human`、发 Orca `🙋 [等待输入]` comment+unread+终端 BEL 并退出；`--resume` 重检通过后直接进入 implement（不重跑 refine）
+                          按 4 级链合并本地输入：OS env > `.ai/live-inputs.local.env` > 当前 Worktree `.live-tests/local/profiles.local.env` > 主仓库 `.live-tests/local/profiles.local.env`，校验 required env 键（含占位符/空值）与 manual ACK；
+                          若 `.live-tests/` 存在，还会合并引用账号的 `envKeys`、校验 `Fixtures:` 登记与外部资源根（`--live-asset-root`/OS env > `.ai/flow.json` & `.ai/live-inputs.local.env` > 当前 Worktree `local/paths.local.json`/`profiles.local.env` > 主仓库），并在 Android/adb 场景做明细环境探测；
+                          未就绪则保存 `inputGateNeedsHuman`（含 `missingAssetRoots`/`missingFixtures`/`pathsFile`）/ `needs_human`、发 Orca `🙋 [等待输入]` comment+unread+终端 BEL 并退出；`--resume` 重检通过后直接进入 implement（不重跑 refine）
         │
   Step 3  implement       DeepSeek 按 `Locked Plan` 实施代码（锁定后独立 cases 文件纳入受保护快照，普通 implement/fix 不得修改，违规自动还原并计数）
           + 校验熔断      ──► 自动跑本地构建/类型检查/单测（Verify Commands）
@@ -90,10 +91,11 @@
         │
         ▼
 [阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]
+  - Stage 7 PASS（含 audit_post_live / final_verify 闭环通过）后，若 `liveAutoPromote` 开启：确定性执行 5 道门禁自动晋升本次通过且带 `Promote:` 的用例与 `.ai/live-fixtures-staging/` 候选样本到 `.live-tests/`（`Promote: core` 高亮追加并附 `core-addition-review` 标记，不自动 commit，改动保留在工作区供最终 `git diff` 审核；`--no-live-promote` 可关闭）
   - 默认执行 `git reset --soft <baseCommit>`，合并临时 `super-orch-wip` commits 留下干净工作区 diff
   - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`
   - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git；含 `.ai/` 下的独立 cases 文件，但**明确排除 `.ai/live-inputs.local.env` 与任何本地敏感输入文件**）
-  - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录、阶段 7 状态/驱动/用例/修复/增量审计摘要、cases 文件路径、覆盖矩阵状态与输入门控/等待状态，仅键名/状态不含值），并在正式报告末尾自动追加确定性统计附录（含阶段 7 小计）
+  - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录、阶段 7 状态/驱动/用例/修复/增量审计摘要、选集层级、自动晋升资产沉淀计数与 coreAdditions 高亮、cases 文件路径、覆盖矩阵状态与输入门控/等待状态，仅键名/状态不含值），并在正式报告末尾自动追加确定性统计附录（含阶段 7 小计）
   - 归档自动纳入脱敏文本报告与响应文件（`e2e-report.md` / `live-fix-response.md` / `review-post-live.md` / `fix-post-live-response.md`），**绝不归档 `.ai/e2e-artifacts/` 原始截图目录**
   - 终端实时打印每条模型调用耗时与 Token，收尾打印中英文宽字符对齐的步骤明细 + 分模型汇总两张 Unicode 看板表
   - 将 Orca 卡片置为 `in-review` + 点亮未读红点
@@ -238,8 +240,17 @@ super-orch --stats
 # 生成标准 .ai/plan.md + .ai/live-verify-cases.md 空白模板（已有文件不覆盖；拒绝非法/保留路径）
 super-orch --init-plan
 
+# 幂等创建项目级真实测试资产库 .live-tests/（config/accounts/manifest/suites/local 骨架；已有文件不覆盖）
+super-orch --init-live
+
+# 可选：自定义 .live-tests 目录、外部大素材根（可重复）与单个生成 fixture 体积上限
+super-orch --init-live --live-tests-dir qa/live --live-asset-root external_samples=D:\assets\samples --live-fixture-max-bytes 2097152
+
 # 覆盖独立用例文件路径（仓库内相对路径，需与 plan 的 Test Cases File 一致）与 Stage 7 TTY 原地等待超时（秒，0=不自动超时）
 super-orch --from-plan --live-cases-file docs/e2e/cases.md --live-human-wait-timeout 600
+
+# 关闭/开启 Stage 7 PASS 后自动晋升（默认开启）
+super-orch --from-plan --no-live-promote
 ```
 
 ### Orca 原生 needs-input / 任务完成状态对接（默认关闭，opt-in）
@@ -283,7 +294,8 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
 - **对称源码护栏与人工介入逃生阀**：`plan`、`refine-ask`、`refine-answer` 均通过增强版指纹（覆盖 `HEAD` commit、staged/unstaged diff、status、untracked）防篡改业务源码，fail-fast 前自动还原被污染的 `.ai/plan.md`；Neo 确认存在需人工拍板的阻塞项时可返回 `needs_human: true`，流程置为 `needs_human` 并亮红点暂停，用户答复后执行 `super-orch --resume` 续跑。
 - **独立 Live Cases 文件契约与覆盖门禁**：`## Live Verification Plan` 保留环境/驱动/门控/Base Suite/Target & Preconditions/Test Data Scope 元信息，并通过 `Test Cases File:` 指向仓库内相对路径（默认 `.ai/live-verify-cases.md`；显式 `liveCasesFile` 与 plan 冲突/绝对路径/越界/命中 harness 保留路径/指向目录均阻塞；非 `.ai/` 自定义路径在 `refine-answer` 与 `live_triage` 通过 git-guard `extraExcludes` 放行，并在 WIP checkpoint 中排除）。独立 cases 文件包含机器可读 `## Required Human Inputs`（`env: KEY (required|optional, secret|plain) — 说明`；`manual: task-id (required|optional) — 说明`，归一化为 `ACK_<UPPER_SNAKE_ID>=1`）与 `## Test Cases`（每条 `E2E-<n>` 声明 `Surface: backend|web|desktop|android` 与可选 `Driver:`，保留 Steps/Assert/Expected/Teardown）；Base Suite 与旧内联 `## Test Cases` 继续兼容并共同计入 `validCaseCount`，跨内联/cases 文件/Base Suite 的重复 `E2E-<n>` ID 阻塞。`Drivers` 表示多端**组合**（如 `orca-browser, adb`）而非优先级链；每个 `Affected Surfaces` 至少 1 条 valid E2E（Driver 与 Surface 兼容：backend/web→orca-browser|playwright、desktop→orca-computer|deskdive、android→adb）或带非空理由的 `Surface Exemptions`；Scope 路径启发式识别 Android（`.java/.kt/.kts/.gradle/AndroidManifest.xml/res/` 或 `android/` 等）却无 android 覆盖/豁免时 preflight 阻塞。cases 文件同样执行凭据泄露扫描且不回显命中值。
 - **pre-implement 输入门控**：refine 锁定后、Stage 3 implement 前独立执行；首次缺失时自动生成 `.ai/live-inputs.local.env` 模板（含 `KEY=` 与 `ACK_<ID>=`；已有文件绝不覆盖/改写/清空）。解析支持 `KEY=VALUE`、`#` 注释、`export` 与可选单/双引号且不做 shell 展开；统一以 `mergeLiveEnv(process.env, fileEnv)` 合并（OS 非空环境变量严格优先于本地文件）；required env 缺失/空/占位符（`<...>`/`TODO`/`TBD`/`CHANGEME`/`xxx` 等）或 required manual ACK 非 truthy（`1/true/yes/on`）视为未就绪；Android/adb 场景同步探测目标 `adb_serial`/任一在线 device。未就绪保存 `status=needs_human`、`inputGateNeedsHuman`（仅键名/状态/文件路径，无值）、发 Orca `🙋 [等待输入]` comment + unread + 终端 BEL，并提示 `.ai/live-inputs.local.env` 路径与缺失键；`--resume` 重检通过后直接进入实现。
-- **敏感 env 注入与脱敏边界**：仅 Stage 7 的 `live_verify`（含 `final_verify`）与 `live_fix` 通过 `callOpencode` 向子进程注入 `mergeLiveEnv(process.env, fileEnv)`（每次重试透传）；`live_triage`、`audit_post_live`、`fix_post_live`、`generate_report` 及 Stage 1–6 从不注入本地 env。`runOpencode` 支持 `extraEnv`、`redactValues` 与可注入 `spawnFn`，并在写入 `logger.raw`、activity reporter 文本/工具入参、错误消息及返回 `text`/`errors` 前按长度降序将非空敏感值（排除短于 4 字符与纯 ACK 布尔值）确定性替换为 `[REDACTED]`；pipeline 同步脱敏 state/summary/Orca 通知/`e2e-report.md`。`.ai/live-inputs.local.env` 永不归档、不被 stale 清理删除。
+- **敏感 env 注入与脱敏边界**：仅 Stage 7 的 `live_verify`（含 `final_verify`）与 `live_fix` 通过 `callOpencode` 向子进程注入 4 级合并本地 env（OS > `.ai/live-inputs.local.env` > 当前 Worktree `.live-tests/local/profiles.local.env` > 主仓库 `.live-tests/local/profiles.local.env`）以及解析后的 `LIVE_ASSET_ROOT_<ROOT>`/`root.env`/`LIVE_FIXTURE_<ID>` 路径（每次重试透传）；`live_triage`、`audit_post_live`、`fix_post_live`、`generate_report` 及 Stage 1–6 从不注入本地 env。`runOpencode` 支持 `extraEnv`、`redactValues` 与可注入 `spawnFn`，并在写入 `logger.raw`、activity reporter 文本/工具入参、错误消息及返回 `text`/`errors` 前按长度降序将非空敏感值（排除短于 4 字符与纯 ACK 布尔值）确定性替换为 `[REDACTED]`；pipeline 同步脱敏 state/summary/Orca 通知/`e2e-report.md`。`.ai/live-inputs.local.env`、`.live-tests/local/` 及任何 `*.local.env` / `*.local.json` 私有文件永不归档、不被 stale 清理或 rollback 删除。
+- **项目级 `.live-tests/` 资产护栏**：锁定后 coder 阶段只读保护 `.live-tests/fixtures/reference/` 与既有 L0 Smoke/L1 Core 套件（违规修改自动还原并计数）；`.live-tests/local/` 自动写入 `.git/info/exclude` 且永不进入 WIP checkpoint/diff/fingerprint；`report` 阶段同样以源码指纹 + 快照保护已晋升的 `.live-tests/` 资产；Stage 7 PASS 自动晋升绝不修改/删除 `fixtures/reference/`、只追加用例、全库 `E2E-*` 去重并规范化稳定 ID、拦截明文凭据与本地 secretValues、按体积/扩展名分流 `fixtures/generated/`（`repo_gen`）或 `local/fixtures/`（`local_big`）或显式 `readonly: false` 外部根（绝不写 `readonly: true` 外部目录），并按 SHA-256 复用既有 fixture、改写 `Fixtures:` 引用。
 
 ### Review 阶段护栏
 
@@ -301,6 +313,40 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
 - **三处呈现**：终端每步收尾单行 + 结束时 Unicode 看板表；`.ai/summary.md` 与 `docs/dev-reports/` 正式报告附录的确定性 Markdown 表格；`super-orch --status` / `super-orch --stats` 随时回查（旧版 `state.json` 无 `calls[]` 时自动从 `steps` 兼容折算）。
 - **Review 效能度量**：`state.reviewMetrics` 与 `super-orch --stats` 额外汇总一审通过率（Audit 1 `APPROVE`）、多轮 Blocking 收敛率、`self_review` 实际改动率以及护栏触发次数（源码越界 / 受保护 `.ai` 与 cases 文件还原 / Diff 截断）；`super-orch --status` 同步展示 `finalAuditVerdict`、`replanCount`、`checkpoints`、`refineNeedsHuman`、`inputGateNeedsHuman`、`auditNeedsHuman`、`reviewUnresolvedWarning`、`reviewMetrics`、`liveCasesFile`、`liveVerifyCoverage`、`liveVerifyWait`、`liveVerifyStatus`/`liveVerifyNeedsHuman`/`liveVerifyProgress`/`liveVerifyMetrics`（仅键名/状态，不显示输入值）。
 - **阶段 7 Live Verify 效能口径**：`live_verify`、`live_fix`、`live_triage`、`audit_post_live`、`fix_post_live` 的模型调用与阶段内静态校验均写入 `state.calls[]`；`computeRunStats(state).liveVerify` 给出阶段 7 调用次数、耗时与四类 Token 小计并在 `renderStatsMarkdown` 追加汇总行；`computeLiveVerifyMetrics(state)` 从 calls/progress/status/steps 确定性派生尝试次数、用例通过率、修复轮次、triage 次数、降级、增量审计结论等，收尾固化到 `state.liveVerifyMetrics`，历史归档缺字段时实时派生并在 `--stats` 渲染 `Live Verify 效能汇总` Unicode 看板表。
+
+### 项目级真实测试资产库（`.live-tests/`）与分层回归
+
+用 `super-orch --init-live` 幂等创建项目级、可进 Git 的真实测试资产库（已有文件绝不覆盖；自定义 `--live-tests-dir <dir>` 仅允许仓库内相对路径，拒绝绝对路径/盘符/`..`/NUL 与 `.ai` 等保留路径）：
+
+```text
+.live-tests/
+├── .gitignore                     # 忽略 local/、*.local.env、*.local.json
+├── config.json                    # project 级约定（fixtureMaxBytes/fixtureAllowedExts/corePromoteHighlight 等，不含本机绝对路径）
+├── accounts.json                  # 账号角色声明：id/role/dataMode/surfaces/envKeys({key,secret})/namespacePrefix/forbidden，零明文凭据
+├── profiles.example.env           # 本地 env 模板
+├── fixtures/
+│   ├── manifest.json              # roots 逻辑根（reference/repo_gen/local_big 及可选 external）+ fixtures 登记（id/root/path/purpose/tags/required/sha256/addedBy）
+│   ├── reference/                 # 人工黄金基准样本，AI 绝对只读
+│   └── generated/                 # AI 自动晋升的小型参考样本
+├── suites/
+│   ├── smoke.md                   # L0 Smoke（默认总是推荐/最先执行）
+│   ├── core-flows.md              # L1 Core（命中核心路径或跨端改动时须选中或豁免；晋升需人工 git diff 高亮审核）
+│   ├── branches/<module>.md       # L2 Branch（frontmatter paths glob 命中 Scope 时须选中或豁免）
+│   └── regressions/<module>.md    # L3 Regression（同上）
+└── local/                         # 永不进 Git：profiles.local.env、paths.local.json、fixtures/（大体积/二进制本地样本）
+```
+
+- **Git 隔离**：`<liveTestsDir>/local/` 自动写入 `.git/info/exclude`（兼容 Worktree），且 WIP checkpoint / diff / fingerprint / rollback / archiving 均显式排除，`report` 阶段还会用指纹 + 快照保护已晋升资产。
+- **4 级本地输入优先级（非空优先）**：`OS 环境变量` > `.ai/live-inputs.local.env`（单次任务覆盖） > 当前 Worktree `.live-tests/local/profiles.local.env` > 主仓库 `.live-tests/local/profiles.local.env`（兼容 Orca 多 Worktree 继承）。
+- **4 级外部资源根优先级**：CLI `--live-asset-root name=path` / OS 环境变量（`root.env` 或默认 `LIVE_ASSET_ROOT_<UPPER_NAME>`）> `.ai/flow.json` 的 `liveAssetRoots[name]` / `.ai/live-inputs.local.env` 对应 env 键 > 当前 Worktree `local/paths.local.json`/`profiles.local.env` > 主仓库同名文件。外部资源根默认 `readonly: true`，只有 manifest 显式 `readonly: false` 才允许大素材分流写入；校验相对路径不逃逸根、文件存在与可选 `sha256`。
+- **用例元数据与红线**：独立 cases 文件每条用例支持可选 `Account:`、`Fixtures:`（必须在 manifest 登记）、`DataMode: readonly|isolated-write|destructive`、`Promote: none|core|branch:<module>|regression[:<module>]`、`Tier: L0|L1|L2|L3` 与非空 `Teardown:`。`readonly` 账号用于 `isolated-write`/`destructive` 会被 Pre-flight 与 Pre-Implement Gate 确定性阻塞；`isolated-write` 缺少非空 Teardown 给出警告/校验提醒；引用账号的 `envKeys` 自动并入 `Required Human Inputs`。
+- **Scope-driven 选集**：套件 frontmatter 声明 `tier/module/surfaces/paths/tags/default_account/data_mode/requires_accounts/requires_fixtures`。计划用 `Selected Suites`（与 `Base Suite` 统一加载去重和安全校验）显式选中，或为命中路径的 L2/L3 与核心 L1 套件给出非空理由的 `Suite Exemptions`；Stage 7 按 `L0 Smoke -> L3 Delta -> L2 Branch / L3 Regression -> L1 Core` 顺序执行。
+- **5 道确定性自动晋升门禁**：Stage 7 PASS 后扫描通过且标注 `Promote:` 的用例与 `.ai/live-fixtures-staging/`：
+  1. `fixtures/reference/` 只读不动，既有 L0/L1 只追加不删改；
+  2. 扫描全库 `E2E-*` 去重，泛用 `E2E-<n>`/冲突 ID 规范化为 `E2E-<MOD>-<n>` 或 `E2E-REG-<YYYYMMDD>-<n>` 并写 `<!-- promoted-from: <slug>:<origId> -->`，`--resume`/重跑幂等跳过；
+  3. 用例与文本样本执行凭据模式 + 本地 secretValues 扫描，命中即拒绝并记录 `skippedSecrets`（不回显秘密值）；
+  4. 单文件 `<= liveFixtureMaxBytes`（默认 1MB）、累计 `<= 5 * liveFixtureMaxBytes` 且扩展名白名单 → `fixtures/generated/`（`repo_gen`）；否则分流可写外部根或 `local/fixtures/`（`local_big`），绝不写 `readonly: true` 外部根；
+  5. 按 SHA-256 去重复用既有 fixture ID 并改写晋升用例的 `Fixtures:` 引用。`Promote: core` 追加到 `core-flows.md` 并写 `<!-- promoted-by: <slug> | core-addition-review -->`，在日志、`.ai/summary.md` 与报告“测试资产沉淀清单”中高亮提醒人工 `git diff` 核对；所有晋升改动不自动 commit。
 
 ---
 
@@ -347,6 +393,10 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
   "liveVerifyTimeoutMs": 900000,
   "liveCasesFile": ".ai/live-verify-cases.md",
   "liveHumanWaitTimeoutMs": 600000,
+  "liveTestsDir": ".live-tests",
+  "liveAutoPromote": true,
+  "liveAssetRoots": {},
+  "liveFixtureMaxBytes": 1048576,
   "diffExcludes": [],
   "verify": ["npm run typecheck", "npm test"],
   "reportDir": "docs/dev-reports",
@@ -395,6 +445,11 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
 | `--live-verify-timeout <seconds>` | `900` | 单次 Stage 7 `live_verify` 会话超时（30s..120m） |
 | `--live-cases-file <path>` | `.ai/live-verify-cases.md` | 独立 Live Verify 用例文件（仓库内相对路径；显式指定时与 plan `Test Cases File` 冲突则阻塞） |
 | `--live-human-wait-timeout <seconds>` | `600` | Stage 7 `ENV_BLOCKED` TTY 原地等待超时（秒；`0` 表示不自动超时，非 TTY 立即回退 `needs_human`） |
+| `--init-live` | - | 幂等脚手架初始化 `.live-tests/` 项目级真实测试资产库（已有文件不覆盖） |
+| `--live-tests-dir <dir>` | `.live-tests` | 仓库内相对资产目录（拒绝绝对路径/盘符/`..`/NUL/`.ai` 等保留路径） |
+| `--live-promote` / `--no-live-promote` | `true` | 开启/关闭 Stage 7 PASS 后自动晋升 `.live-tests/`（5 道门禁，不自动 commit） |
+| `--live-asset-root <name=path>` | - | 为外部 fixture 根注入本地路径（可重复传参累积，覆盖 flow/paths 层级） |
+| `--live-fixture-max-bytes <n>` | `1048576` | 单个生成 fixture 体积上限（1024..52428800），超出则分流 `local_big` 或显式可写外部根 |
 | `--keep-wip` | `false` | 保留临时 `super-orch-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
 
@@ -409,6 +464,7 @@ super-orch/
 │   ├── pipeline.mjs          # 7 阶段确定性状态机 + Bounded Replan + Stage 7 Live Verify + 收尾归档
 │   ├── live-verify.mjs       # Live Verification Plan 解析/Pre-flight、确定性护栏、环境探测、资源锁与 fail-closed 结果校验
 │   ├── config.mjs            # 默认值 + .ai/flow.json + CLI 合并
+│   ├── live-assets.mjs       # .live-tests/ 资产库脚手架、frontmatter/glob/4 级 env 与外部资源根、选集红线、5 道门禁自动晋升
 │   ├── state.mjs             # 原子状态持久化、本地时区流式日志、.git/info/exclude 注入
 │   ├── prompts.mjs           # .ai/plan.md 状态机模板、极短阶段指令、JSON Schemas
 │   ├── retry.mjs             # 异常分类器（Fail-Fast vs 可重试）、指数退避与进程树清理

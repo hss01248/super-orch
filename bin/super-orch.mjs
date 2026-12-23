@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { mergeResumeConfig, resolveConfig } from '../src/config.mjs';
+import { initLiveTestsScaffold } from '../src/live-assets.mjs';
 import {
   acquireRunLock,
   createLogger,
@@ -39,6 +40,7 @@ function parseArgs(argv) {
     ignoreSavedConfig: false,
     spawn: false,
     initPlan: false,
+    initLive: false,
     status: false,
     stats: false,
     task: '',
@@ -65,6 +67,10 @@ function parseArgs(argv) {
     liveVerifyTimeoutMs: undefined,
     liveCasesFile: undefined,
     liveHumanWaitTimeoutMs: undefined,
+    liveTestsDir: undefined,
+    liveAutoPromote: undefined,
+    liveAssetRoots: {},
+    liveFixtureMaxBytes: undefined,
     noStandalone: false,
     report: undefined,
     archive: undefined,
@@ -84,6 +90,7 @@ function parseArgs(argv) {
     else if (arg === '--ignore-saved-config') opts.ignoreSavedConfig = true;
     else if (arg === '--spawn') opts.spawn = true;
     else if (arg === '--init-plan') opts.initPlan = true;
+    else if (arg === '--init-live') opts.initLive = true;
     else if (arg === '--status') opts.status = true;
     else if (arg === '--stats') opts.stats = true;
     else if (arg === '--no-verify') opts.noVerify = true;
@@ -96,6 +103,8 @@ function parseArgs(argv) {
     else if (arg === '--no-live-verify') opts.liveVerify = false;
     else if (arg === '--post-live-audit') opts.postLiveAudit = true;
     else if (arg === '--no-post-live-audit') opts.postLiveAudit = false;
+    else if (arg === '--live-promote') opts.liveAutoPromote = true;
+    else if (arg === '--no-live-promote') opts.liveAutoPromote = false;
     else if (arg === '--no-standalone') opts.noStandalone = true;
     else if (arg === '--no-report') opts.report = false;
     else if (arg === '--no-archive') opts.archive = false;
@@ -117,6 +126,23 @@ function parseArgs(argv) {
     else if (arg === '--live-verify-gate' && argv[i + 1]) opts.liveVerifyGate = argv[++i];
     else if (arg === '--live-verify-timeout' && argv[i + 1]) opts.liveVerifyTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--live-cases-file' && argv[i + 1]) opts.liveCasesFile = argv[++i];
+    else if (arg === '--live-tests-dir' && argv[i + 1]) opts.liveTestsDir = argv[++i];
+    else if (arg === '--live-asset-root' && argv[i + 1]) {
+      const raw = argv[++i];
+      const eq = raw.indexOf('=');
+      if (eq <= 0 || eq === raw.length - 1) {
+        throw new Error('Invalid --live-asset-root value (expected name=path)');
+      }
+      const name = raw.slice(0, eq).trim();
+      const value = raw.slice(eq + 1).trim();
+      if (!name || !/^[A-Za-z0-9_.-]+$/.test(name) || !value) {
+        throw new Error('Invalid --live-asset-root value (expected name=path)');
+      }
+      opts.liveAssetRoots[name] = value;
+    }
+    else if (arg === '--live-fixture-max-bytes' && argv[i + 1]) {
+      opts.liveFixtureMaxBytes = Number(argv[++i]);
+    }
     else if (arg === '--live-human-wait-timeout' && argv[i + 1]) {
       opts.liveHumanWaitTimeoutMs = Number(argv[++i]) * 1000;
     }
@@ -148,6 +174,7 @@ USAGE
   super-orch --resume               Resume from last .ai/state.json checkpoint (restores saved run config)
   super-orch --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
   super-orch --init-plan            Scaffold a standard .ai/plan.md + .ai/live-verify-cases.md template
+  super-orch --init-live            Idempotently scaffold project-level .live-tests/ asset repository
   super-orch --status               Show current .ai/state.json progress and live step/token stats
   super-orch --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
 
@@ -180,6 +207,11 @@ OPTIONS
   --live-verify-timeout <seconds> Max duration per Stage 7 live_verify turn in seconds (default: 900)
   --live-cases-file <path>        Repo-relative independent live cases file (default: .ai/live-verify-cases.md)
   --live-human-wait-timeout <s>   Stage 7 TTY inline wait timeout in seconds (default: 600; 0 = no auto timeout)
+  --init-live                     Scaffold .live-tests/ config/accounts/fixtures/suites/local skeleton (idempotent)
+  --live-tests-dir <dir>          Repo-relative .live-tests directory (default .live-tests; rejects unsafe/reserved paths)
+  --live-promote / --no-live-promote Enable/disable Stage 7 PASS post-live asset promotion (default enabled)
+  --live-asset-root <name=path>   Local path for an external fixture root (repeatable)
+  --live-fixture-max-bytes <n>    Max single generated fixture size before local/external routing (default 1048576)
   --force                         Allow --resume to re-run idempotent finalize on an already completed run
   --ignore-saved-config           On --resume, ignore saved state.config and re-resolve from flow.json/defaults/CLI
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
@@ -222,9 +254,26 @@ async function main() {
     return;
   }
 
+  if (opts.initLive) {
+    const initConfig = resolveConfig(cwd, {
+      ...(opts.liveTestsDir !== undefined ? { liveTestsDir: opts.liveTestsDir } : {}),
+    });
+    const scaffold = initLiveTestsScaffold(cwd, { liveTestsDir: initConfig.liveTestsDir });
+    ensureAiDir(cwd, { liveTestsDir: initConfig.liveTestsDir });
+    for (const rel of scaffold.created) console.log(`Created ${rel}`);
+    for (const rel of scaffold.skipped) console.log(`Kept existing ${rel}`);
+    console.log(
+      `Live tests scaffold ready at ${scaffold.liveTestsDir} (created=${scaffold.createdCount}, skipped=${scaffold.skippedCount}).`,
+    );
+    return;
+  }
+
   if (opts.initPlan) {
-    ensureAiDir(cwd);
-    const initConfig = resolveConfig(cwd, { liveCasesFile: opts.liveCasesFile });
+    const initConfig = resolveConfig(cwd, {
+      liveCasesFile: opts.liveCasesFile,
+      ...(opts.liveTestsDir !== undefined ? { liveTestsDir: opts.liveTestsDir } : {}),
+    });
+    ensureAiDir(cwd, { liveTestsDir: initConfig.liveTestsDir });
     const planPath = path.join(cwd, '.ai', 'plan.md');
     let planCasesFile = null;
     if (fs.existsSync(planPath)) {
@@ -307,7 +356,14 @@ async function main() {
           !statusLiveInfo.casesFileMissing &&
           !statusLiveInfo.casesFileUnreadable &&
           (statusLiveInfo.duplicateCaseIds || []).length === 0 &&
-          (statusLiveInfo.requiredInputsErrors || []).length === 0,
+          (statusLiveInfo.requiredInputsErrors || []).length === 0 &&
+          (statusLiveInfo.missingSelectedSuites || []).length === 0 &&
+          (statusLiveInfo.invalidSelectedSuites || []).length === 0 &&
+          (statusLiveInfo.invalidSuiteExemptions || []).length === 0 &&
+          statusLiveInfo.suiteSelection?.ok !== false &&
+          (statusLiveInfo.dataModeViolations || []).length === 0 &&
+          (statusLiveInfo.invalidFixtureRefs || []).length === 0 &&
+          (statusLiveInfo.liveAssets?.errors || []).length === 0,
         affectedSurfaces: statusLiveInfo.affectedSurfaces,
         missingSurfaces: cov.missingSurfaces,
         uncoveredCases: cov.uncoveredCases,
@@ -316,8 +372,37 @@ async function main() {
         exemptions: (statusLiveInfo.surfaceExemptions || []).map((e) => `${e.surface}: ${e.reason}`),
         scopeAndroidUncovered: Boolean(statusLiveInfo.scopeAndroidUncovered),
         casesFile: statusLiveInfo.casesFileRelPath || statusLiveInfo.testCasesFileRaw || null,
+        selectedSuites: [...(statusLiveInfo.selectedSuites || [])],
+        missingSelectedSuites: [...(statusLiveInfo.missingSelectedSuites || [])],
+        missingRequiredSuites: [...(statusLiveInfo.missingRequiredSuites || [])],
+        suiteSelection: statusLiveInfo.suiteSelection
+          ? {
+              ok: statusLiveInfo.suiteSelection.ok !== false,
+              selected: [...(statusLiveInfo.selectedSuites || [])],
+              recommended: statusLiveInfo.suiteSelection.recommendedSuites || [],
+              required: statusLiveInfo.suiteSelection.requiredSuites || [],
+              missing: statusLiveInfo.suiteSelection.missingSelectedSuites || [],
+              exemptions: (statusLiveInfo.suiteExemptions || []).map((e) => `${e.surface}: ${e.reason}`),
+            }
+          : null,
+        dataModeViolations: statusLiveInfo.dataModeViolations || [],
+        invalidFixtureRefs: statusLiveInfo.invalidFixtureRefs || [],
+        missingAssetRoots: statusLiveInfo.missingAssetRoots || [],
+        missingFixtures: statusLiveInfo.missingFixtures || [],
       };
     }
+    const statusInputGate =
+      state.inputGateNeedsHuman && typeof state.inputGateNeedsHuman === 'object'
+        ? {
+            ...state.inputGateNeedsHuman,
+            missingAssetRoots: Array.isArray(state.inputGateNeedsHuman.missingAssetRoots)
+              ? [...state.inputGateNeedsHuman.missingAssetRoots]
+              : [],
+            missingFixtures: Array.isArray(state.inputGateNeedsHuman.missingFixtures)
+              ? [...state.inputGateNeedsHuman.missingFixtures]
+              : [],
+          }
+        : null;
     console.log(
       JSON.stringify(
         {
@@ -330,7 +415,7 @@ async function main() {
           replanCount: state.replanCount || 0,
           checkpoints: state.checkpoints || null,
           refineNeedsHuman: state.refineNeedsHuman || null,
-          inputGateNeedsHuman: state.inputGateNeedsHuman || null,
+          inputGateNeedsHuman: statusInputGate,
           inputsFile: '.ai/live-inputs.local.env',
           auditNeedsHuman: state.auditNeedsHuman || null,
           liveCasesFile:
@@ -340,6 +425,9 @@ async function main() {
             '.ai/live-verify-cases.md',
           liveCasesFileExplicit: Boolean(statusConfig.liveCasesFileExplicit),
           liveHumanWaitTimeoutMs: statusConfig.liveHumanWaitTimeoutMs,
+          liveTestsDir: statusConfig.liveTestsDir,
+          liveAutoPromote: statusConfig.liveAutoPromote,
+          livePromoteSummary: state.livePromoteSummary || null,
           liveVerifyCoverage: statusCoverage,
           liveVerifyWait: state.liveVerifyWait || null,
           liveVerifyStatus: state.liveVerifyStatus || null,
@@ -389,6 +477,10 @@ async function main() {
     liveVerifyTimeoutMs: opts.liveVerifyTimeoutMs,
     liveCasesFile: opts.liveCasesFile,
     liveHumanWaitTimeoutMs: opts.liveHumanWaitTimeoutMs,
+    liveTestsDir: opts.liveTestsDir,
+    liveAutoPromote: opts.liveAutoPromote,
+    ...(Object.keys(opts.liveAssetRoots || {}).length > 0 ? { liveAssetRoots: opts.liveAssetRoots } : {}),
+    liveFixtureMaxBytes: opts.liveFixtureMaxBytes,
     standalone: opts.noStandalone ? false : undefined,
     report: opts.report,
     archive: opts.archive,
@@ -424,7 +516,7 @@ async function main() {
     return;
   }
 
-  const logger = createLogger(cwd);
+  const logger = createLogger(cwd, { liveTestsDir: config.liveTestsDir });
   const orca = createOrcaClient({ cwd, logger });
   const git = createGitGuard();
 
@@ -494,7 +586,7 @@ async function main() {
   }
 
   const modeLabel = opts.resume ? 'resume' : opts.fromPlan ? 'from-plan' : opts.task ? 'task' : 'interactive';
-  const lock = acquireRunLock(cwd, { mode: modeLabel });
+  const lock = acquireRunLock(cwd, { mode: modeLabel, liveTestsDir: config.liveTestsDir });
   lockHeld = true;
   if (lock.stale) {
     logger.warn(`Took over stale .ai/run.lock from dead pid ${lock.stale.pid}.`);
@@ -515,7 +607,7 @@ async function main() {
       mode = 'task';
     } else {
       // Bare `super-orch`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
-      ensureAiDir(cwd);
+      ensureAiDir(cwd, { liveTestsDir: config.liveTestsDir });
       const planPath = path.join(cwd, '.ai', 'plan.md');
       const prevMtime = fs.existsSync(planPath) ? fs.statSync(planPath).mtimeMs : 0;
       logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start Super-Orch.');

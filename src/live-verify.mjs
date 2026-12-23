@@ -4,6 +4,42 @@ import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { extractMarkdownSection } from './verify.mjs';
 import { resolveOrcaBin } from './runners/orca.mjs';
+import {
+  buildLiveStageAssetEnv,
+  collectIsolatedWriteMissingTeardown,
+  collectReferencedAccountIds,
+  collectReferencedFixtureIds,
+  detectSecretWarnings,
+  isExcludedSecretValue,
+  loadLayeredLiveInputsEnv,
+  loadLayeredLiveInputSources,
+  loadLiveAssetsContext,
+  mergeRequiredHumanInputsWithAccounts,
+  parseCasesFromText,
+  parseSuiteExemptionsField,
+  parseSuiteFrontmatter,
+  resolveFixtureReference,
+  resolveLiveAssetRoots,
+  resolveLiveFixtures,
+  resolveMainWorktreeRoot,
+  selectLiveSuitesForScope,
+  validateAccountDataModes,
+} from './live-assets.mjs';
+
+export {
+  buildLiveStageAssetEnv,
+  detectSecretWarnings,
+  isExcludedSecretValue,
+  loadLayeredLiveInputsEnv,
+  loadLiveAssetsContext,
+  parseCasesFromText,
+  parseSuiteFrontmatter,
+  resolveFixtureReference,
+  resolveLiveAssetRoots,
+  resolveMainWorktreeRoot,
+  selectLiveSuitesForScope,
+  validateAccountDataModes,
+} from './live-assets.mjs';
 
 export const LIVE_VERIFY_DRIVERS = ['orca-browser', 'playwright', 'orca-computer', 'adb', 'deskdive'];
 export const LIVE_VERIFY_SURFACES = ['backend', 'web', 'desktop', 'android'];
@@ -55,10 +91,15 @@ const KNOWN_FIELD_NAMES = new Map([
   ['fallback', 'fallback'],
   ['gate', 'gate'],
   ['base suite', 'base_suite'],
+  ['base suites', 'base_suite'],
+  ['selected suite', 'selected_suites'],
+  ['selected suites', 'selected_suites'],
   ['test cases file', 'test_cases_file'],
   ['test_cases_file', 'test_cases_file'],
   ['affected surfaces', 'affected_surfaces'],
   ['surface exemptions', 'surface_exemptions'],
+  ['suite exemptions', 'suite_exemptions'],
+  ['suite exemption', 'suite_exemptions'],
   ['target and preconditions', 'target_preconditions'],
   ['test data scope and forbidden actions', 'data_scope'],
   ['test cases', 'test_cases'],
@@ -87,6 +128,22 @@ function createEmptyInfo(overrides = {}) {
     baseSuites: [],
     missingBaseSuites: [],
     invalidBaseSuites: [],
+    selectedSuites: [],
+    missingSelectedSuites: [],
+    invalidSelectedSuites: [],
+    suiteExemptions: [],
+    invalidSuiteExemptions: [],
+    suiteSelection: null,
+    dataModeViolations: [],
+    accountDataModeViolations: [],
+    isolatedWriteMissingTeardown: [],
+    referencedAccounts: [],
+    unknownAccountRefs: [],
+    invalidFixtureRefs: [],
+    missingAssetRoots: [],
+    missingFixtures: [],
+    fixtureErrors: [],
+    liveAssets: null,
     baseSuiteCases: [],
     cases: [],
     inlineCases: [],
@@ -234,89 +291,6 @@ function parseTargetPreconditions(text) {
   return out;
 }
 
-export function parseCasesFromText(text) {
-  const cases = [];
-  const lines = String(text || '').split(/\r?\n/);
-  let current = null;
-  let fence = null;
-  const caseStartRe =
-    /^\s*(?:[-*+]\s+)?(?:#{1,6}\s+)?(?:\*\*)?E2E-([A-Za-z0-9_-]+)(?:\*\*)?\s*(?:[:：–—-]\s*)?(.*)$/i;
-  const stepsRe = /\bsteps?\b|步骤/i;
-  const assertRe = /(?:assert(?:ion)?|expected(?:\s+result)?|断言|期望)\*{0,2}\s*[:：]/i;
-  const surfaceRe = /^\s*(?:[-*+]\s+)?(?:\*\*)?surface(?:\*\*)?\s*[:：]\s*(.*)$/i;
-  const driverRe = /^\s*(?:[-*+]\s+)?(?:\*\*)?drivers?(?:\*\*)?\s*[:：]\s*(.*)$/i;
-
-  const finalize = () => {
-    if (!current) return;
-    current.valid = Boolean(current.hasSteps && current.hasAssert);
-    cases.push(current);
-    current = null;
-  };
-
-  for (const rawLine of lines) {
-    const fenceMatch = rawLine.match(/^\s{0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!fence) fence = { ch: marker[0], len: marker.length };
-      else if (fence.ch === marker[0] && marker.length >= fence.len && /^\s{0,3}(`{3,}|~{3,})\s*$/.test(rawLine)) {
-        fence = null;
-      }
-      continue;
-    }
-    if (fence) continue;
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (/^##\s+/.test(line) && !/^##\s+E2E-/i.test(line)) {
-      finalize();
-      continue;
-    }
-    const start = rawLine.match(caseStartRe);
-    if (start) {
-      finalize();
-      current = {
-        id: `E2E-${start[1]}`,
-        title: (start[2] || '').trim(),
-        hasSteps: stepsRe.test(line),
-        hasAssert: assertRe.test(line),
-        hasSurface: false,
-        surface: null,
-        driver: null,
-        drivers: [],
-        valid: false,
-      };
-      continue;
-    }
-    if (!current) continue;
-    const surfaceMatch = rawLine.match(surfaceRe);
-    if (surfaceMatch) {
-      const rawSurface = String(surfaceMatch[1] || '')
-        .replace(/\*\*/g, '')
-        .replace(/`/g, '')
-        .trim();
-      const surface = rawSurface.split(/[\s,，;；/|]+/)[0].trim().toLowerCase();
-      current.surface = surface || null;
-      current.hasSurface = Boolean(surface);
-      continue;
-    }
-    const driverMatch = rawLine.match(driverRe);
-    if (driverMatch) {
-      const rawDriver = String(driverMatch[1] || '')
-        .replace(/\*\*/g, '')
-        .replace(/`/g, '')
-        .replace(/\([^)]*\)/g, ' ')
-        .trim();
-      const tokens = [...new Set(splitListTokens(rawDriver).filter(Boolean))];
-      current.drivers = tokens;
-      current.driver = tokens.length > 1 ? tokens.join(', ') : tokens[0] || null;
-      continue;
-    }
-    if (stepsRe.test(line)) current.hasSteps = true;
-    if (assertRe.test(line)) current.hasAssert = true;
-  }
-  finalize();
-  return cases;
-}
-
 function isPlainNone(text) {
   const cleaned = String(text || '')
     .replace(/<!--[\s\S]*?-->/g, '')
@@ -328,63 +302,6 @@ function isPlainNone(text) {
     .filter(Boolean);
   if (lines.length !== 1) return false;
   return LIVE_VERIFY_NONE_RE.test(lines[0]);
-}
-
-function isExcludedSecretValue(value) {
-  const v = String(value || '').trim().replace(/^["'`]|["'`]$/g, '');
-  if (!v) return true;
-  if (/^\$|^%[A-Za-z_][A-Za-z0-9_]*%$|^<[^>]+>$/.test(v)) return true;
-  if (/\$\{?[A-Za-z_][A-Za-z0-9_]*/.test(v)) return true;
-  if (/^(?:env|environment|process\.env|os\.environ)[:./]/i.test(v)) return true;
-  if (/^(?:your|example|sample|placeholder|redacted|token|tokens|credential|credentials|auth|authorization|header|secret|password|xxx+|\*+)/i.test(v)) {
-    return true;
-  }
-  // Bare UPPER_SNAKE env variable names (e.g. DB_PASSWORD) are key references, not literals.
-  if (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(v)) return true;
-  if (/(?:环境变量|仅|请|禁止|严禁|不得|说明|示例|占位|脱敏)/.test(v)) return true;
-  return false;
-}
-
-function detectSecretWarnings(text, sourceLabel = 'Live Verification Plan') {
-  const warnings = [];
-  const scan = String(text || '').replace(/\*\*/g, '');
-  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(scan)) {
-    warnings.push(`private key block detected in ${sourceLabel} (plaintext secrets are forbidden)`);
-  }
-
-  const bearerRe = /\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/gi;
-  for (const match of scan.matchAll(bearerRe)) {
-    if (isExcludedSecretValue(match[1])) continue;
-    warnings.push(`possible plaintext Bearer token detected in ${sourceLabel}`);
-    break;
-  }
-
-  if (/\bsk-[A-Za-z0-9_-]{16,}\b/.test(scan)) {
-    warnings.push(`possible plaintext API key (sk-...) detected in ${sourceLabel}`);
-  }
-  if (/\bghp_[A-Za-z0-9]{20,}\b/.test(scan)) {
-    warnings.push(`possible plaintext GitHub token (ghp_...) detected in ${sourceLabel}`);
-  }
-
-  const passwordLineRe = /(?:^|[^A-Za-z0-9_])(?:password|passwd|pwd|密码|口令)\s*[:：=]\s*(.+)$/i;
-  for (const rawLine of scan.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const match = line.match(passwordLineRe);
-    if (!match) continue;
-    const fullValue = match[1].trim();
-    if (
-      /\$\{?[A-Za-z_][A-Za-z0-9_]*/.test(fullValue) ||
-      /(?:环境变量|environment variable|env var|from env|process\.env|os\.environ|仅引用|只引用)/i.test(fullValue)
-    ) {
-      continue;
-    }
-    const value = fullValue.split(/[\s,;，；]+/)[0].replace(/^["'`]|["'`.,;，；)]+$/g, '');
-    if (isExcludedSecretValue(value)) continue;
-    warnings.push(`possible plaintext password detected in ${sourceLabel}`);
-  }
-
-  return [...new Set(warnings)];
 }
 
 function normalizeRepoRelPath(raw) {
@@ -1212,43 +1129,73 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
   const baseSuites = [];
   const missingBaseSuites = [];
   const invalidBaseSuites = [];
+  const selectedSuites = [];
+  const missingSelectedSuites = [];
+  const invalidSelectedSuites = [];
   const baseSuiteCases = [];
   let baseSuiteCasesCount = 0;
-  for (const rel of extractBaseSuitePaths(getFieldText(fields, 'base_suite'))) {
-    const trimmed = rel.trim();
-    const unsafe =
-      !trimmed ||
-      path.isAbsolute(trimmed) ||
-      /^[A-Za-z]:/.test(trimmed) ||
-      /^[\\/]/.test(trimmed) ||
-      trimmed.includes('\0');
-    if (unsafe) {
-      invalidBaseSuites.push(trimmed);
-      continue;
-    }
-    const resolved = path.resolve(resolvedCwd, trimmed);
-    const relToCwd = path.relative(resolvedCwd, resolved);
-    if (!relToCwd || relToCwd.startsWith('..') || path.isAbsolute(relToCwd)) {
-      invalidBaseSuites.push(trimmed);
-      continue;
-    }
-    baseSuites.push(trimmed);
-    let content = null;
-    try {
-      const stat = fs.statSync(resolved);
-      if (!stat.isFile()) {
-        missingBaseSuites.push(trimmed);
+  const loadedSuiteKeys = new Set();
+  const loadSuitePathList = (rawPaths, { kind, validList, missingList, invalidList }) => {
+    for (const rel of rawPaths) {
+      const trimmed = rel.trim();
+      const unsafe =
+        !trimmed ||
+        path.isAbsolute(trimmed) ||
+        /^[A-Za-z]:/.test(trimmed) ||
+        /^[\\/]/.test(trimmed) ||
+        trimmed.includes('\0');
+      if (unsafe) {
+        invalidList.push(trimmed);
         continue;
       }
-      content = fs.readFileSync(resolved, 'utf8');
-    } catch {
-      missingBaseSuites.push(trimmed);
-      continue;
+      const resolved = path.resolve(resolvedCwd, trimmed);
+      const relToCwd = path.relative(resolvedCwd, resolved);
+      if (!relToCwd || relToCwd.startsWith('..') || path.isAbsolute(relToCwd)) {
+        invalidList.push(trimmed);
+        continue;
+      }
+      validList.push(trimmed);
+      const normRel = relToCwd.replace(/\\/g, '/');
+      let content = null;
+      try {
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile()) {
+          missingList.push(trimmed);
+          continue;
+        }
+        content = fs.readFileSync(resolved, 'utf8');
+      } catch {
+        missingList.push(trimmed);
+        continue;
+      }
+      if (loadedSuiteKeys.has(normRel)) continue;
+      loadedSuiteKeys.add(normRel);
+      const suiteSource = kind === 'selected_suites' ? 'selected-suite' : 'base-suite';
+      const fm = parseSuiteFrontmatter(content);
+      const loadedCases = parseCasesFromText(fm.body || content).map((c) => ({
+        ...c,
+        account: c.account || fm.default_account || null,
+        dataMode: c.dataMode || fm.data_mode || null,
+        tier: c.tier || fm.tier || null,
+        _suite: normRel,
+        _source: `${suiteSource}:${trimmed}`,
+      }));
+      baseSuiteCases.push(...loadedCases);
+      baseSuiteCasesCount += loadedCases.filter((c) => c.valid).length;
     }
-    const baseCases = parseCasesFromText(content).map((c) => ({ ...c, _source: `base-suite:${trimmed}` }));
-    baseSuiteCases.push(...baseCases);
-    baseSuiteCasesCount += baseCases.filter((c) => c.valid).length;
-  }
+  };
+  loadSuitePathList(extractBaseSuitePaths(getFieldText(fields, 'base_suite')), {
+    kind: 'base_suite',
+    validList: baseSuites,
+    missingList: missingBaseSuites,
+    invalidList: invalidBaseSuites,
+  });
+  loadSuitePathList(extractBaseSuitePaths(getFieldText(fields, 'selected_suites')), {
+    kind: 'selected_suites',
+    validList: selectedSuites,
+    missingList: missingSelectedSuites,
+    invalidList: invalidSelectedSuites,
+  });
 
   const targetInfo = parseTargetPreconditions(getFieldText(fields, 'target_preconditions'));
 
@@ -1262,6 +1209,9 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
     : { surfaces: [], invalid: [] };
   const exemptionsParsed = fields.has('surface_exemptions')
     ? parseSurfaceExemptionsField(getFieldText(fields, 'surface_exemptions'))
+    : { items: [], invalid: [] };
+  const suiteExemptionsParsed = fields.has('suite_exemptions')
+    ? parseSuiteExemptionsField(getFieldText(fields, 'suite_exemptions'))
     : { items: [], invalid: [] };
 
   const usesNewFormat = Boolean(hasTestCasesFileField || hasAffectedSurfacesField);
@@ -1349,6 +1299,58 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
   const scopeNotes = [];
   let scopeAndroidUncovered = false;
 
+  const liveAssetsCtx = loadLiveAssetsContext(resolvedCwd, { config: config || null });
+  const liveAssetsPresent = Boolean(liveAssetsCtx.exists);
+  let suiteSelection = null;
+  let referencedAccounts = [];
+  let unknownAccountRefs = [];
+  let dataModeViolations = [];
+  let isolatedWriteMissingTeardown = [];
+  let invalidFixtureRefs = [];
+  let missingAssetRoots = [];
+  let missingFixtures = [];
+  let fixtureErrors = [];
+  let liveAssetsResolvedRoots = null;
+  if (liveAssetsPresent) {
+    suiteSelection = selectLiveSuitesForScope(liveAssetsCtx, {
+      scopeText: scopeSection,
+      affectedSurfaces: affectedParsed.surfaces,
+      selectedSuites,
+      baseSuites,
+      suiteExemptions: suiteExemptionsParsed.items,
+    });
+    const selectedSuiteObjects = Array.isArray(suiteSelection.selectedSuiteObjects)
+      ? suiteSelection.selectedSuiteObjects
+      : [];
+    referencedAccounts = collectReferencedAccountIds({
+      cases: allCases,
+      suites: selectedSuiteObjects,
+    });
+    requiredHumanInputs = mergeRequiredHumanInputsWithAccounts(
+      requiredHumanInputs,
+      liveAssetsCtx.accounts,
+      referencedAccounts,
+    );
+    const dataModeResult = validateAccountDataModes(allCases, liveAssetsCtx.accounts);
+    dataModeViolations = [...dataModeResult];
+    unknownAccountRefs = Array.isArray(dataModeResult.unknownAccounts)
+      ? [...dataModeResult.unknownAccounts]
+      : [];
+    isolatedWriteMissingTeardown = collectIsolatedWriteMissingTeardown(allCases);
+    const referencedFixtureIds = collectReferencedFixtureIds(allCases, selectedSuiteObjects);
+    const fixtureCheck = resolveLiveFixtures(resolvedCwd, {
+      config: config || null,
+      assetsCtx: liveAssetsCtx,
+      referencedFixtureIds,
+      includeManifestRequired: true,
+    });
+    invalidFixtureRefs = fixtureCheck.invalidFixtureRefs || [];
+    missingAssetRoots = fixtureCheck.missingAssetRoots || [];
+    missingFixtures = fixtureCheck.missingFixtures || [];
+    fixtureErrors = fixtureCheck.fixtureErrors || [];
+    liveAssetsResolvedRoots = fixtureCheck.resolvedRoots || null;
+  }
+
   const baseInfo = {
     enabled: true,
     hasSection: true,
@@ -1360,6 +1362,28 @@ export function inspectLiveVerificationPlan(planText, { cwd = null, config = nul
     baseSuites,
     missingBaseSuites,
     invalidBaseSuites,
+    selectedSuites,
+    missingSelectedSuites,
+    invalidSelectedSuites,
+    missingRequiredSuites: suiteSelection?.missingSelectedSuites || [],
+    suiteExemptions: suiteExemptionsParsed.items,
+    invalidSuiteExemptions: suiteExemptionsParsed.invalid,
+    suiteSelection,
+    dataModeViolations,
+    accountDataModeViolations: dataModeViolations,
+    isolatedWriteMissingTeardown,
+    referencedAccounts,
+    unknownAccountRefs,
+    invalidFixtureRefs,
+    missingAssetRoots,
+    missingFixtures,
+    fixtureErrors,
+    liveAssets: {
+      exists: liveAssetsPresent,
+      liveTestsDir: liveAssetsCtx.liveTestsDir,
+      errors: [...(liveAssetsCtx.errors || [])],
+      resolvedRoots: liveAssetsResolvedRoots,
+    },
     baseSuiteCases,
     cases,
     inlineCases,
@@ -1452,6 +1476,13 @@ export function isLiveVerifyPlanReady(planText, { cwd = null, config = null } = 
       info.invalidDrivers.length === 0 &&
       info.missingBaseSuites.length === 0 &&
       info.invalidBaseSuites.length === 0 &&
+      (info.missingSelectedSuites || []).length === 0 &&
+      (info.invalidSelectedSuites || []).length === 0 &&
+      (info.invalidSuiteExemptions || []).length === 0 &&
+      info.suiteSelection?.ok !== false &&
+      (info.dataModeViolations || []).length === 0 &&
+      (info.invalidFixtureRefs || []).length === 0 &&
+      (info.liveAssets?.errors || []).length === 0 &&
       !info.hasPlaceholder &&
       info.validCaseCount >= 1 &&
       info.secretWarnings.length === 0 &&
@@ -1483,6 +1514,89 @@ export function formatLiveVerifyPreflightNotes(info) {
       `Live Verification Plan Base Suite path(s) must stay inside repository: ${info.invalidBaseSuites.join(', ')}`,
     );
   }
+  if ((info.missingSelectedSuites || []).length > 0) {
+    notes.push(`Live Verification Plan Selected Suites file(s) missing: ${info.missingSelectedSuites.join(', ')}`);
+  }
+  if ((info.invalidSelectedSuites || []).length > 0) {
+    notes.push(
+      `Live Verification Plan Selected Suites path(s) must stay inside repository: ${info.invalidSelectedSuites.join(', ')}`,
+    );
+  }
+  if ((info.invalidSuiteExemptions || []).length > 0) {
+    for (const bad of info.invalidSuiteExemptions) {
+      const target = typeof bad === 'string' ? bad : bad?.surface || bad?.key || '(unknown)';
+      notes.push(`Suite Exemption for ${target} is invalid (suite/target or non-empty reason missing/placeholder)`);
+    }
+  }
+  if (info.suiteSelection && typeof info.suiteSelection === 'object') {
+    const sel = info.suiteSelection;
+    if ((sel.missingSelectedSuites || []).length > 0) {
+      notes.push(
+        `Live suite selection requires selecting matched L1/L2/L3 suite(s) via Selected Suites or a valid Suite Exemption: ${sel.missingSelectedSuites.join(', ')}`,
+      );
+    }
+    if (sel.recommendedNotSelected && sel.recommendedNotSelected.length > 0) {
+      notes.push(
+        `Live suite selection recommends adding affected suite(s): ${sel.recommendedNotSelected.join(', ')}`,
+      );
+    }
+    if ((sel.recommendedSuites || []).length > 0) {
+      const explicitSelections = [
+        ...(Array.isArray(sel.selectedSuites) ? sel.selectedSuites : []),
+        ...(Array.isArray(sel.baseSuites) ? sel.baseSuites : []),
+      ];
+      const missingTierNotes = sel.recommendedSuites
+        .filter((s) => s.tier === 'smoke')
+        .map((s) => s.path)
+        .filter(
+          (p) =>
+            p &&
+            !explicitSelections.some((x) =>
+              String(x).toLowerCase().endsWith(path.posix.basename(String(p)).toLowerCase()),
+            ),
+        );
+      if (missingTierNotes.length > 0) {
+        notes.push(`Live suite selection recommends running L0 Smoke suite(s): ${missingTierNotes.join(', ')}`);
+      }
+    }
+  }
+  if ((info.dataModeViolations || []).length > 0) {
+    for (const v of info.dataModeViolations) {
+      notes.push(
+        `Account dataMode violation: ${v.message || `case ${v.caseId} (${v.dataMode}) cannot use readonly account ${v.accountId}`}`,
+      );
+    }
+  }
+  if ((info.unknownAccountRefs || []).length > 0) {
+    const unknownIds = [
+      ...new Set(
+        info.unknownAccountRefs
+          .map((item) => (typeof item === 'string' ? item : item?.accountId))
+          .filter(Boolean)
+          .map((id) => String(id)),
+      ),
+    ];
+    if (unknownIds.length > 0) {
+      notes.push(
+        `Live Verification Plan references unknown Account ID(s) not declared in accounts.json: ${unknownIds.join(', ')}`,
+      );
+    }
+  }
+  for (const missingTd of info.isolatedWriteMissingTeardown || []) {
+    notes.push(
+      `Case ${missingTd.caseId || '(unknown)'} uses DataMode isolated-write but has no non-empty Teardown`,
+    );
+  }
+  if ((info.invalidFixtureRefs || []).length > 0) {
+    notes.push(`Live Verification Plan references unregistered Fixtures: ${info.invalidFixtureRefs.join(', ')}`);
+  }
+  if ((info.missingAssetRoots || []).length > 0) {
+    notes.push(`External live asset root(s) unresolved: ${info.missingAssetRoots.join(', ')}`);
+  }
+  if ((info.missingFixtures || []).length > 0) {
+    notes.push(`Live fixture(s) missing or invalid: ${info.missingFixtures.join(', ')}`);
+  }
+  for (const err of info.liveAssets?.errors || []) notes.push(`Live assets config error: ${err}`);
   if (info.casesFileInvalid) {
     notes.push(`Live Verification Plan Test Cases File invalid: ${info.casesFileInvalidReason || 'invalid path'}`);
   }
@@ -1840,15 +1954,25 @@ export function loadLiveInputsEnv(input = null) {
  * Merge OS environment and local file env with strict OS precedence:
  * keep all processEnv keys; only undefined/empty-string OS values are filled from fileEnv.
  */
-export function mergeLiveEnv(processEnv = {}, fileEnv = {}) {
+export function mergeLiveEnv(processEnv = {}, ...fileEnvs) {
+  const layers = [];
+  const addLayer = (value) => {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) {
+      for (const entry of value) addLayer(entry);
+    } else {
+      layers.push(value);
+    }
+  };
+  addLayer(processEnv);
+  for (const env of fileEnvs) addLayer(env);
   const out = {};
-  for (const [key, value] of Object.entries(processEnv || {})) {
-    out[key] = value;
-  }
-  for (const [key, value] of Object.entries(fileEnv || {})) {
-    if (value === undefined) continue;
-    if (out[key] === undefined || out[key] === '') {
-      out[key] = value;
+  for (const layer of layers) {
+    for (const [key, value] of Object.entries(layer)) {
+      if (value === undefined) continue;
+      if (out[key] === undefined || out[key] === null || String(out[key]).trim() === '') {
+        out[key] = value;
+      }
     }
   }
   return out;
@@ -1899,7 +2023,7 @@ function isTruthyAck(value) {
  * Evaluate required human input readiness from a merged env.
  * Returned missing entries contain only key/task metadata and descriptions (never values).
  */
-export function evaluateLiveInputReadiness(requiredOrOptions, envArg = null) {
+export function evaluateLiveInputReadiness(requiredOrOptions, envArg = null, extraOptions = {}) {
   const looksLikeInputs = (obj) =>
     obj &&
     typeof obj === 'object' &&
@@ -1913,12 +2037,20 @@ export function evaluateLiveInputReadiness(requiredOrOptions, envArg = null) {
 
   let requiredInputs = null;
   let mergedEnv = null;
+  let missingAssetRootsRaw = [];
+  let missingFixturesRaw = [];
   if (looksLikeInputs(requiredOrOptions)) {
     requiredInputs = requiredOrOptions;
     if (envArg && typeof envArg === 'object' && ('processEnv' in envArg || 'fileEnv' in envArg)) {
       mergedEnv = mergeLiveEnv(envArg.processEnv || {}, envArg.fileEnv || {});
     } else {
       mergedEnv = envArg && typeof envArg === 'object' ? envArg : {};
+    }
+    if (Array.isArray(requiredInputs.missingAssetRoots)) missingAssetRootsRaw.push(...requiredInputs.missingAssetRoots);
+    if (Array.isArray(requiredInputs.missingFixtures)) missingFixturesRaw.push(...requiredInputs.missingFixtures);
+    if (envArg && typeof envArg === 'object' && !Array.isArray(envArg)) {
+      if (Array.isArray(envArg.missingAssetRoots)) missingAssetRootsRaw.push(...envArg.missingAssetRoots);
+      if (Array.isArray(envArg.missingFixtures)) missingFixturesRaw.push(...envArg.missingFixtures);
     }
   } else if (requiredOrOptions && typeof requiredOrOptions === 'object' && !Array.isArray(requiredOrOptions)) {
     const options = requiredOrOptions;
@@ -1927,10 +2059,31 @@ export function evaluateLiveInputReadiness(requiredOrOptions, envArg = null) {
     else if ('env' in options && options.env && typeof options.env === 'object' && !Array.isArray(options.env)) mergedEnv = options.env;
     else if (options.processEnv || options.fileEnv) mergedEnv = mergeLiveEnv(options.processEnv || {}, options.fileEnv || {});
     else mergedEnv = {};
+    if (Array.isArray(options.missingAssetRoots)) missingAssetRootsRaw.push(...options.missingAssetRoots);
+    if (Array.isArray(options.missingFixtures)) missingFixturesRaw.push(...options.missingFixtures);
   } else {
     requiredInputs = requiredOrOptions || {};
     mergedEnv = envArg && typeof envArg === 'object' ? envArg : {};
+    if (Array.isArray(requiredInputs.missingAssetRoots)) missingAssetRootsRaw.push(...requiredInputs.missingAssetRoots);
+    if (Array.isArray(requiredInputs.missingFixtures)) missingFixturesRaw.push(...requiredInputs.missingFixtures);
   }
+  if (extraOptions && typeof extraOptions === 'object') {
+    if (Array.isArray(extraOptions.missingAssetRoots)) missingAssetRootsRaw.push(...extraOptions.missingAssetRoots);
+    if (Array.isArray(extraOptions.missingFixtures)) missingFixturesRaw.push(...extraOptions.missingFixtures);
+  }
+  const normalizeMissingNames = (list) => {
+    const out = [];
+    for (const item of Array.isArray(list) ? list : []) {
+      const name =
+        typeof item === 'string'
+          ? item.trim()
+          : String(item?.root ?? item?.name ?? item?.id ?? item?.fixtureId ?? item?.caseId ?? '').trim();
+      if (name && !out.includes(name)) out.push(name);
+    }
+    return out;
+  };
+  const missingAssetRoots = normalizeMissingNames(missingAssetRootsRaw);
+  const missingFixtures = normalizeMissingNames(missingFixturesRaw);
 
   const envItems = Array.isArray(requiredInputs.env)
     ? requiredInputs.env
@@ -2008,13 +2161,20 @@ export function evaluateLiveInputReadiness(requiredOrOptions, envArg = null) {
     }
   }
 
-  const ready = errors.length === 0 && missingEnvKeys.length === 0 && missingManualTasks.length === 0;
+  const ready =
+    errors.length === 0 &&
+    missingEnvKeys.length === 0 &&
+    missingManualTasks.length === 0 &&
+    missingAssetRoots.length === 0 &&
+    missingFixtures.length === 0;
   return {
     ready,
     ok: ready,
     missingEnvKeys,
     missingManualTasks,
     missingManualAckKeys,
+    missingAssetRoots,
+    missingFixtures,
     missingEnv,
     missingManual,
     missingItems,
@@ -2302,7 +2462,7 @@ function parseAdbDevicesOutput(output) {
 export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca = null, execSyncFn = null } = {}) {
   const info = planInfo || {};
   const resolvedCwd = path.resolve(cwd || process.cwd());
-  const details = { baseSuites: [], casesFile: null, orca: null, adb: null };
+  const details = { baseSuites: [], selectedSuites: [], casesFile: null, orca: null, adb: null };
   const exec =
     typeof execSyncFn === 'function'
       ? execSyncFn
@@ -2366,6 +2526,70 @@ export function probeLiveVerifyEnvironment({ cwd = null, planInfo = null, orca =
         ok: false,
         blockedReason: `base_suite_missing:${trimmed}`,
         humanAction: `恢复可读的 Base Suite 文件 ${trimmed} 后运行 super-orch --resume`,
+        details,
+      };
+    }
+  }
+
+  if (Array.isArray(info.invalidSelectedSuites) && info.invalidSelectedSuites.length > 0) {
+    const bad = info.invalidSelectedSuites.join(', ');
+    details.selectedSuites = info.invalidSelectedSuites.map((rel) => ({ path: rel, ok: false }));
+    return {
+      ok: false,
+      blockedReason: `selected_suite_invalid:${bad}`,
+      humanAction: `Selected Suites 路径非法或越界（必须在仓库内）：${bad}；修正 .ai/plan.md 后运行 super-orch --resume`,
+      details,
+    };
+  }
+  if (Array.isArray(info.missingSelectedSuites) && info.missingSelectedSuites.length > 0) {
+    const missing = info.missingSelectedSuites.join(', ');
+    details.selectedSuites = info.missingSelectedSuites.map((rel) => ({ path: rel, ok: false }));
+    return {
+      ok: false,
+      blockedReason: `selected_suite_missing:${missing}`,
+      humanAction: `恢复可读的 Selected Suites 文件 ${missing} 后运行 super-orch --resume`,
+      details,
+    };
+  }
+  const selectedSuites = Array.isArray(info.selectedSuites) ? info.selectedSuites : [];
+  for (const rel of selectedSuites) {
+    const trimmed = String(rel || '').trim();
+    const unsafe =
+      !trimmed ||
+      path.isAbsolute(trimmed) ||
+      /^[A-Za-z]:/.test(trimmed) ||
+      /^[\\/]/.test(trimmed) ||
+      trimmed.includes('\0');
+    if (unsafe) {
+      details.selectedSuites.push({ path: trimmed, ok: false });
+      return {
+        ok: false,
+        blockedReason: `selected_suite_invalid:${trimmed}`,
+        humanAction: `Selected Suites 路径非法（必须在仓库内）：${trimmed}；修正 .ai/plan.md 后运行 super-orch --resume`,
+        details,
+      };
+    }
+    const resolved = path.resolve(resolvedCwd, trimmed);
+    const relToCwd = path.relative(resolvedCwd, resolved);
+    if (!relToCwd || relToCwd.startsWith('..') || path.isAbsolute(relToCwd)) {
+      details.selectedSuites.push({ path: trimmed, ok: false });
+      return {
+        ok: false,
+        blockedReason: `selected_suite_invalid:${trimmed}`,
+        humanAction: `Selected Suites 路径越界（必须在仓库内）：${trimmed}；修正 .ai/plan.md 后运行 super-orch --resume`,
+        details,
+      };
+    }
+    try {
+      fs.accessSync(resolved, fs.constants.R_OK);
+      fs.readFileSync(resolved);
+      details.selectedSuites.push({ path: trimmed, ok: true });
+    } catch {
+      details.selectedSuites.push({ path: trimmed, ok: false });
+      return {
+        ok: false,
+        blockedReason: `selected_suite_missing:${trimmed}`,
+        humanAction: `恢复可读的 Selected Suites 文件 ${trimmed} 后运行 super-orch --resume`,
         details,
       };
     }

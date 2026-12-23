@@ -18,6 +18,18 @@ import {
   REPLAN_DECISION_SCHEMA,
 } from './prompts.mjs';
 import {
+  buildLiveStageAssetEnv,
+  collectReferencedAccountIds,
+  collectReferencedFixtureIds,
+  loadLayeredLiveInputSources,
+  loadLiveAssetsContext,
+  mergeRequiredHumanInputsWithAccounts,
+  promoteLiveAssets,
+  resolveLiveFixtures,
+  resolveLiveAssetRoots,
+  resolveMainWorktreeRoot,
+} from './live-assets.mjs';
+import {
   acquireResourceLocks,
   detectSurfacesFromScope,
   enforceLiveCasesOnlyEdit,
@@ -327,7 +339,7 @@ function resolveProtectedSnapshotEntry(cwd, entry) {
       const rel = path.relative(cwd, full);
       name = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : full;
     }
-    return { name, full };
+    return { ...entry, name, full };
   }
   const clean = String(entry || '').trim();
   if (!clean) return null;
@@ -347,24 +359,81 @@ function resolveProtectedSnapshotEntry(cwd, entry) {
   return { name: clean, full: path.join(cwd, '.ai', clean) };
 }
 
+function collectDirectorySnapshot(full, excludeDirs = []) {
+  const items = [];
+  const skipped = [];
+  const excluded = new Set((excludeDirs || []).map((x) => String(x).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean));
+  const walk = (current) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      skipped.push(current);
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const child = path.join(current, entry.name);
+      const rel = path.relative(full, child).replace(/\\/g, '/');
+      const top = rel.split('/')[0];
+      if (excluded.has(top) || excluded.has(rel)) continue;
+      if (entry.isDirectory()) {
+        walk(child);
+      } else if (entry.isFile()) {
+        let content = null;
+        try {
+          content = fs.readFileSync(child);
+        } catch {
+          content = null;
+        }
+        items.push({ rel, full: child, existed: true, content });
+      }
+    }
+  };
+  walk(full);
+  return items;
+}
+
 /**
  * Snapshot `.ai` files that coder turns must never rewrite (plan + audit evidence + stage-specific inputs).
- * Also supports repo-relative/absolute paths and `{ name, full }` entries (e.g. custom live cases files).
+ * Also supports repo-relative/absolute paths, `{ name, full }` entries, and binary-safe read-only
+ * directory entries `{ name, full, directory: true, excludeDirs: ['local'] }`.
  */
 export function snapshotProtectedAiFiles(cwd, extraFiles = []) {
   const aiDir = path.join(cwd, '.ai');
   const entries = [];
   const seen = new Set();
-  const add = (name, full) => {
+  const add = (name, full, meta = {}) => {
     const key = full.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
+    if (meta.directory) {
+      const exists = fs.existsSync(full);
+      const items = exists ? collectDirectorySnapshot(full, meta.excludeDirs) : [];
+      entries.push({
+        name,
+        full,
+        exists,
+        directory: true,
+        excludeDirs: meta.excludeDirs || [],
+        items,
+      });
+      return;
+    }
     const exists = fs.existsSync(full);
+    let content = null;
+    if (exists) {
+      try {
+        if (fs.statSync(full).isFile()) content = fs.readFileSync(full);
+      } catch {
+        content = null;
+      }
+    }
     entries.push({
       name,
       full,
       exists,
-      content: exists ? fs.readFileSync(full, 'utf8') : null,
+      content,
     });
   };
   for (const name of PROTECTED_CODER_AI_FILES) {
@@ -372,16 +441,30 @@ export function snapshotProtectedAiFiles(cwd, extraFiles = []) {
   }
   for (const extra of Array.isArray(extraFiles) ? extraFiles : []) {
     const resolved = resolveProtectedSnapshotEntry(cwd, extra);
-    if (resolved) add(resolved.name, resolved.full);
+    if (resolved) {
+      add(resolved.name, resolved.full, {
+        directory: Boolean(resolved.directory),
+        excludeDirs: resolved.excludeDirs || [],
+      });
+    }
   }
   return entries;
 }
 
 /**
- * Restore any protected files modified by a coder turn and return the restored file names.
+ * Restore any protected files/directories modified by a coder turn and return changed names.
  */
 export function restoreProtectedAiFiles(cwd, snapshot, { logger = null, stageLabel = 'coder' } = {}) {
   const restored = [];
+  const compareContent = (item, current) => {
+    if (!item.exists) return current !== null;
+    if (current === null) return true;
+    if (Buffer.isBuffer(item.content)) {
+      const buf = Buffer.isBuffer(current) ? current : Buffer.from(String(current), 'utf8');
+      return !item.content.equals(buf);
+    }
+    return String(current) !== String(item.content);
+  };
   for (const item of Array.isArray(snapshot) ? snapshot : []) {
     if (!item) continue;
     const full = item.full
@@ -395,16 +478,70 @@ export function restoreProtectedAiFiles(cwd, snapshot, { logger = null, stageLab
       const rel = path.relative(cwd, full);
       displayName = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.replace(/\\/g, '/') : full;
     }
+    if (item.directory) {
+      const existsNow = fs.existsSync(full);
+      if (!item.exists) {
+        if (existsNow) {
+          try {
+            fs.rmSync(full, { recursive: true, force: true });
+            restored.push(displayName);
+          } catch {
+            // ignore cleanup failure
+          }
+        }
+        continue;
+      }
+      try {
+        fs.mkdirSync(full, { recursive: true });
+      } catch {
+        // ignore mkdir failure below
+      }
+      let changed = false;
+      const expectedRel = new Set();
+      for (const entry of item.items || []) {
+        expectedRel.add(entry.rel);
+        const target = path.join(full, entry.rel);
+        let current = null;
+        try {
+          if (fs.existsSync(target) && fs.statSync(target).isFile()) current = fs.readFileSync(target);
+        } catch {
+          current = null;
+        }
+        if (compareContent(entry, current)) {
+          try {
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, entry.content || Buffer.alloc(0));
+            restored.push(`${displayName}/${entry.rel}`);
+            changed = true;
+          } catch {
+            // ignore restore failure
+          }
+        }
+      }
+      // Remove extra files created under protected directory during the stage.
+      const extraFiles = collectDirectorySnapshot(full, item.excludeDirs || []);
+      for (const extra of extraFiles) {
+        if (expectedRel.has(extra.rel)) continue;
+        try {
+          fs.unlinkSync(extra.full);
+          restored.push(`${displayName}/${extra.rel}`);
+          changed = true;
+        } catch {
+          // ignore unlink failure
+        }
+      }
+      continue;
+    }
     const existsNow = fs.existsSync(full);
-    const current = existsNow ? fs.readFileSync(full, 'utf8') : null;
-    const changed = item.exists ? current !== item.content : existsNow;
+    const current = existsNow ? fs.readFileSync(full) : null;
+    const changed = compareContent(item, current);
     if (!changed) continue;
     if (item.exists) {
       fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, item.content, 'utf8');
+      fs.writeFileSync(full, Buffer.isBuffer(item.content) ? item.content : String(item.content ?? ''), 'utf8');
     } else {
       try {
-        fs.unlinkSync(full);
+        if (existsNow) fs.unlinkSync(full);
       } catch {
         // ignore cleanup failure
       }
@@ -1479,6 +1616,38 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
     if (call.runner === 'agy') neoTokens += call.usage.total_tokens;
     if (call.runner === 'opencode') coderTokens += call.usage.total_tokens;
   }
+  const suiteSelection =
+    state.liveVerifyCoverage && typeof state.liveVerifyCoverage.suiteSelection === 'object'
+      ? state.liveVerifyCoverage.suiteSelection
+      : null;
+  const suiteSelectionText = suiteSelection
+    ? [
+        `recommended=${(suiteSelection.recommended || []).map((s) => `${s.label || s.tier}:${s.path}`).join(', ') || 'none'}`,
+        `required=${(suiteSelection.required || []).map((s) => `${s.label || s.tier}:${s.path}`).join(', ') || 'none'}`,
+        `selected=${(suiteSelection.selected || []).join(', ') || 'none'}`,
+        `missing=${(suiteSelection.missing || []).join(', ') || 'none'}`,
+        ...(Array.isArray(suiteSelection.exemptions) && suiteSelection.exemptions.length > 0
+          ? [`exempt=${suiteSelection.exemptions.join(', ')}`]
+          : []),
+      ].join('; ')
+    : 'n/a';
+  const promoteSummary = state.livePromoteSummary && typeof state.livePromoteSummary === 'object'
+    ? state.livePromoteSummary
+    : null;
+  const promoteSummaryText = promoteSummary
+    ? promoteSummary.skipped
+      ? `skipped (reason=${promoteSummary.reason || 'n/a'})`
+      : [
+          `promotedCases=${(promoteSummary.promotedCases || []).length}${(promoteSummary.promotedCases || []).length > 0 ? ` [${(promoteSummary.promotedCases || []).map((c) => `${c.promotedId || c.id}->${c.targetFile}`).join(', ')}]` : ''}`,
+          `coreAdditions=${(promoteSummary.coreAdditions || []).length}${(promoteSummary.coreAdditions || []).length > 0 ? ` (HIGHLIGHT core-addition-review: manual git diff review required: ${(promoteSummary.coreAdditions || []).map((c) => c.promotedId || c.id).join(', ')})` : ''}`,
+          `promotedFixtures=${(promoteSummary.promotedFixtures || []).length}`,
+          `routedLocalFixtures=${(promoteSummary.routedLocalFixtures || []).length}`,
+          `dedupedFixtures=${(promoteSummary.dedupedFixtures || []).length}`,
+          `skippedSecrets=${(promoteSummary.skippedSecrets || []).length}`,
+          `skippedDuplicates=${(promoteSummary.skippedDuplicates || []).length}`,
+          `warnings=${(promoteSummary.warnings || []).length}`,
+        ].join(', ')
+    : 'none';
   const lines = [
     '# Super-Orch Run Summary',
     '',
@@ -1537,13 +1706,23 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
             state.inputGateNeedsHuman.missingEnvProbe
               ? `missingEnvProbe=${state.inputGateNeedsHuman.missingEnvProbe.blockedReason || state.inputGateNeedsHuman.missingEnvProbe.reason || 'blocked'}`
               : null,
+            Array.isArray(state.inputGateNeedsHuman.missingAssetRoots) && state.inputGateNeedsHuman.missingAssetRoots.length > 0
+              ? `missingAssetRoots=${state.inputGateNeedsHuman.missingAssetRoots.join(', ')}`
+              : null,
+            Array.isArray(state.inputGateNeedsHuman.missingFixtures) && state.inputGateNeedsHuman.missingFixtures.length > 0
+              ? `missingFixtures=${state.inputGateNeedsHuman.missingFixtures.join(', ')}`
+              : null,
             state.inputGateNeedsHuman.inputsFile ? `inputsFile=${state.inputGateNeedsHuman.inputsFile}` : null,
+            state.inputGateNeedsHuman.profilesFile ? `profilesFile=${state.inputGateNeedsHuman.profilesFile}` : null,
+            state.inputGateNeedsHuman.pathsFile ? `pathsFile=${state.inputGateNeedsHuman.pathsFile}` : null,
             state.inputGateNeedsHuman.casesFile ? `casesFile=${state.inputGateNeedsHuman.casesFile}` : null,
           ]
             .filter(Boolean)
             .join('; ') || 'pending'
         : 'none'
     }`,
+    `- **Live Suite Selection**: ${suiteSelectionText}`,
+    `- **Live Promote Summary**: ${promoteSummaryText}`,
     `- **Live Verify Wait**: ${
       state.liveVerifyWait && typeof state.liveVerifyWait === 'object'
         ? `active=${Boolean(state.liveVerifyWait.active)}${state.liveVerifyWait.action ? `, action=${state.liveVerifyWait.action}` : ''}${state.liveVerifyWait.timeoutMs != null ? `, timeoutMs=${state.liveVerifyWait.timeoutMs}` : ''}${state.liveVerifyWait.inputsFile ? `, inputsFile=${state.liveVerifyWait.inputsFile}` : ''}`
@@ -1586,6 +1765,11 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues = [] }
       if (info.fixRounds != null && info.fixRounds > 0) extra.push(`fixRounds=${info.fixRounds}`);
       if (info.triageCount) extra.push(`triage=${info.triageCount}`);
       if (info.postLiveAuditVerdict) extra.push(`postLiveAudit=${info.postLiveAuditVerdict}`);
+      if (info.promotedCases != null) {
+        extra.push(
+          `promotedCases=${info.promotedCases}, coreAdditions=${info.coreAdditions ?? 0}, promotedFixtures=${info.promotedFixtures ?? 0}, routedLocalFixtures=${info.routedLocalFixtures ?? 0}, skippedSecrets=${info.skippedSecrets ?? 0}`,
+        );
+      }
       return `- \`${name}\`${extra.length ? ` (${extra.join(', ')})` : ''}`;
     }),
     '',
@@ -1662,7 +1846,7 @@ export async function runPipeline({
   deps,
 }) {
   const { agy, opencode, orca, git, verify = runVerifySuite, logger, sleep } = deps;
-  ensureAiDir(cwd);
+  ensureAiDir(cwd, { liveTestsDir: config?.liveTestsDir || '.live-tests' });
 
   const planPath = path.join(cwd, '.ai', 'plan.md');
   const taskPath = path.join(cwd, '.ai', 'task.md');
@@ -1692,13 +1876,19 @@ export async function runPipeline({
   };
   const ensureRedactionValuesInitialized = () => {
     if (currentRedactionValues.length > 0) return;
-    const inputsPath = getLiveInputsFilePath(cwd);
-    if (!fs.existsSync(inputsPath)) return;
     try {
-      const fileEnv = loadLiveInputsEnv(inputsPath);
+      const mainRepoRoot = resolveMainWorktreeRoot(cwd);
+      const layeredDetails = loadLayeredLiveInputSources(cwd, {
+        config,
+        processEnv: process.env,
+        mainRepoRoot,
+      });
       const requiredInputs = inspectPlan(getPlanText()).requiredHumanInputs || { env: [] };
-      const mergedEnv = mergeLiveEnv(process.env, fileEnv);
-      currentRedactionValues = collectRedactionValues(fileEnv, requiredInputs, mergedEnv);
+      currentRedactionValues = collectRedactionValues(
+        layeredDetails.fileEnv,
+        requiredInputs,
+        layeredDetails.env,
+      );
     } catch {
       // best-effort redaction initialization
     }
@@ -1715,11 +1905,16 @@ export async function runPipeline({
       });
     return { info, casesFile };
   };
+  const liveTestsDirRel = config?.liveTestsDir || '.live-tests';
+  const getLocalLiveExcludes = () => [`${liveTestsDirRel}/local`];
   const getCasesExtraExcludes = (planText = getPlanText()) => {
+    const extra = [];
+    const localRel = `${liveTestsDirRel}/local`;
+    extra.push(localRel);
     const info = inspectPlan(planText);
     const rel = info.casesFileRelPath || info.casesFile?.relPath;
-    if (rel && !rel.startsWith('.ai/')) return [rel];
-    return [];
+    if (rel && !rel.startsWith('.ai/') && !extra.includes(rel)) extra.push(rel);
+    return extra;
   };
   const getDiffExcludes = (planText = getPlanText()) => {
     const base = Array.isArray(config.diffExcludes) ? config.diffExcludes : [];
@@ -1732,6 +1927,39 @@ export async function runPipeline({
     const rel = info.casesFileRelPath || casesFile?.relPath;
     if (!rel) return [];
     return [{ name: rel, full: path.resolve(cwd, rel) }];
+  };
+  const getLiveAssetsProtectionEntries = () => {
+    const liveRoot = path.resolve(cwd, liveTestsDirRel);
+    if (!fs.existsSync(liveRoot)) return [];
+    const entries = [];
+    const refDir = path.join(liveRoot, 'fixtures', 'reference');
+    entries.push({
+      name: `${liveTestsDirRel}/fixtures/reference`,
+      full: refDir,
+      directory: true,
+    });
+    for (const suiteRel of ['suites/smoke.md', 'suites/core-flows.md']) {
+      const full = path.join(liveRoot, ...suiteRel.split('/'));
+      if (fs.existsSync(full)) {
+        entries.push({
+          name: `${liveTestsDirRel}/${suiteRel}`,
+          full,
+        });
+      }
+    }
+    return entries;
+  };
+  const getLiveTestsReportProtectionEntries = () => {
+    const liveRoot = path.resolve(cwd, liveTestsDirRel);
+    if (!fs.existsSync(liveRoot)) return [];
+    return [
+      {
+        name: liveTestsDirRel,
+        full: liveRoot,
+        directory: true,
+        excludeDirs: ['local'],
+      },
+    ];
   };
   const liveVerifyPlanEnabled = () => {
     if (config.liveVerify === false) return false;
@@ -1876,6 +2104,10 @@ export async function runPipeline({
       state.liveVerifyMetrics && typeof state.liveVerifyMetrics === 'object'
         ? state.liveVerifyMetrics
         : null;
+    state.livePromoteSummary =
+      state.livePromoteSummary && typeof state.livePromoteSummary === 'object'
+        ? state.livePromoteSummary
+        : null;
 
     const lvPause = state.liveVerifyNeedsHuman;
     if (lvPause && typeof lvPause === 'object') {
@@ -1961,7 +2193,9 @@ export async function runPipeline({
   } else {
     cleanStaleRunArtifacts(cwd);
     const baseCommit = git.isGitRepo(cwd) ? git.getHeadCommit(cwd) : null;
-    const startedDirty = git.isGitRepo(cwd) ? git.hasWorkingChanges(cwd) : false;
+    const startedDirty = git.isGitRepo(cwd)
+      ? git.hasWorkingChanges(cwd, { extraExcludes: getLocalLiveExcludes() })
+      : false;
     state = createInitialState(config, { task, mode, baseCommit, startedDirty });
     if (task) {
       fs.writeFileSync(taskPath, `${task}\n`, 'utf8');
@@ -1980,6 +2214,28 @@ export async function runPipeline({
   const refreshLiveVerifyState = (info) => {
     if (!info) return;
     if (info.casesFileRelPath) state.liveVerifyCasesFile = info.casesFileRelPath;
+    const suiteSelection =
+      info.suiteSelection && typeof info.suiteSelection === 'object'
+        ? {
+            ok: info.suiteSelection.ok !== false,
+            selected: [...(info.selectedSuites || [])],
+            recommended: (info.suiteSelection.recommendedSuites || []).map((s) => ({
+              path: s.path,
+              tier: s.tier,
+              label: s.label || s.tier,
+              module: s.module || '',
+              reason: s.reason || '',
+            })),
+            required: (info.suiteSelection.requiredSuites || []).map((s) => ({
+              path: s.path,
+              tier: s.tier,
+              label: s.label || s.tier,
+              reason: s.reason || '',
+            })),
+            missing: [...(info.suiteSelection.missingSelectedSuites || [])],
+            exemptions: (info.suiteExemptions || []).map((e) => `${e.surface}: ${e.reason}`),
+          }
+        : null;
     const coverageOk = Boolean(
       info.coverage?.ok !== false &&
         !info.scopeAndroidUncovered &&
@@ -1990,7 +2246,14 @@ export async function runPipeline({
         (info.duplicateCaseIds || []).length === 0 &&
         (info.requiredInputsErrors || []).length === 0 &&
         (info.casesFileMissingSurface || []).length === 0 &&
-        (info.invalidSurfaces || []).length === 0,
+        (info.invalidSurfaces || []).length === 0 &&
+        (info.missingSelectedSuites || []).length === 0 &&
+        (info.invalidSelectedSuites || []).length === 0 &&
+        (info.invalidSuiteExemptions || []).length === 0 &&
+        (info.dataModeViolations || []).length === 0 &&
+        (info.invalidFixtureRefs || []).length === 0 &&
+        (info.liveAssets?.errors || []).length === 0 &&
+        info.suiteSelection?.ok !== false,
     );
     state.liveVerifyCoverage = {
       ok: coverageOk,
@@ -1999,6 +2262,16 @@ export async function runPipeline({
       exemptions: (info.surfaceExemptions || []).map((e) => `${e.surface}: ${e.reason}`),
       missingSurfaceCases: [...(info.coverage?.missingSurfaceCases || [])],
       duplicateCaseIds: [...(info.duplicateCaseIds || [])],
+      selectedSuites: [...(info.selectedSuites || [])],
+      suiteSelection,
+      missingSelectedSuites: [...(info.missingSelectedSuites || [])],
+      missingRequiredSuites: [
+        ...(info.missingRequiredSuites || info.suiteSelection?.missingSelectedSuites || []),
+      ],
+      dataModeViolations: (info.dataModeViolations || []).map((v) => ({ ...v })),
+      invalidFixtureRefs: [...(info.invalidFixtureRefs || [])],
+      missingAssetRoots: [...(info.missingAssetRoots || [])],
+      missingFixtures: [...(info.missingFixtures || [])],
       updatedAt: new Date().toISOString(),
     };
   };
@@ -2014,13 +2287,20 @@ export async function runPipeline({
       info.casesFileMissing ||
       info.casesFileUnreadable ||
       (info.duplicateCaseIds || []).length > 0 ||
-      (info.requiredInputsErrors || []).length > 0
+      (info.requiredInputsErrors || []).length > 0 ||
+      (info.invalidSelectedSuites || []).length > 0 ||
+      (info.invalidSuiteExemptions || []).length > 0 ||
+      (info.dataModeViolations || []).length > 0 ||
+      (info.invalidFixtureRefs || []).length > 0 ||
+      (info.liveAssets?.errors || []).length > 0
     );
     const liveCoverageReady = Boolean(
       info.coverage?.ok !== false &&
         !info.scopeAndroidUncovered &&
         (info.casesFileMissingSurface || []).length === 0 &&
-        (info.invalidSurfaces || []).length === 0,
+        (info.invalidSurfaces || []).length === 0 &&
+        (info.missingSelectedSuites || []).length === 0 &&
+        info.suiteSelection?.ok !== false,
     );
     return { info, liveCasesReady, liveCoverageReady };
   };
@@ -2035,9 +2315,45 @@ export async function runPipeline({
         ? info.requiredHumanInputs
         : { env: [], manual: [], errors: [] };
     const inputsPath = getLiveInputsFilePath(cwd);
-    const fileEnv = loadLiveInputsEnv(inputsPath);
-    const mergedEnv = mergeLiveEnv(process.env, fileEnv);
-    const redactValues = collectRedactionValues(fileEnv, requiredInputs, mergedEnv);
+    const mainRepoRoot = resolveMainWorktreeRoot(cwd);
+    const layeredDetails = loadLayeredLiveInputSources(cwd, {
+      config,
+      processEnv: process.env,
+      mainRepoRoot,
+    });
+    const fileEnv = layeredDetails.fileEnv;
+    const mergedEnv = layeredDetails.env;
+    const assetsCtx = loadLiveAssetsContext(cwd, { config });
+    let assetEnv = {};
+    let resolvedRoots = null;
+    let missingAssetRoots = Array.isArray(info.missingAssetRoots) ? [...info.missingAssetRoots] : [];
+    let missingFixtures = Array.isArray(info.missingFixtures) ? [...info.missingFixtures] : [];
+    if (assetsCtx.exists) {
+      const selectedSuites = info.suiteSelection?.selectedSuiteObjects || [];
+      const referencedFixtureIds = collectReferencedFixtureIds(info.allCases || [], selectedSuites);
+      const fixtureCheck = resolveLiveFixtures(cwd, {
+        config,
+        assetsCtx,
+        referencedFixtureIds,
+        includeManifestRequired: true,
+        processEnv: process.env,
+        mainRepoRoot,
+      });
+      resolvedRoots = fixtureCheck.resolvedRoots || null;
+      missingAssetRoots = Array.isArray(fixtureCheck.missingAssetRoots)
+        ? [...fixtureCheck.missingAssetRoots]
+        : missingAssetRoots;
+      missingFixtures = Array.isArray(fixtureCheck.missingFixtures)
+        ? [...fixtureCheck.missingFixtures]
+        : missingFixtures;
+      assetEnv = buildLiveStageAssetEnv({
+        resolvedRoots,
+        manifest: assetsCtx.manifest,
+        cwd,
+      });
+    }
+    const extraEnv = { ...mergedEnv, ...assetEnv };
+    const redactValues = collectRedactionValues(fileEnv, requiredInputs, extraEnv);
     currentRedactionValues = redactValues;
     return {
       planInfo: info,
@@ -2045,7 +2361,13 @@ export async function runPipeline({
       inputsPath,
       fileEnv,
       mergedEnv,
-      extraEnv: mergedEnv,
+      assetEnv,
+      resolvedRoots,
+      missingAssetRoots,
+      missingFixtures,
+      assetsCtx,
+      mainRepoRoot,
+      extraEnv,
       redactValues,
     };
   };
@@ -2596,7 +2918,9 @@ export async function runPipeline({
     const beforeReplanPlan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : null;
     const replanCasesExtraExcludes = getCasesExtraExcludes(beforeReplanPlan || '');
     const beforeReplanFingerprint =
-      typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+      typeof git.getWorkingTreeFingerprint === 'function'
+        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanCasesExtraExcludes })
+        : null;
     const neoRes = await callAgy({
       stageLabel: `replan_${nextReplanNum}`,
       logicalStep: stepId,
@@ -2605,7 +2929,9 @@ export async function runPipeline({
       schemaObj: REPLAN_DECISION_SCHEMA,
     });
     const afterReplanFingerprint =
-      typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+      typeof git.getWorkingTreeFingerprint === 'function'
+        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: replanCasesExtraExcludes })
+        : null;
     if (beforeReplanFingerprint && afterReplanFingerprint && beforeReplanFingerprint !== afterReplanFingerprint) {
       ensureReviewMetrics().sourceGuardTriggered += 1;
       if (beforeReplanPlan !== null && fs.existsSync(planPath) && fs.readFileSync(planPath, 'utf8') !== beforeReplanPlan) {
@@ -2731,9 +3057,12 @@ export async function runPipeline({
     });
 
     const stageProtectedExtras = (() => {
-      if (stageLabel === 'self_review') return ['self.diff', ...getLiveCasesProtectionEntries()];
+      const liveAssetProtection = getLiveAssetsProtectionEntries();
+      if (stageLabel === 'self_review') return ['self.diff', ...getLiveCasesProtectionEntries(), ...liveAssetProtection];
       const m = String(stageLabel || '').match(/^fix_(\d+)$/);
-      return m ? [`review-${m[1]}.diff`, ...getLiveCasesProtectionEntries()] : [...getLiveCasesProtectionEntries()];
+      return m
+        ? [`review-${m[1]}.diff`, ...getLiveCasesProtectionEntries(), ...liveAssetProtection]
+        : [...getLiveCasesProtectionEntries(), ...liveAssetProtection];
     })();
     const freshGuardSnapshot = snapshotProtectedAiFiles(cwd, stageProtectedExtras);
     const freshRes = await callOpencode({
@@ -2777,6 +3106,7 @@ export async function runPipeline({
       const snapshot = snapshotProtectedAiFiles(cwd, [
         ...protectedAiExtras,
         ...liveCasesProtection,
+        ...getLiveAssetsProtectionEntries(),
       ]);
       const res = await callOpencode(opts);
       const restored = restoreProtectedAiFiles(cwd, snapshot, { logger, stageLabel: opts.stageLabel });
@@ -2796,7 +3126,7 @@ export async function runPipeline({
 
     const preStageFingerprint =
       skipVerifyIfUnchanged && typeof git.getWorkingTreeFingerprint === 'function'
-        ? git.getWorkingTreeFingerprint(cwd)
+        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
         : null;
 
     let lastCoderRes = await callCoder({
@@ -2828,7 +3158,7 @@ export async function runPipeline({
       }
 
       if (skipVerifyIfUnchanged && preStageFingerprint && stageReplans === 0 && typeof git.getWorkingTreeFingerprint === 'function') {
-        const postStageFingerprint = git.getWorkingTreeFingerprint(cwd);
+        const postStageFingerprint = git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() });
         changedFiles = postStageFingerprint !== preStageFingerprint;
         if (!changedFiles) {
           logger.info(`[${stageLabel}] No business source changes detected; skipping redundant verify.`);
@@ -2983,15 +3313,20 @@ export async function runPipeline({
         }
         setProgress('plan', `${stageTag(1)} Neo 制定初始计划 (.ai/plan.md)`);
         const prePlanCasesExcludes = (() => {
+          const localExcludes = getLocalLiveExcludes();
           try {
             const r = resolveLiveCasesFile(cwd, { config });
-            return r.invalid || r.conflict || !r.relPath || r.relPath.startsWith('.ai/') ? [] : [r.relPath];
+            return r.invalid || r.conflict || !r.relPath || r.relPath.startsWith('.ai/')
+              ? localExcludes
+              : [...localExcludes, r.relPath];
           } catch {
-            return [];
+            return localExcludes;
           }
         })();
         const beforePlanStatus =
-          typeof git.getStatusShort === 'function' ? git.getStatusShort(cwd) : '';
+          typeof git.getStatusShort === 'function'
+            ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
+            : '';
         const beforePlanChangedSnapshot = captureChangedPathsSnapshot(git, cwd, beforePlanStatus);
         const beforePlanFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function'
@@ -3092,11 +3427,14 @@ export async function runPipeline({
         }
         const reuseRefineSession = state.sessions.coderRefine || null;
         const beforeCasesInfo = getLiveCasesResolution(beforePlan);
-        const refineCasesSnapshot = snapshotProtectedAiFiles(cwd, getLiveCasesProtectionEntries(beforePlan)).filter(
-          (item) => !PROTECTED_CODER_AI_FILES.includes(item.name),
-        );
+        const refineCasesSnapshot = snapshotProtectedAiFiles(cwd, [
+          ...getLiveCasesProtectionEntries(beforePlan),
+          ...getLiveAssetsProtectionEntries(),
+        ]).filter((item) => !PROTECTED_CODER_AI_FILES.includes(item.name));
         const beforeFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+            : null;
         const res = await callOpencode({
           stageLabel: askStep,
           sessionKey: 'coderRefine',
@@ -3111,7 +3449,9 @@ export async function runPipeline({
           title: `Super-Orch refine-ask #${round}`,
         });
         const afterFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+            : null;
         const refineCasesRestored = restoreProtectedAiFiles(cwd, refineCasesSnapshot, {
           logger,
           stageLabel: askStep,
@@ -3247,11 +3587,14 @@ export async function runPipeline({
         const beforeAnswerCasesSnapshot = beforeAnswerCasesRel
           ? snapshotProtectedAiFiles(cwd, [
               { name: beforeAnswerCasesRel, full: path.resolve(cwd, beforeAnswerCasesRel) },
+              ...getLiveAssetsProtectionEntries(),
             ]).filter((item) => item.name !== 'plan.md' && !/^review-\d+\.md$/.test(item.name))
           : [];
         const answerExtraExcludes = getCasesExtraExcludes(beforeAnswerPlan);
         const beforeAnswerStatus =
-          typeof git.getStatusShort === 'function' ? git.getStatusShort(cwd) : '';
+          typeof git.getStatusShort === 'function'
+            ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
+            : '';
         const beforeAnswerChangedSnapshot = captureChangedPathsSnapshot(git, cwd, beforeAnswerStatus);
         const beforeAnswerFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function'
@@ -3521,14 +3864,17 @@ export async function runPipeline({
         }
       }
       const beforeFingerprint =
-        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        typeof git.getWorkingTreeFingerprint === 'function'
+          ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+          : null;
       const auditPlanTextBefore = auditPlanTextForDiff;
       const auditCasesInfo = getLiveCasesResolution(auditPlanTextBefore);
       const auditCasesRel = auditCasesInfo.info.casesFileRelPath || auditCasesInfo.casesFile?.relPath || null;
       const auditCasesExtraExcludes = getCasesExtraExcludes(auditPlanTextBefore);
-      const auditCasesSnapshot = snapshotProtectedAiFiles(cwd, getLiveCasesProtectionEntries()).filter(
-        (item) => !PROTECTED_CODER_AI_FILES.includes(item.name),
-      );
+      const auditCasesSnapshot = snapshotProtectedAiFiles(cwd, [
+        ...getLiveCasesProtectionEntries(),
+        ...getLiveAssetsProtectionEntries(),
+      ]).filter((item) => !PROTECTED_CODER_AI_FILES.includes(item.name));
       const prompt =
         round === 1
           ? PROMPTS.neoAudit1({ casesFile: auditCasesRel })
@@ -3546,7 +3892,9 @@ export async function runPipeline({
         schemaObj: AUDIT_VERDICT_SCHEMA,
       });
       const afterFingerprint =
-        typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+        typeof git.getWorkingTreeFingerprint === 'function'
+          ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
+          : null;
       const restoredAuditCases = restoreProtectedAiFiles(cwd, auditCasesSnapshot, {
         logger,
         stageLabel: stepName,
@@ -3775,22 +4123,43 @@ export async function runPipeline({
         });
         const gateCasesRel = gateInfo.casesFileRelPath || gateCasesFile?.relPath || null;
         const gateCasesExists = Boolean(gateInfo.casesFileExists && gateInfo.casesFileAbsPath);
-        let gateRequiredInputs = gateInfo.requiredHumanInputs || { env: [], manual: [], errors: [] };
+        const gateMainRepoRoot = resolveMainWorktreeRoot(cwd);
+        const gateAssetsCtx = loadLiveAssetsContext(cwd, { config });
+        let gateBaseInputs = gateInfo.requiredHumanInputs || { env: [], manual: [], errors: [] };
         if (gateCasesExists) {
           try {
-            gateRequiredInputs = parseRequiredHumanInputs(fs.readFileSync(gateInfo.casesFileAbsPath, 'utf8'));
+            gateBaseInputs = parseRequiredHumanInputs(fs.readFileSync(gateInfo.casesFileAbsPath, 'utf8'));
           } catch {
             // keep parsed metadata from inspection
           }
         }
+        const gateReferencedAccounts = Array.isArray(gateInfo.referencedAccounts) && gateInfo.referencedAccounts.length > 0
+          ? gateInfo.referencedAccounts
+          : collectReferencedAccountIds({
+              cases: gateInfo.allCases || [],
+              suites: gateInfo.suiteSelection?.selectedSuiteObjects || [],
+            });
+        const gateRequiredInputs = gateAssetsCtx.exists
+          ? mergeRequiredHumanInputsWithAccounts(gateBaseInputs, gateAssetsCtx.accounts, gateReferencedAccounts)
+          : gateBaseInputs;
         const gateInputsPath = getLiveInputsFilePath(cwd);
         const gateInputsRel = '.ai/live-inputs.local.env';
+        const gateProfilesRel = `${liveTestsDirRel}/local/profiles.local.env`;
+        const gatePathsRel = `${liveTestsDirRel}/local/paths.local.json`;
         if (gateCasesExists) {
           generateLiveInputsTemplate(cwd, gateRequiredInputs, { filePath: gateInputsPath });
         }
-        const gateFileEnv = loadLiveInputsEnv(gateInputsPath);
-        const gateMergedEnv = mergeLiveEnv(process.env, gateFileEnv);
-        const gateReadiness = evaluateLiveInputReadiness(gateRequiredInputs, gateMergedEnv);
+        const gateLayeredSources = loadLayeredLiveInputSources(cwd, {
+          config,
+          processEnv: process.env,
+          mainRepoRoot: gateMainRepoRoot,
+        });
+        const gateFileEnv = gateLayeredSources.fileEnv;
+        const gateMergedEnv = gateLayeredSources.env;
+        const gateReadiness = evaluateLiveInputReadiness(gateRequiredInputs, gateMergedEnv, {
+          missingAssetRoots: gateInfo.missingAssetRoots || [],
+          missingFixtures: gateInfo.missingFixtures || [],
+        });
         const gateLiveReadiness = getLiveReadinessBreakdown(gatePlanText);
         const gatePlanReady = isLiveVerifyPlanReady(gatePlanText, { cwd, config });
         const gateCoverageBlocked =
@@ -3860,6 +4229,14 @@ export async function runPipeline({
           if (Array.isArray(gateReadiness.errors) && gateReadiness.errors.length > 0) {
             missingParts.push(`required inputs errors: ${gateReadiness.errors.join('; ')}`);
           }
+          if (Array.isArray(gateReadiness.missingAssetRoots) && gateReadiness.missingAssetRoots.length > 0) {
+            missingParts.push(
+              `asset roots: ${gateReadiness.missingAssetRoots.join(', ')} (configure in ${gatePathsRel} / ${gateProfilesRel})`,
+            );
+          }
+          if (Array.isArray(gateReadiness.missingFixtures) && gateReadiness.missingFixtures.length > 0) {
+            missingParts.push(`fixtures: ${gateReadiness.missingFixtures.join(', ')}`);
+          }
           if (!gateProbeOk) {
             missingParts.push(`environment probe: ${missingEnvProbe.blockedReason}`);
           }
@@ -3868,16 +4245,20 @@ export async function runPipeline({
               `plan readiness: ${gateMissingCoverageNotes.join('; ') || 'Live Verification Plan is not ready'}`,
             );
           }
-          const hint = `请填写 ${gateInputsRel} 中缺失项并完成人工任务后运行 super-orch --resume（缺失: ${missingParts.join('; ') || 'n/a'}）`;
+          const hint = `请填写 ${gateInputsRel} 与 ${gateProfilesRel} 中缺失项、配置 ${gatePathsRel} 的本地外部资源根并完成人工任务后运行 super-orch --resume（缺失: ${missingParts.join('; ') || 'n/a'}）`;
           state.inputGateNeedsHuman = {
             at: new Date().toISOString(),
             missingEnvKeys: [...gateReadiness.missingEnvKeys],
             missingManualTasks: [...gateReadiness.missingManualTasks],
             missingManualAckKeys: [...gateReadiness.missingManualAckKeys],
+            missingAssetRoots: [...gateReadiness.missingAssetRoots],
+            missingFixtures: [...gateReadiness.missingFixtures],
             missingEnvProbe,
             missingCoverageNotes: [...gateMissingCoverageNotes],
             casesFile: gateCasesRel,
             inputsFile: gateInputsRel,
+            profilesFile: gateProfilesRel,
+            pathsFile: gatePathsRel,
             hint,
           };
           state.currentStep = 'input_gate';
@@ -3886,10 +4267,14 @@ export async function runPipeline({
             status: 'needs_human',
             missingEnvKeys: [...gateReadiness.missingEnvKeys],
             missingManualTasks: [...gateReadiness.missingManualTasks],
+            missingAssetRoots: [...gateReadiness.missingAssetRoots],
+            missingFixtures: [...gateReadiness.missingFixtures],
             missingEnvProbe,
             missingCoverageNotes: [...gateMissingCoverageNotes],
             casesFile: gateCasesRel,
             inputsFile: gateInputsRel,
+            profilesFile: gateProfilesRel,
+            pathsFile: gatePathsRel,
           };
           state.inputGatePauseCount = Math.max(0, Number(state.inputGatePauseCount || 0) || 0) + 1;
           saveState(cwd, state);
@@ -4234,6 +4619,7 @@ export async function runPipeline({
           'review-post-live.diff',
           ...casesProtection,
           ...protectedExtras,
+          ...getLiveAssetsProtectionEntries(),
         ]);
         const callOpts = { ...opts };
         if (injectLiveInputs) {
@@ -4445,7 +4831,7 @@ export async function runPipeline({
         );
         const fingerprint = () =>
           typeof git.getWorkingTreeFingerprint === 'function'
-            ? git.getWorkingTreeFingerprint(cwd)
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: getLocalLiveExcludes() })
             : null;
         const fingerprintChanged = (before, after) => Boolean(before && after && before !== after);
         const markLiveStageCodeChanged = (changed) => {
@@ -4642,6 +5028,7 @@ export async function runPipeline({
               'live-fix-response.md',
               'review-post-live.diff',
               ...getLiveCasesProtectionEntries(),
+              ...getLiveAssetsProtectionEntries(),
             ]);
             const beforeAuditFp = fingerprint();
             const auditRes = await callAgy({
@@ -4978,6 +5365,7 @@ export async function runPipeline({
               'review-post-live.md',
               'review-post-live.diff',
               ...getLiveCasesProtectionEntries(),
+              ...getLiveAssetsProtectionEntries(),
             ]);
             try {
               if (fs.existsSync(stage7ReportPath)) fs.unlinkSync(stage7ReportPath);
@@ -5156,6 +5544,10 @@ export async function runPipeline({
             const waitReadiness = evaluateLiveInputReadiness(
               waitEnvCtx.requiredInputs,
               waitEnvCtx.mergedEnv,
+              {
+                missingAssetRoots: waitEnvCtx.missingAssetRoots || [],
+                missingFixtures: waitEnvCtx.missingFixtures || [],
+              },
             );
             const configuredWaitTimeout = Number(config.liveHumanWaitTimeoutMs);
             const waitTimeoutMs =
@@ -5225,6 +5617,10 @@ export async function runPipeline({
               const afterWaitReadiness = evaluateLiveInputReadiness(
                 afterWaitCtx.requiredInputs,
                 afterWaitCtx.mergedEnv,
+                {
+                  missingAssetRoots: afterWaitCtx.missingAssetRoots || [],
+                  missingFixtures: afterWaitCtx.missingFixtures || [],
+                },
               );
               if (!afterWaitReadiness.ready) {
                 const stillMissing = [
@@ -5456,6 +5852,7 @@ export async function runPipeline({
               'live-fix-response.md',
               'review-post-live.md',
               'review-post-live.diff',
+              ...getLiveAssetsProtectionEntries(),
             ]).filter((item) => item.name !== 'plan.md');
             const triageRes = await callAgy({
               stageLabel: triageStageLabel,
@@ -5773,6 +6170,152 @@ export async function runPipeline({
     }
 
     // =========================================================================
+    // Stage 7 Post-Live Asset Promotion (deterministic 5-gate, no auto-commit)
+    // =========================================================================
+    if (
+      config.liveVerify !== false &&
+      stage7PlanInfo.enabled &&
+      state.liveVerifyStatus === 'passed' &&
+      !isDone('live_promote')
+    ) {
+      const emptyPromoteSummary = (reason, executed = false) => ({
+        skipped: true,
+        executed,
+        reason,
+        promotedCases: [],
+        coreAdditions: [],
+        promotedFixtures: [],
+        routedLocalFixtures: [],
+        routedExternalFixtures: [],
+        dedupedFixtures: [],
+        skippedSecrets: [],
+        skippedDuplicates: [],
+        warnings: [],
+        updatedFiles: [],
+        createdAt: new Date().toISOString(),
+      });
+      state.currentStep = 'live_promote';
+      saveState(cwd, state);
+      let promoteSummary;
+      if (config.liveAutoPromote === false) {
+        promoteSummary = emptyPromoteSummary('config_disabled');
+      } else {
+        logger.step(`${stageTag(7)} 测试资产沉淀自动晋升 (.live-tests/)`);
+        try {
+          ensureRedactionValuesInitialized();
+          const promotionPlanText = getPlanText();
+          const promotionCasesRes = getLiveCasesResolution(promotionPlanText);
+          const promotionCasesRel =
+            promotionCasesRes.info.casesFileRelPath || promotionCasesRes.casesFile?.relPath || null;
+          const promoteSlug = state.slug || deriveTaskSlug({
+            cwd,
+            planText: promotionPlanText,
+            task: state.task,
+            explicitSlug: config.slug,
+          });
+          state.slug = state.slug || promoteSlug;
+          const promotionMainRoot = resolveMainWorktreeRoot(cwd);
+          const promotionAssetsCtx = loadLiveAssetsContext(cwd, { config });
+          const promotionLayered = loadLayeredLiveInputSources(cwd, {
+            config,
+            processEnv: process.env,
+            mainRepoRoot: promotionMainRoot,
+          });
+          const promotionRequiredInputs =
+            promotionCasesRes.info.requiredHumanInputs &&
+            typeof promotionCasesRes.info.requiredHumanInputs === 'object'
+              ? promotionCasesRes.info.requiredHumanInputs
+              : { env: [] };
+          const promotionSecrets = collectRedactionValues(
+            promotionLayered.fileEnv,
+            promotionRequiredInputs,
+            promotionLayered.env,
+          );
+          const promotionResolvedRoots = resolveLiveAssetRoots(cwd, {
+            config,
+            processEnv: process.env,
+            manifest: promotionAssetsCtx.manifest,
+            mainRepoRoot: promotionMainRoot,
+          });
+          promoteSummary = promoteLiveAssets(cwd, {
+            config,
+            slug: promoteSlug,
+            casesFilePath: promotionCasesRel
+              ? path.resolve(cwd, promotionCasesRel)
+              : path.join(cwd, '.ai', 'live-verify-cases.md'),
+            passedCases: Array.isArray(state.liveVerifyProgress?.passedCases)
+              ? [...state.liveVerifyProgress.passedCases]
+              : [],
+            stagingDir: path.join(cwd, '.ai', 'live-fixtures-staging'),
+            secretValues: promotionSecrets,
+            assetsCtx: promotionAssetsCtx,
+            resolvedRoots: promotionResolvedRoots,
+          });
+        } catch (promoteErr) {
+          const safePromoteErr = redactWithCurrentSecrets(promoteErr?.message || String(promoteErr));
+          promoteSummary = emptyPromoteSummary('promotion_error');
+          promoteSummary.warnings = [`Asset promotion failed: ${safePromoteErr}`];
+          logger.warn(`[live_promote] Asset promotion error: ${safePromoteErr}`);
+        }
+      }
+      state.livePromoteSummary = promoteSummary;
+      const promotedCasesCount = Array.isArray(promoteSummary.promotedCases)
+        ? promoteSummary.promotedCases.length
+        : 0;
+      const coreAdditionsCount = Array.isArray(promoteSummary.coreAdditions)
+        ? promoteSummary.coreAdditions.length
+        : 0;
+      const promotedFixturesCount = Array.isArray(promoteSummary.promotedFixtures)
+        ? promoteSummary.promotedFixtures.length
+        : 0;
+      const routedLocalCount = Array.isArray(promoteSummary.routedLocalFixtures)
+        ? promoteSummary.routedLocalFixtures.length
+        : 0;
+      const dedupedFixturesCount = Array.isArray(promoteSummary.dedupedFixtures)
+        ? promoteSummary.dedupedFixtures.length
+        : 0;
+      const skippedSecretsCount = Array.isArray(promoteSummary.skippedSecrets)
+        ? promoteSummary.skippedSecrets.length
+        : 0;
+      const skippedDuplicatesCount = Array.isArray(promoteSummary.skippedDuplicates)
+        ? promoteSummary.skippedDuplicates.length
+        : 0;
+      recordStepResult(state, 'live_promote', {
+        ...(promoteSummary.skipped ? { skipped: true } : {}),
+        ...(promoteSummary.reason ? { reason: promoteSummary.reason } : {}),
+        promotedCases: promotedCasesCount,
+        coreAdditions: coreAdditionsCount,
+        promotedFixtures: promotedFixturesCount,
+        routedLocalFixtures: routedLocalCount,
+        dedupedFixtures: dedupedFixturesCount,
+        skippedSecrets: skippedSecretsCount,
+        skippedDuplicates: skippedDuplicatesCount,
+        warnings: Array.isArray(promoteSummary.warnings) ? promoteSummary.warnings : [],
+      });
+      saveState(cwd, state);
+      if (promoteSummary.skipped) {
+        logger.info(`[live_promote] skipped (${promoteSummary.reason || 'no_candidates'})`);
+      } else {
+        logger.ok(
+          `[live_promote] promotedCases=${promotedCasesCount}, coreAdditions=${coreAdditionsCount}, promotedFixtures=${promotedFixturesCount}, routedLocalFixtures=${routedLocalCount}, dedupedFixtures=${dedupedFixturesCount}, skippedSecrets=${skippedSecretsCount}, skippedDuplicates=${skippedDuplicatesCount} (changes kept in working tree for final git diff review)`,
+        );
+        if (coreAdditionsCount > 0) {
+          const ids = (promoteSummary.coreAdditions || [])
+            .map((c) => c.promotedId || c.id || c)
+            .join(', ');
+          logger.warn(
+            `[live_promote] CORE ADDITIONS REQUIRE HUMAN GIT DIFF REVIEW (promoted-by core-addition-review): ${ids}`,
+          );
+        }
+        if (skippedSecretsCount > 0) {
+          logger.warn(
+            `[live_promote] ${skippedSecretsCount} promoted candidate(s) rejected due to plaintext secret/sensitive value matches (values never logged).`,
+          );
+        }
+      }
+    }
+
+    // =========================================================================
     // Finalize: squash WIP checkpoints, distill report, archive, publish formal report
     // =========================================================================
     state.currentStep = 'finalize';
@@ -5785,7 +6328,9 @@ export async function runPipeline({
     }
 
     const verifyInfo = getVerifyInfo();
-    const gitStat = git.isGitRepo(cwd) ? git.getStatusShort(cwd) : '';
+    const gitStat = git.isGitRepo(cwd)
+      ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
+      : '';
     const finalStatPath = path.join(cwd, '.ai', 'final-stat.txt');
     git.writeDiffFile(cwd, {
       fromRef: state.baseCommit,
@@ -5818,18 +6363,28 @@ export async function runPipeline({
           'review-post-live.md',
           'fix-post-live-response.md',
           ...getLiveCasesProtectionEntries(),
+          ...getLiveTestsReportProtectionEntries(),
         ]);
+        const reportFingerprintExcludes = [`${liveTestsDirRel}/local`];
         const beforeReportFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: reportFingerprintExcludes })
+            : null;
         const res = await callOpencode({
           stageLabel: 'report',
-          prompt: PROMPTS.coderGenerateReport({ casesFile: reportCasesRel }),
+          prompt: PROMPTS.coderGenerateReport({
+            casesFile: reportCasesRel,
+            promoteSummary: state.livePromoteSummary,
+            suiteSelection: state.liveVerifyCoverage?.suiteSelection || null,
+          }),
           initialSessionId: null,
           title: 'Super-Orch report',
           timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
         });
         const afterReportFingerprint =
-          typeof git.getWorkingTreeFingerprint === 'function' ? git.getWorkingTreeFingerprint(cwd) : null;
+          typeof git.getWorkingTreeFingerprint === 'function'
+            ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: reportFingerprintExcludes })
+            : null;
         const restoredAfterReport = restoreProtectedAiFiles(cwd, reportProtectedSnapshot, {
           logger,
           stageLabel: 'report',

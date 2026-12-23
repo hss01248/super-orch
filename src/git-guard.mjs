@@ -50,7 +50,15 @@ function extraExcludeSpecs(extraExcludes = []) {
 }
 
 function statusPathspec(extraExcludes = []) {
-  return ['.', ':!.ai', ...extraExcludeSpecs(extraExcludes)];
+  const defaultSpecs = defaultPrivateExcludeSpecs(extraExcludes);
+  return ['.', ':!.ai', ...defaultSpecs, ...extraExcludeSpecs(extraExcludes)];
+}
+
+function defaultPrivateExcludeSpecs(existing = []) {
+  const normalizedExisting = normalizeExtraExcludePaths(existing);
+  return normalizedExisting.includes(DEFAULT_LIVE_LOCAL_EXCLUDE)
+    ? []
+    : [`:!${DEFAULT_LIVE_LOCAL_EXCLUDE}`];
 }
 
 export function getStatusShort(cwd, { extraExcludes = [] } = {}) {
@@ -111,7 +119,13 @@ export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
     return getHeadCommit(cwd);
   }
   git(cwd, ['add', '-A']);
-  const resetPaths = ['.ai', ...excludes.filter((rel) => rel !== '.ai' && !rel.startsWith('.ai/'))];
+  const resetPaths = [
+    ...new Set([
+      '.ai',
+      DEFAULT_LIVE_LOCAL_EXCLUDE,
+      ...excludes.filter((rel) => rel !== '.ai' && !rel.startsWith('.ai/')),
+    ]),
+  ];
   git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths], { allowFail: true });
   const staged = git(cwd, ['diff', '--cached', '--name-only'], { allowFail: true });
   if (!staged || !staged.trim()) {
@@ -123,6 +137,7 @@ export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
 
 export const DEFAULT_NOISE_EXCLUDES = [
   ':!.ai',
+  ':!.live-tests/local',
   ':!package-lock.json',
   ':!pnpm-lock.yaml',
   ':!yarn.lock',
@@ -132,12 +147,14 @@ export const DEFAULT_NOISE_EXCLUDES = [
   ':!*.map',
   ':!*.snap',
 ];
+const DEFAULT_LIVE_LOCAL_EXCLUDE = '.live-tests/local';
 
 const UNTRACKED_PATCH_FILE_LIMIT = 30;
 const UNTRACKED_FILE_CHAR_LIMIT = 8000;
 
 function normalizeExcludes(extraExcludes = []) {
   const result = [...DEFAULT_NOISE_EXCLUDES];
+  if (!result.includes(':!.live-tests/local')) result.push(':!.live-tests/local');
   for (const item of Array.isArray(extraExcludes) ? extraExcludes : []) {
     const raw = String(item || '').trim();
     if (!raw) continue;
@@ -526,41 +543,190 @@ export function softResetToBase(cwd, baseCommit) {
  * Cleanly roll back tracked and untracked business files to `targetRef` while preserving `.ai/`.
  * Only call when `targetRef` is a safe checkpoint (or clean baseCommit).
  */
+function copyDirTreeBestEffort(src, dest) {
+  try {
+    fs.mkdirSync(dest, { recursive: true });
+    const entries = fs.readdirSync(src, { withFileTypes: true });
+    for (const entry of entries) {
+      const from = path.join(src, entry.name);
+      const to = path.join(dest, entry.name);
+      if (entry.isDirectory()) copyDirTreeBestEffort(from, to);
+      else if (entry.isFile()) {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        fs.copyFileSync(from, to);
+      }
+    }
+  } catch {
+    // best-effort copy fallback
+  }
+}
+
+function moveDirEntryBestEffort(src, dest) {
+  try {
+    fs.renameSync(src, dest);
+    return true;
+  } catch {
+    try {
+      const stat = fs.statSync(src);
+      if (stat.isDirectory()) {
+        copyDirTreeBestEffort(src, dest);
+        fs.rmSync(src, { recursive: true, force: true });
+      } else if (stat.isFile()) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(src, dest);
+        fs.unlinkSync(src);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function mergeDirTreeBestEffort(src, dest) {
+  if (!fs.existsSync(src)) return;
+  try {
+    fs.mkdirSync(dest, { recursive: true });
+    const entries = fs.readdirSync(src, { withFileTypes: true });
+    for (const entry of entries) {
+      const from = path.join(src, entry.name);
+      const to = path.join(dest, entry.name);
+      let destExists = false;
+      try {
+        destExists = fs.existsSync(to);
+      } catch {
+        destExists = false;
+      }
+      if (destExists) {
+        let destStat = null;
+        try {
+          destStat = fs.statSync(to);
+        } catch {
+          destStat = null;
+        }
+        if (entry.isDirectory() && destStat && destStat.isDirectory()) {
+          mergeDirTreeBestEffort(from, to);
+          continue;
+        }
+        try {
+          if (destStat && destStat.isDirectory()) fs.rmSync(to, { recursive: true, force: true });
+          else fs.unlinkSync(to);
+        } catch {
+          continue;
+        }
+      }
+      moveDirEntryBestEffort(from, to);
+    }
+    try {
+      fs.rmdirSync(src);
+    } catch {
+      // ignore leftover temp directory
+    }
+  } catch {
+    // best-effort merge fallback
+  }
+}
+
 export function rollbackWorkingTreeTo(cwd, targetRef, { extraExcludes = [] } = {}) {
   if (!isGitRepo(cwd) || !targetRef) return false;
   const excludes = normalizeExtraExcludePaths(extraExcludes);
+  if (!excludes.includes(DEFAULT_LIVE_LOCAL_EXCLUDE)) excludes.push(DEFAULT_LIVE_LOCAL_EXCLUDE);
   const preserved = [];
+  const relocateDir = (full, rel) => {
+    try {
+      const aiDir = path.join(cwd, '.ai');
+      fs.mkdirSync(aiDir, { recursive: true });
+      let idx = preserved.length;
+      let tempPath = path.join(aiDir, `.rollback-preserve-${process.pid}-${idx}`);
+      while (fs.existsSync(tempPath)) {
+        idx += 1;
+        tempPath = path.join(aiDir, `.rollback-preserve-${process.pid}-${idx}`);
+      }
+      try {
+        fs.renameSync(full, tempPath);
+      } catch {
+        copyDirTreeBestEffort(full, tempPath);
+        fs.rmSync(full, { recursive: true, force: true });
+      }
+      preserved.push({ rel, full, existed: true, kind: 'relocated-dir', tempPath });
+    } catch {
+      // Ignore unreadable/locked excluded directories; rollback must still proceed.
+    }
+  };
   for (const rel of excludes) {
     const full = path.resolve(cwd, rel);
     const relInside = path.relative(cwd, full);
     if (!relInside || relInside.startsWith('..') || path.isAbsolute(relInside)) continue;
     try {
       if (!fs.existsSync(full)) {
-        preserved.push({ full, existed: false, content: null });
+        preserved.push({ rel, full, existed: false, kind: 'path', content: null });
         continue;
       }
       const stat = fs.statSync(full);
-      if (!stat.isFile()) continue;
-      preserved.push({ full, existed: true, content: fs.readFileSync(full) });
+      if (stat.isDirectory()) {
+        relocateDir(full, rel);
+      } else if (stat.isFile()) {
+        try {
+          preserved.push({ rel, full, existed: true, kind: 'file', content: fs.readFileSync(full) });
+        } catch {
+          // ignore unreadable excluded file
+        }
+      }
     } catch {
       // Ignore unreadable excluded paths; rollback must still proceed.
     }
   }
-  git(cwd, ['reset', '--hard', targetRef]);
-  // Do NOT pass `-x`: keep ignored `.ai/` artifacts intact; also explicitly exclude `.ai` as defense-in-depth.
-  git(cwd, ['clean', '-fd', '-e', '.ai'], { allowFail: true });
-  // Restore excluded files (e.g. custom non-.ai live cases file) that reset/clean may have touched.
-  for (const item of preserved) {
-    try {
-      if (item.existed) {
-        fs.mkdirSync(path.dirname(item.full), { recursive: true });
-        fs.writeFileSync(item.full, item.content);
-      } else if (fs.existsSync(item.full) && fs.statSync(item.full).isFile()) {
-        fs.unlinkSync(item.full);
+  const restorePreserved = () => {
+    for (const item of preserved) {
+      try {
+        if (item.existed) {
+          if (item.kind === 'relocated-dir') {
+            if (!item.tempPath || !fs.existsSync(item.tempPath)) continue;
+            if (!fs.existsSync(item.full)) {
+              fs.mkdirSync(path.dirname(item.full), { recursive: true });
+              try {
+                fs.renameSync(item.tempPath, item.full);
+              } catch {
+                copyDirTreeBestEffort(item.tempPath, item.full);
+                fs.rmSync(item.tempPath, { recursive: true, force: true });
+              }
+            } else {
+              mergeDirTreeBestEffort(item.tempPath, item.full);
+              if (fs.existsSync(item.tempPath)) {
+                try {
+                  fs.rmSync(item.tempPath, { recursive: true, force: true });
+                } catch {
+                  // best effort temp cleanup
+                }
+              }
+            }
+          } else {
+            fs.mkdirSync(path.dirname(item.full), { recursive: true });
+            fs.writeFileSync(item.full, item.content);
+          }
+        } else if (fs.existsSync(item.full)) {
+          const tracked = git(cwd, ['ls-files', '--', item.rel], { allowFail: true });
+          if (tracked && tracked.trim()) continue;
+          const stat = fs.statSync(item.full);
+          if (stat.isFile()) fs.unlinkSync(item.full);
+          else if (stat.isDirectory()) fs.rmSync(item.full, { recursive: true, force: true });
+        }
+      } catch {
+        // best-effort preservation
       }
-    } catch {
-      // best-effort preservation
     }
+  };
+  try {
+    git(cwd, ['reset', '--hard', targetRef]);
+    // Do NOT pass `-x`: keep ignored `.ai/` artifacts intact; also explicitly exclude `.ai`,
+    // `.live-tests/local` and all caller-provided excludes from clean.
+    const cleanArgs = ['clean', '-fd', '-e', '.ai'];
+    for (const rel of excludes) cleanArgs.push('-e', rel);
+    git(cwd, cleanArgs, { allowFail: true });
+  } finally {
+    // Restore excluded files/directories (e.g. custom non-.ai live cases file, `.live-tests/local/`)
+    // that reset/clean may have touched.
+    restorePreserved();
   }
   return true;
 }

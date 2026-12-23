@@ -302,6 +302,49 @@ export function appendCall(state, call = {}) {
   return record;
 }
 
+function summarizeLivePromoteState(state = {}) {
+  const s =
+    state && state.livePromoteSummary && typeof state.livePromoteSummary === 'object'
+      ? state.livePromoteSummary
+      : null;
+  if (!s) {
+    return {
+      hasSummary: false,
+      skipped: false,
+      ran: false,
+      promotedCases: 0,
+      coreAdditions: 0,
+      promotedFixtures: 0,
+      routedLocalFixtures: 0,
+      routedExternalFixtures: 0,
+      dedupedFixtures: 0,
+      skippedSecrets: 0,
+      skippedDuplicates: 0,
+      warnings: 0,
+    };
+  }
+  const len = (v) => (Array.isArray(v) ? v.length : 0);
+  return {
+    hasSummary: true,
+    skipped: Boolean(s.skipped),
+    ran: !s.skipped,
+    reason: s.reason || null,
+    promotedCases: len(s.promotedCases),
+    coreAdditions: len(s.coreAdditions),
+    promotedFixtures: len(s.promotedFixtures),
+    routedLocalFixtures: len(s.routedLocalFixtures),
+    routedExternalFixtures: len(s.routedExternalFixtures),
+    dedupedFixtures: len(s.dedupedFixtures),
+    skippedSecrets: len(s.skippedSecrets),
+    skippedDuplicates: len(s.skippedDuplicates),
+    warnings: len(s.warnings),
+  };
+}
+
+export function computeLivePromoteMetrics(state = {}) {
+  return summarizeLivePromoteState(state);
+}
+
 export function computeRunStats(state = {}) {
   const rawCalls = Array.isArray(state.calls) ? state.calls : legacyStepsToCalls(state);
   const calls = rawCalls.map((call, idx) => normalizeCallRecord(call, idx));
@@ -429,6 +472,8 @@ export function computeRunStats(state = {}) {
     modelRows,
     verify: verifySummary,
     liveVerify,
+    livePromote: summarizeLivePromoteState(state),
+    livePromoteSummary: summarizeLivePromoteState(state),
     totals: {
       callCount: calls.length,
       modelCallCount: modelCalls.length,
@@ -815,6 +860,12 @@ export function renderStatsMarkdown(stats, { includeSteps = true } = {}) {
       `- **阶段 7 Live Verify 小计**：调用 ${stats.liveVerify.callCount} 次（模型 ${stats.liveVerify.modelCallCount} / 本地校验 ${stats.liveVerify.verifyCallCount}）｜ **耗时**：${formatDuration(stats.liveVerify.durationSec)} ｜ **输入(新)**：${formatExactNumber(lvUsage.input_tokens)} ｜ **缓存命中**：${formatExactNumber(lvUsage.cache_read_tokens)} ｜ **输出**：${formatExactNumber(lvUsage.output_tokens)}（含思考 ${formatExactNumber(lvUsage.thinking_tokens)}）`,
     );
   }
+  if (stats.livePromote && stats.livePromote.ran) {
+    const p = stats.livePromote;
+    lines.push(
+      `- **测试资产自动晋升（Live Promote）**：promotedCases=${p.promotedCases} ｜ coreAdditions=${p.coreAdditions} ｜ promotedFixtures=${p.promotedFixtures} ｜ routedLocalFixtures=${p.routedLocalFixtures} ｜ dedupedFixtures=${p.dedupedFixtures} ｜ skippedSecrets=${p.skippedSecrets} ｜ skippedDuplicates=${p.skippedDuplicates} ｜ warnings=${p.warnings}`,
+    );
+  }
   return lines.join('\n');
 }
 
@@ -935,6 +986,7 @@ export function collectArchiveStats(cwd) {
         stats,
         reviewMetrics,
         liveVerifyMetrics,
+        livePromoteSummary: state.livePromoteSummary || null,
       });
     } catch {
       // Skip malformed archive entries
@@ -980,6 +1032,11 @@ export function collectArchiveStats(cwd) {
     callCount: 0,
     durationSec: 0,
     usage: zeroUsage(),
+    promotionRuns: 0,
+    promotedCases: 0,
+    promotedCoreAdditions: 0,
+    promotedFixtures: 0,
+    promotedSkippedSecrets: 0,
   };
 
   for (const run of runs) {
@@ -1068,6 +1125,14 @@ export function collectArchiveStats(cwd) {
       liveVerifySummary.callCount += lvCallCount;
       liveVerifySummary.durationSec += Number(lvm.durationSec || 0) || 0;
       addUsage(liveVerifySummary.usage, lvm.usage || zeroUsage());
+    }
+    const promote = summarizeLivePromoteState({ livePromoteSummary: run.livePromoteSummary });
+    if (promote.ran) {
+      liveVerifySummary.promotionRuns += 1;
+      liveVerifySummary.promotedCases += promote.promotedCases;
+      liveVerifySummary.promotedCoreAdditions += promote.coreAdditions;
+      liveVerifySummary.promotedFixtures += promote.promotedFixtures;
+      liveVerifySummary.promotedSkippedSecrets += promote.skippedSecrets;
     }
   }
 
@@ -1222,6 +1287,9 @@ export function renderHistoricalStats(hist) {
         ['fix_post_live / DeskDive 降级', `${lvs.fixPostLiveRuns} / ${lvs.fallbackRuns}`],
         ['阶段 7 耗时 / 调用', `${formatDuration(lvs.durationSec)} / ${lvs.callCount}`],
         ['阶段 7 Token (新输入/缓存/输出/思考)', `${formatTokens(lvUsage.input_tokens)} / ${formatTokens(lvUsage.cache_read_tokens)} / ${formatTokens(lvUsage.output_tokens)} / ${formatTokens(lvUsage.thinking_tokens)}`],
+        ...(lvs.promotionRuns > 0
+          ? [['自动晋升 (运行 / 用例 / Core / 夹具 / 敏感拦截)', `${lvs.promotionRuns} / ${lvs.promotedCases} / ${lvs.promotedCoreAdditions} / ${lvs.promotedFixtures} / ${lvs.promotedSkippedSecrets}`]]
+          : []),
       ],
       aligns: ['left', 'right'],
     });

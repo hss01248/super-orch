@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_LIVE_FIXTURE_MAX_BYTES, DEFAULT_LIVE_TESTS_DIR, validateLiveTestsDir } from './live-assets.mjs';
 
 export const DEFAULT_CONFIG = {
   neoModel: 'gemini-4-neon-high',
@@ -31,6 +32,11 @@ export const DEFAULT_CONFIG = {
   liveCasesFile: '.ai/live-verify-cases.md',
   liveCasesFileExplicit: false,
   liveHumanWaitTimeoutMs: 600_000,
+  liveTestsDir: DEFAULT_LIVE_TESTS_DIR,
+  liveAutoPromote: true,
+  liveAssetRoots: {},
+  liveAssetRootsCli: [],
+  liveFixtureMaxBytes: DEFAULT_LIVE_FIXTURE_MAX_BYTES,
   report: true,
   archive: true,
   reportDir: 'docs/dev-reports',
@@ -79,11 +85,51 @@ export function resolveConfig(cwd, cliOverrides = {}) {
     ...fileCfg,
   };
 
-  for (const [key, value] of Object.entries(cliOverrides)) {
+  for (const [key, value] of Object.entries(cliOverrides || {})) {
+    if (key.startsWith('_')) continue;
     if (value !== undefined) {
       merged[key] = value;
     }
   }
+
+  const fileAssetRoots = normalizeLiveAssetRoots(fileCfg.liveAssetRoots);
+  const savedAssetRoots = normalizeLiveAssetRoots(cliOverrides && cliOverrides._savedLiveAssetRoots);
+  const savedCliNames = Array.isArray(cliOverrides && cliOverrides._savedLiveAssetRootsCli)
+    ? cliOverrides._savedLiveAssetRootsCli.map((n) => String(n))
+    : [];
+  const cliAssetRoots =
+    cliOverrides && cliOverrides.liveAssetRoots !== undefined
+      ? normalizeLiveAssetRoots(cliOverrides.liveAssetRoots)
+      : {};
+  merged.liveAssetRoots = { ...fileAssetRoots, ...savedAssetRoots, ...cliAssetRoots };
+  const effectiveCliNames = new Set();
+  for (const name of [...savedCliNames, ...Object.keys(cliAssetRoots)]) {
+    if (
+      (Object.prototype.hasOwnProperty.call(cliAssetRoots, name) ||
+        Object.prototype.hasOwnProperty.call(savedAssetRoots, name)) &&
+      Object.prototype.hasOwnProperty.call(merged.liveAssetRoots, name)
+    ) {
+      effectiveCliNames.add(name);
+    }
+  }
+  merged.liveAssetRootsCli = [...effectiveCliNames];
+
+  const requestedLiveTestsDir =
+    merged.liveTestsDir === undefined || merged.liveTestsDir === null
+      ? DEFAULT_LIVE_TESTS_DIR
+      : merged.liveTestsDir;
+  const liveTestsDirCheck = validateLiveTestsDir(cwd, requestedLiveTestsDir);
+  if (!liveTestsDirCheck.valid) {
+    throw new Error(`Invalid liveTestsDir "${requestedLiveTestsDir}": ${liveTestsDirCheck.invalidReason}`);
+  }
+  merged.liveTestsDir = liveTestsDirCheck.relPath;
+  merged.liveAutoPromote = normalizeDefaultTrueBool(merged.liveAutoPromote);
+  merged.liveFixtureMaxBytes = clampInt(
+    merged.liveFixtureMaxBytes,
+    1024,
+    50 * 1024 * 1024,
+    DEFAULT_LIVE_FIXTURE_MAX_BYTES,
+  );
 
   merged.neoEffort = explicitNeoEffort
     ? normalizeEffort(merged.neoEffort)
@@ -158,6 +204,29 @@ function clampInt(value, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.trunc(n)));
 }
 
+function normalizeDefaultTrueBool(value) {
+  if (value === false) return false;
+  if (typeof value === 'string') {
+    const cleaned = value.trim().toLowerCase();
+    if (['false', '0', 'no', 'off'].includes(cleaned)) return false;
+  }
+  return true;
+}
+
+function normalizeLiveAssetRoots(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [rawName, rawPath] of Object.entries(raw)) {
+    const name = String(rawName || '').trim();
+    if (!name || !/^[A-Za-z0-9_.-]+$/.test(name)) continue;
+    if (typeof rawPath !== 'string') continue;
+    const value = rawPath.trim();
+    if (!value || value.includes('\0')) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
 export const CONFIG_KEYS = Object.keys(DEFAULT_CONFIG);
 
 /**
@@ -186,6 +255,21 @@ export function mergeResumeConfig(cwd, savedConfig, cliOverrides = {}) {
   }
   const saved = pickSavedConfig(savedConfig);
   const mergedOverrides = { ...saved, ...definedCli };
+  const hasSavedRoots = Object.prototype.hasOwnProperty.call(saved, 'liveAssetRoots');
+  const hasCliRoots = Object.prototype.hasOwnProperty.call(definedCli, 'liveAssetRoots');
+  const savedRoots = normalizeLiveAssetRoots(saved.liveAssetRoots);
+  const cliRoots = normalizeLiveAssetRoots(definedCli.liveAssetRoots);
+  delete mergedOverrides.liveAssetRoots;
+  delete mergedOverrides.liveAssetRootsCli;
+  if (hasSavedRoots || hasCliRoots) {
+    mergedOverrides._savedLiveAssetRoots = savedRoots;
+    mergedOverrides._savedLiveAssetRootsCli = Array.isArray(saved.liveAssetRootsCli)
+      ? saved.liveAssetRootsCli.map((n) => String(n))
+      : [];
+  }
+  if (hasCliRoots) {
+    mergedOverrides.liveAssetRoots = cliRoots;
+  }
   if (Object.prototype.hasOwnProperty.call(definedCli, 'liveCasesFile')) {
     mergedOverrides.liveCasesFileExplicit = true;
   } else if (

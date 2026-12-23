@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pickSavedConfig } from './config.mjs';
+import { DEFAULT_LIVE_TESTS_DIR, validateLiveTestsDir } from './live-assets.mjs';
 
 export function getAiDir(cwd) {
   return path.join(cwd, '.ai');
@@ -15,18 +16,19 @@ export function getLogPath(cwd) {
   return path.join(getAiDir(cwd), 'run.log');
 }
 
-export function ensureAiDir(cwd) {
+export function ensureAiDir(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
   const aiDir = getAiDir(cwd);
   fs.mkdirSync(aiDir, { recursive: true });
-  ensureGitInfoExclude(cwd);
+  ensureGitInfoExclude(cwd, { liveTestsDir });
   return aiDir;
 }
 
 /**
- * Add .ai/ to the repo's local .git/info/exclude (supports worktrees via git rev-parse --git-common-dir)
- * so workflow artifacts never pollute `git status` or the project's tracked `.gitignore`.
+ * Add .ai/ and `<liveTestsDir>/local/` to the repo's local .git/info/exclude
+ * (supports worktrees via git rev-parse --git-common-dir) so workflow artifacts and
+ * local-only test profiles/paths/fixtures never pollute `git status` or the tracked `.gitignore`.
  */
-export function ensureGitInfoExclude(cwd) {
+export function ensureGitInfoExclude(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
   try {
     const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd,
@@ -39,10 +41,15 @@ export function ensureGitInfoExclude(cwd) {
     fs.mkdirSync(path.dirname(excludePath), { recursive: true });
     const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
     const lines = existing.split(/\r?\n/).map((l) => l.trim());
-    if (!lines.includes('.ai/') && !lines.includes('.ai')) {
-      const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-      fs.appendFileSync(excludePath, `${prefix}.ai/\n`, 'utf8');
-    }
+    const dirCheck = validateLiveTestsDir(cwd, liveTestsDir);
+    const liveRel = dirCheck.valid ? dirCheck.relPath : DEFAULT_LIVE_TESTS_DIR;
+    const localEntry = `${liveRel}/local/`;
+    const toAppend = [];
+    if (!lines.includes('.ai/') && !lines.includes('.ai')) toAppend.push('.ai/');
+    if (!lines.includes(localEntry) && !lines.includes(localEntry.slice(0, -1))) toAppend.push(localEntry);
+    if (toAppend.length === 0) return;
+    const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+    fs.appendFileSync(excludePath, `${prefix}${toAppend.join('\n')}\n`, 'utf8');
   } catch {
     // Not a git repo or git unavailable; ignore safely.
   }
@@ -141,6 +148,7 @@ export function createInitialState(
       waitCount: 0,
     },
     liveVerifyMetrics: null,
+    livePromoteSummary: null,
     steps: {},
     calls: [],
     error: null,
@@ -166,8 +174,8 @@ function isPidAlive(pid) {
  * Acquire a per-workspace run lock so two Super-Orch processes cannot mutate the same worktree concurrently.
  * A lock owned by a dead PID is treated as stale and safely taken over.
  */
-export function acquireRunLock(cwd, { mode = null } = {}) {
-  ensureAiDir(cwd);
+export function acquireRunLock(cwd, { mode = null, liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
+  ensureAiDir(cwd, { liveTestsDir });
   const lockPath = getRunLockPath(cwd);
   let stale = null;
   if (fs.existsSync(lockPath)) {
@@ -212,7 +220,7 @@ export function loadState(cwd) {
 }
 
 export function saveState(cwd, state) {
-  ensureAiDir(cwd);
+  ensureAiDir(cwd, { liveTestsDir: state?.config?.liveTestsDir || DEFAULT_LIVE_TESTS_DIR });
   state.updatedAt = new Date().toISOString();
   const statePath = getStatePath(cwd);
   const tmpPath = `${statePath}.tmp.${process.pid}`;
@@ -244,8 +252,8 @@ export function formatLocalTime(input = new Date(), { withOffset = false } = {})
   return `${base} (${sign}${offH}:${offM})`;
 }
 
-export function createLogger(cwd, { silent = false } = {}) {
-  ensureAiDir(cwd);
+export function createLogger(cwd, { silent = false, liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
+  ensureAiDir(cwd, { liveTestsDir });
   const logFile = getLogPath(cwd);
 
   const writeLine = (level, msg) => {
