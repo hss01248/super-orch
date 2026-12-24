@@ -77,8 +77,14 @@ test('resolveStageCoderEffort applies default tiering, respects explicit overrid
     assert.equal(def.coderEffort, 'max');
     assert.equal(def.coderEffortTiered, true);
     assert.equal(resolveStageCoderEffort(def, 'implement'), 'max');
-    assert.equal(resolveStageCoderEffort(def, 'fix_1'), 'max');
+    assert.equal(resolveStageCoderEffort(def, 'implement_replan_1'), 'max');
+    assert.equal(resolveStageCoderEffort(def, 'implement_verify_fix_1'), 'high');
+    assert.equal(resolveStageCoderEffort(def, 'refine_1_coder'), 'high');
+    assert.equal(resolveStageCoderEffort(def, 'btw_refine_1_coder'), 'high');
+    assert.equal(resolveStageCoderEffort(def, 'fix_1'), 'high');
+    assert.equal(resolveStageCoderEffort(def, 'live_fix_r1'), 'high');
     assert.equal(resolveStageCoderEffort(def, 'self_review'), 'high');
+    assert.equal(resolveStageCoderEffort(def, 'live_verify_r1'), 'medium');
     assert.equal(resolveStageCoderEffort(def, 'fix_2'), 'medium');
     assert.equal(resolveStageCoderEffort(def, 'fix_3_verify_fix_1'), 'medium');
     assert.equal(resolveStageCoderEffort(def, 'sync_prd'), 'low');
@@ -89,9 +95,12 @@ test('resolveStageCoderEffort applies default tiering, respects explicit overrid
     assert.equal(resolveStageCoderEffort(explicit, 'sync_prd'), 'max');
     assert.equal(resolveStageCoderEffort(explicit, 'fix_2'), 'max');
 
-    const custom = resolveConfig(dir, { coderEffortByStage: { report: 'medium', fix_2: 'low' } });
+    const custom = resolveConfig(dir, {
+      coderEffortByStage: { report: 'medium', fix_2: 'low', implement: 'max', implement_verify_fix: 'medium' },
+    });
     assert.equal(resolveStageCoderEffort(custom, 'report'), 'medium');
     assert.equal(resolveStageCoderEffort(custom, 'fix_2_verify_fix_1'), 'low');
+    assert.equal(resolveStageCoderEffort(custom, 'implement_verify_fix_1'), 'medium');
     assert.equal(resolveStageCoderEffort(custom, 'sync_prd'), 'low');
 
     const preset = resolveConfig(dir, { coderModel: 'opencode-go/deepseek-v4.1-flash#max' });
@@ -297,7 +306,7 @@ test('pipeline reuses self.diff on unchanged self_review, reuses fix & sync_prd 
     const byTitle = Object.fromEntries(seenCalls.map((c) => [c.title, c]));
     assert.equal(byTitle['Super-Orch implement'].effort, 'max');
     assert.equal(byTitle['Super-Orch self-review (fresh)'].effort, 'high');
-    assert.equal(byTitle['Super-Orch fix-1'].effort, 'max');
+    assert.equal(byTitle['Super-Orch fix-1'].effort, 'high');
     assert.equal(byTitle['Super-Orch fix-2 (final)'].effort, 'medium');
     assert.equal(byTitle['Super-Orch fix-2 (final)'].sessionId, 'sess-fix1');
     assert.equal(byTitle['Super-Orch sync-prd'].effort, 'low');

@@ -296,15 +296,31 @@ function normalizeStageEffortMap(raw) {
 export const DEFAULT_STAGE_CODER_EFFORT = {
   sync_prd: 'low',
   report: 'low',
+  live_verify: 'medium',
   fix_2: 'medium',
   fix_3: 'medium',
   fix_post_live: 'medium',
+  live_fix: 'high',
+  fix_1: 'high',
+  implement_verify_fix: 'high',
+  refine: 'high',
+  btw_refine: 'high',
   self_review: 'high',
 };
 
+function matchStageEffort(map, stage) {
+  if (!map || typeof map !== 'object' || !stage) return null;
+  if (Object.prototype.hasOwnProperty.call(map, stage)) return map[stage];
+  const sortedPrefixes = Object.keys(map).sort((a, b) => b.length - a.length);
+  for (const prefix of sortedPrefixes) {
+    if (stage.startsWith(`${prefix}_`)) return map[prefix];
+  }
+  return null;
+}
+
 /**
  * Resolve the effective coder effort for a pipeline stage.
- * - Explicit `coderEffortByStage` overrides take precedence (exact key, then prefix match).
+ * - Explicit `coderEffortByStage` overrides take precedence (exact key, then longest prefix match).
  * - When `coderEffortTiered` is disabled (e.g. explicit `--coder-effort`), returns `config.coderEffort`.
  * - Preset model variants (`model#effort`, where `coderEffort === null`) return `null`.
  */
@@ -312,24 +328,13 @@ export function resolveStageCoderEffort(config, stageLabel = '') {
   if (!config || typeof config !== 'object') return null;
   if (typeof config.coderModel === 'string' && config.coderModel.includes('#')) return null;
   const stage = String(stageLabel || '').trim();
-  const byStage = config.coderEffortByStage;
-  if (byStage && typeof byStage === 'object' && stage) {
-    if (Object.prototype.hasOwnProperty.call(byStage, stage)) return byStage[stage];
-    for (const [prefix, eff] of Object.entries(byStage)) {
-      if (stage.startsWith(`${prefix}_`)) return eff;
-    }
-  }
+  const customMatch = matchStageEffort(config.coderEffortByStage, stage);
+  if (customMatch) return customMatch;
   if (!config.coderEffortTiered || !config.coderEffort) {
     return config.coderEffort ?? null;
   }
-  if (stage) {
-    if (Object.prototype.hasOwnProperty.call(DEFAULT_STAGE_CODER_EFFORT, stage)) {
-      return DEFAULT_STAGE_CODER_EFFORT[stage];
-    }
-    for (const [prefix, eff] of Object.entries(DEFAULT_STAGE_CODER_EFFORT)) {
-      if (stage.startsWith(`${prefix}_`)) return eff;
-    }
-  }
+  const defaultMatch = matchStageEffort(DEFAULT_STAGE_CODER_EFFORT, stage);
+  if (defaultMatch) return defaultMatch;
   return config.coderEffort;
 }
 
