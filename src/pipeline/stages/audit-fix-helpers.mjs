@@ -44,6 +44,39 @@ import {
   parseAuditVerdict,
   reconcileAuditReviewFile,
 } from '../../pipeline/audit-utils.mjs';
+import { writeChangeManifest } from '../../pipeline/change-manifest.mjs';
+
+export const DEFAULT_COMPACT_FIX_INPUT_BUDGET = 120_000;
+export const DEFAULT_SMALL_FIX_INPUT_THRESHOLD = 50_000;
+
+export function shouldUseCompactFixSession({
+  round,
+  auditInfo = null,
+  prevFixStep = null,
+  inputBudget = DEFAULT_COMPACT_FIX_INPUT_BUDGET,
+  smallFixThreshold = DEFAULT_SMALL_FIX_INPUT_THRESHOLD,
+} = {}) {
+  if (Number(round || 0) < 2) {
+    return { compact: false, reason: 'round_1' };
+  }
+  const prevInput = Number(
+    prevFixStep?.usage?.inputTokens ??
+      prevFixStep?.usage?.input_tokens ??
+      prevFixStep?.usage?.input ??
+      0,
+  );
+  const budget = Math.max(10_000, Number(inputBudget) || DEFAULT_COMPACT_FIX_INPUT_BUDGET);
+  if (prevInput >= budget) {
+    return { compact: true, reason: `prev_input_tokens_exceeded_${prevInput}` };
+  }
+  const actionCount = Number(auditInfo?.actionItemsCount ?? 0);
+  const blockingCount = Number(auditInfo?.blockingCount ?? 0);
+  const threshold = Math.max(0, Number(smallFixThreshold) ?? DEFAULT_SMALL_FIX_INPUT_THRESHOLD);
+  if (actionCount > 0 && actionCount <= 2 && blockingCount <= 2 && prevInput >= threshold) {
+    return { compact: true, reason: `small_fix_scope_${actionCount}` };
+  }
+  return { compact: false, reason: 'reuse_prev_session' };
+}
 
 export function createAuditFixHelpers(ctx) {
   const {
@@ -208,13 +241,31 @@ export function createAuditFixHelpers(ctx) {
           note: diffNote,
           diffExcludes: auditDiffExcludes,
           extraContextLines: preAuditLines,
+          shardDir: path.dirname(diffPath),
+          shardPrefix: `review-${round}-diff`,
         });
       }
       if (diffResult?.truncated) {
         ensureReviewMetrics().diffTruncatedCount += 1;
         logger.warn(
-          `[${stepName}] Diff exceeded ${config.maxDiffChars} chars and was truncated with file-level prioritization (truncated=${diffResult.truncatedFiles?.length || 0}, omitted=${diffResult.omittedFiles?.length || 0}).`,
+          `[${stepName}] Diff exceeded ${config.maxDiffChars} chars and was sharded (shards=${diffResult.diffShards?.length || 0}, truncated=${diffResult.truncatedFiles?.length || 0}, omitted=${diffResult.omittedFiles?.length || 0}).`,
         );
+      }
+      try {
+        writeChangeManifest(cwd, {
+          state,
+          stage: stepName,
+          fromRef,
+          toRef: effectiveToRef,
+          changedFiles,
+          diffFile: diffPath,
+          diffTruncated: Boolean(diffResult?.truncated),
+          diffShards: diffResult?.diffShards || [],
+          diffIndexFile: diffResult?.diffIndexFile || null,
+          verifyInfo,
+        });
+      } catch {
+        // manifest generation is best-effort
       }
 
       // Clear any stale review file from an earlier attempt so only this audit's output is consumed.
@@ -374,6 +425,8 @@ export function createAuditFixHelpers(ctx) {
         ...(audit.recommendedIds?.length > 0 ? { recommendedIds: audit.recommendedIds } : {}),
         summary: audit.summary || null,
         ...(diffResult?.truncated ? { diffTruncated: true } : {}),
+        ...(diffResult?.diffShards?.length > 0 ? { diffShards: diffResult.diffShards } : {}),
+        ...(diffResult?.diffIndexFile ? { diffIndexFile: diffResult.diffIndexFile } : {}),
         ...(audit.warnings.length > 0 ? { parseWarnings: audit.warnings } : {}),
         ...(reconciliation.reviewVerdictMismatch ? { reviewVerdictMismatch: true } : {}),
       });
@@ -405,13 +458,29 @@ export function createAuditFixHelpers(ctx) {
       const casesBeforeFix = casesRelPath && fs.existsSync(path.resolve(cwd, casesRelPath))
         ? fs.readFileSync(path.resolve(cwd, casesRelPath), 'utf8')
         : null;
+      const auditInfoBeforeFix = state.steps[`audit_${round}`] || {};
+      const prevFixStep = round > 1 ? state.steps[`fix_${round - 1}`] || null : null;
+      const fixSessionPlan = shouldUseCompactFixSession({
+        round,
+        auditInfo: auditInfoBeforeFix,
+        prevFixStep,
+        inputBudget: config?.compactFixInputBudget,
+      });
       const prevFixSessionId =
-        round > 1 ? state.sessions[`coderFix${round - 1}`] || null : null;
+        round > 1 && !fixSessionPlan.compact
+          ? state.sessions[`coderFix${round - 1}`] || null
+          : null;
+      if (fixSessionPlan.compact) {
+        logger.info(
+          `[${fixStep}] Using compact fresh fix session (${fixSessionPlan.reason}) to avoid context bloat.`,
+        );
+      }
       const fixPromptFlags = getPromptFlags();
       const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
         stageLabel: fixStep,
         sessionKey: `coderFix${round}`,
         fallbackSessionId: prevFixSessionId,
+        forceFreshInitial: fixSessionPlan.compact,
         initialPrompt:
           round === 1
             ? PROMPTS.coderFixAudit1({
@@ -426,6 +495,7 @@ export function createAuditFixHelpers(ctx) {
                 steeringNotes: state.steeringNotes,
                 activeSteering: state.activeSteering,
                 liveVerifyEnabled: fixPromptFlags.liveVerifyEnabled,
+                compactSession: fixSessionPlan.compact,
               }),
         initialTitle: round === 1 ? 'Super-Orch fix-1' : round === 2 ? 'Super-Orch fix-2 (final)' : `Super-Orch fix-${round} (final)`,
         rollbackRef,
@@ -481,6 +551,27 @@ export function createAuditFixHelpers(ctx) {
         extraExcludes: getCasesExtraExcludes(),
       });
       if (nextCheckpointKey) state.checkpoints[nextCheckpointKey] = nextCp;
+      try {
+        const fixChangedFiles = typeof git.getChangedFiles === 'function'
+          ? git.getChangedFiles(cwd, {
+              fromRef: state.baseCommit,
+              toRef: nextCp,
+              diffExcludes: getDiffExcludes(getPlanText()),
+            })
+          : [];
+        writeChangeManifest(cwd, {
+          state,
+          stage: fixStep,
+          fromRef: state.baseCommit,
+          toRef: nextCp,
+          changedFiles: fixChangedFiles,
+          diffFile: getRuntimePath(cwd, `review-${round}.diff`),
+          verifyInfo: getVerifyInfo(),
+          verifyOk: true,
+        });
+      } catch {
+        // manifest generation is best-effort
+      }
       recordStepResult(state, fixStep, {
         runner: 'opencode',
         durationSec: coderRes.durationSec,
@@ -489,6 +580,9 @@ export function createAuditFixHelpers(ctx) {
         verifyRetries: retries,
         replans,
         checkpoint: nextCp,
+        ...(fixSessionPlan.compact
+          ? { compactSession: true, sessionStrategyReason: fixSessionPlan.reason }
+          : {}),
         ...(coverage.missingIds.length > 0 ? { missingResponseIds: coverage.missingIds } : {}),
         ...(protectedAiRestored.length > 0 ? { protectedAiRestored } : {}),
       });

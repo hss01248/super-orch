@@ -7,6 +7,7 @@ import {
 import {
   PROMPTS,
 } from '../../prompts.mjs';
+import { writeChangeManifest } from '../change-manifest.mjs';
 
 export async function runStages3To6(ctx) {
   const {
@@ -73,6 +74,26 @@ export async function runStages3To6(ctx) {
         extraExcludes: getCasesExtraExcludes(),
       });
       state.checkpoints.cp0 = cp0;
+      try {
+        const implFiles = typeof git.getChangedFiles === 'function'
+          ? git.getChangedFiles(cwd, {
+              fromRef: state.baseCommit,
+              toRef: cp0,
+              diffExcludes: getDiffExcludes(getPlanText()),
+            })
+          : [];
+        writeChangeManifest(cwd, {
+          state,
+          stage: 'implement',
+          fromRef: state.baseCommit,
+          toRef: cp0,
+          changedFiles: implFiles,
+          verifyInfo: typeof ctx.getVerifyInfo === 'function' ? ctx.getVerifyInfo() : null,
+          verifyOk: true,
+        });
+      } catch {
+        // manifest generation is best-effort
+      }
       recordStepResult(state, 'implement', {
         runner: 'opencode',
         durationSec: coderRes.durationSec,
@@ -149,6 +170,27 @@ export async function runStages3To6(ctx) {
               extraExcludes: getCasesExtraExcludes(),
             });
       state.checkpoints.cp1 = cp1;
+      try {
+        const selfFiles = typeof git.getChangedFiles === 'function'
+          ? git.getChangedFiles(cwd, {
+              fromRef: state.baseCommit,
+              toRef: cp1,
+              diffExcludes: getDiffExcludes(getPlanText()),
+            })
+          : [];
+        writeChangeManifest(cwd, {
+          state,
+          stage: 'self_review',
+          fromRef: state.baseCommit,
+          toRef: cp1,
+          changedFiles: selfFiles,
+          diffFile: selfDiffPath,
+          verifyInfo: typeof ctx.getVerifyInfo === 'function' ? ctx.getVerifyInfo() : null,
+          verifyOk: true,
+        });
+      } catch {
+        // manifest generation is best-effort
+      }
       recordStepResult(state, 'self_review', {
         runner: 'opencode',
         durationSec: coderRes.durationSec,

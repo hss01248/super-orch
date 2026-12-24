@@ -479,6 +479,12 @@ export async function runStage2RefineMain(ctx) {
         const reportedOpenCount = isNonNegativeFiniteNumber(rawReportedOpen)
           ? Math.trunc(rawReportedOpen)
           : null;
+        const openCountMismatch = reportedOpenCount !== null && reportedOpenCount !== actualOpenCount;
+        if (openCountMismatch) {
+          logger.warn(
+            `[${ansStep}] Open-question count mismatch: Neo reported open_count=${reportedOpenCount}, parsed actualOpenCount=${actualOpenCount}; enforcing parsed structured count fail-closed.`,
+          );
+        }
         const remainingOpenCount = Math.max(actualOpenCount, reportedOpenCount ?? 0);
         const lockedPlanReady = hasRealLockedPlan(planAfterAnswer);
         const verifyReady = isVerifyReady(planAfterAnswer, config);
@@ -496,6 +502,8 @@ export async function runStage2RefineMain(ctx) {
         const wantsLocked = Boolean(answerOut.locked);
         const locked =
           !needsHuman &&
+          !openCountMismatch &&
+          actualOpenCount === 0 &&
           remainingOpenCount === 0 &&
           lockedPlanReady &&
           verifyReady &&
@@ -540,7 +548,7 @@ export async function runStage2RefineMain(ctx) {
         }
         if (!locked && isFinalRound) {
           logger.warn(
-            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, deployReady=${deployReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}); proceeding to implement with warning.`,
+            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, actualOpen=${actualOpenCount}, reportedOpen=${reportedOpenCount ?? 'n/a'}, mismatch=${openCountMismatch}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, deployReady=${deployReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}); proceeding to implement with warning.`,
           );
         }
         state.refineLocked = locked;
@@ -553,6 +561,7 @@ export async function runStage2RefineMain(ctx) {
             remainingOpenCount,
             actualOpenCount,
             reportedOpenCount,
+            openCountMismatch,
             lockedPlanReady,
             verifyReady,
             prdReady,
@@ -578,7 +587,9 @@ export async function runStage2RefineMain(ctx) {
           liveCoverageReady,
           ...(prdUpdatedByNeo ? { prdUpdated: true } : {}),
           openCount: reportedOpenCount ?? actualOpenCount,
+          reportedOpenCount,
           actualOpenCount,
+          openCountMismatch,
           remainingOpenCount,
           summary: answerOut.summary ?? null,
         });

@@ -9,6 +9,7 @@ import { createLiveCoderRunner } from './stage7-live-coder.mjs';
 import { runStage7PostPhase } from './stage7-live-post.mjs';
 import { runStage7VerifyPhase } from './stage7-live-verify.mjs';
 import { runStage7FailPhase } from './stage7-live-fail.mjs';
+import { resolveLiveVerifyDecision } from '../live-decision.mjs';
 
 export async function runStage7Live(ctx) {
   const {
@@ -42,8 +43,10 @@ export async function runStage7Live(ctx) {
   const runLiveCoderStageWithVerify = createLiveCoderRunner(ctx);
 
     if (!isDone('live_verify')) {
-      if (config.liveVerify === false || !stage7PlanInfo.enabled) {
-        const skipReason = stage7PlanInfo.enabled ? 'config_disabled' : 'none';
+      const stage7Decision = resolveLiveVerifyDecision(config, stage7PlanInfo);
+      state.liveVerifyDecision = stage7Decision;
+      if (!stage7Decision.configEnabled || !stage7Decision.planEnabled) {
+        const skipReason = stage7Decision.planEnabled ? stage7Decision.reason : 'none';
         state.liveVerifyStatus = 'skipped';
         state.liveVerifyNeedsHuman = null;
         state.liveVerifyGateApproved = false;
@@ -51,7 +54,11 @@ export async function runStage7Live(ctx) {
           ...state.liveVerifyProgress,
           phase: 'done',
         };
-        recordStepResult(state, 'live_verify', { skipped: true, reason: skipReason });
+        recordStepResult(state, 'live_verify', {
+          skipped: true,
+          reason: skipReason,
+          decisionReason: stage7Decision.reason,
+        });
         state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
         saveState(cwd, state);
         logger.info(`[Stage 7] Live Verify skipped (reason=${skipReason})`);

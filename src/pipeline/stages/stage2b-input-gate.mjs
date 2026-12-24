@@ -47,6 +47,7 @@ import {
   parseAuditVerdict,
   reconcileAuditReviewFile,
 } from '../../pipeline/audit-utils.mjs';
+import { resolveLiveVerifyDecision } from '../../pipeline/live-decision.mjs';
 
 
 export async function runInputGate(ctx) {
@@ -97,7 +98,9 @@ export async function runInputGate(ctx) {
     if (!isDone('input_gate') && (!isDone('implement') || rerunInputGateForPatchBtw)) {
       const gatePlanText = getPlanText();
       const gateInfo = inspectPlan(gatePlanText);
-      if (config.liveVerify !== false && gateInfo.enabled) {
+      const liveDecision = resolveLiveVerifyDecision(config, gateInfo);
+      state.liveVerifyDecision = liveDecision;
+      if (liveDecision.configEnabled && liveDecision.planEnabled) {
         refreshLiveVerifyState(gateInfo);
         const gateCasesFile = gateInfo.casesFile || resolveLiveCasesFile(cwd, {
           config,
@@ -310,7 +313,7 @@ export async function runInputGate(ctx) {
       } else {
         recordStepResult(state, 'input_gate', {
           skipped: true,
-          reason: config.liveVerify === false ? 'config_disabled' : 'live_verify_disabled',
+          reason: liveDecision.reason,
         });
         saveState(cwd, state);
       }

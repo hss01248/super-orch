@@ -266,6 +266,121 @@ export function extractAddedLineHints(diffText, { maxHints = 10 } = {}) {
   return { total, countsByKind, samples };
 }
 
+export function writeDiffShards(
+  diffText,
+  {
+    shardDir,
+    shardPrefix = 'diff',
+    maxShardChars = 80_000,
+  } = {},
+) {
+  if (!shardDir) return { shards: [], indexFile: null, files: [] };
+  const { blocks } = splitDiffIntoFileBlocks(diffText);
+  if (blocks.length === 0) return { shards: [], indexFile: null, files: [] };
+
+  fs.mkdirSync(shardDir, { recursive: true });
+  const ordered = [...blocks].sort((a, b) => a.tier - b.tier || a.idx - b.idx);
+  const effectiveMax = Math.max(1_000, Number(maxShardChars) || 80_000);
+  const shards = [];
+  const fileIndex = [];
+
+  let currentChunks = [];
+  let currentFiles = [];
+  let currentLen = 0;
+
+  const flushShard = () => {
+    if (currentChunks.length === 0) return;
+    const shardNum = shards.length + 1;
+    const shardName = `${shardPrefix}-${shardNum}.patch`;
+    const shardPath = path.join(shardDir, shardName);
+    const content = `${currentChunks.join('\n')}\n`;
+    fs.writeFileSync(shardPath, content, 'utf8');
+    shards.push({
+      path: shardPath,
+      name: shardName,
+      chars: content.length,
+      files: [...currentFiles],
+    });
+    currentChunks = [];
+    currentFiles = [];
+    currentLen = 0;
+  };
+
+  for (const block of ordered) {
+    const hunks = block.text
+      .split('\n')
+      .filter((line) => /^@@\s/.test(line))
+      .map((line) => line.trim());
+    const blockText = block.text;
+    if (currentChunks.length > 0 && currentLen + blockText.length + 1 > effectiveMax) {
+      flushShard();
+    }
+    const targetShardNum = shards.length + 1;
+    const targetShardName = `${shardPrefix}-${targetShardNum}.patch`;
+    if (blockText.length > effectiveMax) {
+      // Single large file gets its own dedicated shard (preserved completely, never silently truncated).
+      if (currentChunks.length > 0) flushShard();
+      const ownNum = shards.length + 1;
+      const ownName = `${shardPrefix}-${ownNum}.patch`;
+      const ownPath = path.join(shardDir, ownName);
+      fs.writeFileSync(ownPath, `${blockText}\n`, 'utf8');
+      shards.push({
+        path: ownPath,
+        name: ownName,
+        chars: blockText.length + 1,
+        files: [block.path],
+      });
+      fileIndex.push({
+        path: block.path,
+        added: block.added,
+        removed: block.removed,
+        shard: ownName,
+        hunks,
+      });
+      continue;
+    }
+    currentChunks.push(blockText);
+    currentFiles.push(block.path);
+    currentLen += blockText.length + 1;
+    fileIndex.push({
+      path: block.path,
+      added: block.added,
+      removed: block.removed,
+      shard: targetShardName,
+      hunks,
+    });
+  }
+  flushShard();
+
+  const indexName = `${shardPrefix}-index.md`;
+  const indexPath = path.join(shardDir, indexName);
+  const indexLines = [
+    `# Diff Shard Index (${shardPrefix})`,
+    '',
+    `- Total files: ${fileIndex.length}`,
+    `- Total shards: ${shards.length}`,
+    `- Max shard chars: ${effectiveMax}`,
+    '',
+    '## Shards',
+    ...shards.map(
+      (s) => `- \`${s.name}\` (${s.chars} chars, ${s.files.length} file(s)): ${s.files.join(', ')}`,
+    ),
+    '',
+    '## File & Hunk Index',
+    ...fileIndex.map((f) => {
+      const hunkSummary = f.hunks.length > 0 ? ` — hunks: ${f.hunks.slice(0, 6).join(' | ')}${f.hunks.length > 6 ? ` (+${f.hunks.length - 6})` : ''}` : '';
+      return `- \`${f.path}\` (+${f.added}/-${f.removed}) → \`${f.shard}\`${hunkSummary}`;
+    }),
+    '',
+  ];
+  fs.writeFileSync(indexPath, indexLines.join('\n'), 'utf8');
+  return {
+    shards,
+    indexFile: indexPath,
+    files: fileIndex,
+  };
+}
+
 export function writeDiffFile(
   cwd,
   {
@@ -276,6 +391,9 @@ export function writeDiffFile(
     note = null,
     diffExcludes = [],
     extraContextLines = [],
+    shardDir = null,
+    shardPrefix = null,
+    maxShardChars = null,
   },
 ) {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
@@ -352,10 +470,28 @@ export function writeDiffFile(
   let truncated = false;
   let truncatedFiles = [];
   let omittedFiles = [];
+  let diffShards = [];
+  let diffIndexFile = null;
   let content = fullContent;
   if (fullContent.length > maxChars) {
     truncated = true;
-    const truncNote = `\n\n... [TRUNCATED: full diff exceeded ${maxChars} chars. Full changed-file stat/context is preserved above; prioritized core source files first and inspect omitted/truncated files directly via git diff / file reads.] ...\n`;
+    let shardNotice = '';
+    if (shardDir || shardPrefix) {
+      const targetDir = shardDir || path.dirname(outPath);
+      const prefix = shardPrefix || `${path.basename(outPath, path.extname(outPath))}-diff`;
+      const shardResult = writeDiffShards(diff, {
+        shardDir: targetDir,
+        shardPrefix: prefix,
+        maxShardChars: maxShardChars || Math.min(80_000, Math.max(10_000, Math.floor(maxChars * 0.7))),
+      });
+      diffShards = shardResult.shards.map((s) => s.path);
+      diffIndexFile = shardResult.indexFile;
+      if (diffShards.length > 0) {
+        const indexRel = diffIndexFile ? path.basename(diffIndexFile) : '';
+        shardNotice = `\n- Complete diff shards (${diffShards.length}): ${shardResult.shards.map((s) => s.name).join(', ')}${indexRel ? ` (index: ${indexRel})` : ''}`;
+      }
+    }
+    const truncNote = `\n\n... [TRUNCATED: full diff exceeded ${maxChars} chars. Full changed-file stat/context is preserved above; prioritized core source files first and inspect omitted/truncated files directly via git diff / shards / file reads.${shardNotice}] ...\n`;
     const fixedLen = contextBlock.length + statBlock.length + patchHeader.length + truncNote.length;
     const available = maxChars - fixedLen;
     if (available <= 0) {
@@ -383,6 +519,8 @@ export function writeDiffFile(
     truncated,
     truncatedFiles,
     omittedFiles,
+    diffShards,
+    diffIndexFile,
     stat,
     changedFiles,
     hygieneHints,

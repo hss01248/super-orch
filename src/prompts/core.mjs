@@ -30,6 +30,15 @@ export function formatSteeringPromptContext({ steeringNotes = [], activeSteering
 }
 
 
+export const AUDIT_BLOCKING_RUBRIC = [
+  '1. Contract & Locked Plan conformance: every promised behavior, CLI flag, schema field, return value, and error code matches `.super-orch/runtime/plan.md` (and `.super-orch/runtime/prd.md` when enabled).',
+  '2. Fail-closed gates & security: auth/permission/path/credential/lock/fingerprint/clean-tree checks fail closed with zero plaintext secret leakage.',
+  '3. Exception & error branches: invalid inputs, missing files, timeouts, partial writes, and external command failures leave consistent state and actionable errors.',
+  '4. Edge cases & adjacent branches: boundary values, empty/null/unicode/Windows-path cases, and sibling `if/else` conditions in modified functions.',
+  '5. Regression test coverage: every blocking fix and new contract branch has a concrete automated test proving the behavior (passing existing tests alone is only a prerequisite, never sufficient proof).',
+  '6. Docs & acceptance mapping: user-facing flags, status labels, reports, and acceptance criteria match actual implemented behavior.',
+].join(' ');
+
 export const CORE_PROMPTS = {
   interactiveGrill(taskHint = '', { prdEnabled = false } = {}) {
     const base = [
@@ -161,6 +170,11 @@ export const CORE_PROMPTS = {
           ]
         : []),
       'Ask only concrete engineering questions that would change architecture, API/contract, scope, or verification—never ask details that can be answered by reading the repository. At most 5 blocking questions; keep non-blocking refinements minimal.',
+      ...(round >= maxRounds
+        ? [
+            'FINAL REFINE ROUND RULE: do NOT introduce brand-new non-blocking questions (`blocking: false`). Only answer/converge existing `[OPEN]` items or report genuinely blocking (`blocking: true`) defects; any intentionally deferred non-blocking risk must carry `acceptedRisk: true` in its note.',
+          ]
+        : []),
       'This turn is STRICTLY READ-ONLY: do NOT edit `.super-orch/runtime/plan.md` or any repository file. The harness will deterministically append your structured questions to `## Open Questions (Q&A)`.',
       'Set `blocking: false` for minor refinements that have a safe `proposed_default` (non-blocking-only rounds can auto-default and lock early without invoking Neo). Set `blocking: true` only for ambiguities that could break correctness, contract, or scope.',
       'If no open questions or blocking refinements remain, return `no_questions: true`, zero counts, and an empty `questions` array.',
@@ -397,10 +411,11 @@ export const CORE_PROMPTS = {
     return [
       'You are starting a FRESH independent code self-review session.',
       liveVerifyEnabled
-        ? 'Read `.super-orch/runtime/plan.md` (especially `## Locked Plan`, `## Live Verification Plan`, and `## Verify Commands`), `.super-orch/runtime/self.diff`, and the independent live cases file ' + casesNote + ' (when Live Verification Plan is enabled).'
-        : 'Read `.super-orch/runtime/plan.md` (especially `## Locked Plan` and `## Verify Commands`) and `.super-orch/runtime/self.diff`.',
+        ? 'Read `.super-orch/runtime/plan.md` (especially `## Locked Plan`, `## Live Verification Plan`, and `## Verify Commands`), `.super-orch/runtime/change-manifest.json` (if present — prefer it to locate changed files/verify summary instead of rescanning the whole repo), `.super-orch/runtime/self.diff`, and the independent live cases file ' + casesNote + ' (when Live Verification Plan is enabled).'
+        : 'Read `.super-orch/runtime/plan.md` (especially `## Locked Plan` and `## Verify Commands`), `.super-orch/runtime/change-manifest.json` (if present — prefer it to locate changed files/verify summary instead of rescanning the whole repo), and `.super-orch/runtime/self.diff`.',
       ...(steeringContext ? [steeringContext] : []),
-      'Critically inspect the diff for bugs, missed plan requirements, edge cases, resource leaks, type errors, or formatting regressions.',
+      `Shared blocking rubric (aligned with Audit 1): ${AUDIT_BLOCKING_RUBRIC}`,
+      'Treat passing verify as a prerequisite ONLY, never as proof of self-review pass. Critically inspect every changed file against all 6 rubric dimensions; mark any item you cannot prove satisfied as `[blocking]` instead of skipping.',
       ...(prdEnabled
         ? [
             'Requirement compliance audit: compare the implementation in `.super-orch/runtime/self.diff` against `.super-orch/runtime/prd.md`—verify core business logic/rules, interaction state feedback, and business boundary handling match the PRD; record any deviation in `.super-orch/runtime/self-review.md` as a Finding with `path:line`, `[blocking]`/`[recommended]`, and suggested fix. Do NOT edit `.super-orch/runtime/prd.md` (protected read-only business source).',
@@ -416,7 +431,7 @@ export const CORE_PROMPTS = {
           ]
         : []),
       'Directly fix any real defects you find in the codebase. Do not make cosmetic churn if code is already correct. Run ONLY targeted checks for files you actually edited (do NOT run the full `## Verify Commands` suite before or after editing—the harness runs it automatically once right after your turn when code changed).',
-      'Write a concise `.super-orch/runtime/self-review.md` with sections `## Findings` (each with `path:line` and severity), `## Fixes Applied` (what changed and why), and `## Not Changed (Rationale)` (suspicious findings intentionally left as-is).',
+      'Write a concise `.super-orch/runtime/self-review.md` with sections `## Findings` (each with structured fields `{id, blocking, file, evidence, test}` plus `path:line` and `[blocking]`/`[recommended]` severity), `## Fixes Applied` (what changed and why), and `## Not Changed (Rationale)` (suspicious findings intentionally left as-is).',
       `Do NOT edit \`.super-orch/runtime/plan.md\`${liveVerifyEnabled ? ', the independent live cases file' : ''}, \`.super-orch/runtime/review-*.md\`, or \`.super-orch/runtime/self.diff\`—they are protected harness inputs.${prdEnabled ? ' `.super-orch/runtime/prd.md` is also protected and must not be edited.' : ''}`,
     ].join(' ');
   },
@@ -430,10 +445,11 @@ export const CORE_PROMPTS = {
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       'Perform Audit 1 (deep engineering review) of the implementation.',
-      'Read `.super-orch/runtime/plan.md`, `.super-orch/runtime/review-1.diff`, and `.super-orch/runtime/self-review.md` if present (especially `## Not Changed (Rationale)` for deferred risks; inspect surrounding repo files if needed for context).' +
+      'Read `.super-orch/runtime/plan.md`, `.super-orch/runtime/change-manifest.json` (if present — prefer it for changed-file/verify/shard lookup before broad repo searches), `.super-orch/runtime/review-1.diff`, and `.super-orch/runtime/self-review.md` if present (especially `## Not Changed (Rationale)` for deferred risks; inspect surrounding repo files if needed for context).' +
         (liveVerifyEnabled ? ' When a Live Verification Plan exists, also read the independent live cases file ' + casesNote + ' (including `## Required Human Inputs` and `## Test Cases`).' : ''),
       ...(steeringContext ? [steeringContext] : []),
-      'Review the `# Diff Context` header carefully for pre-audit facts (Verify status, Scope Drift' + (liveVerifyEnabled ? ', Live verification coverage summary/surface drift' : '') + ', Dirty Start warnings, added-line hygiene hints). If the diff contains a `[TRUNCATED]` marker or file-level truncation notice, use the preserved stat plus `git diff` / direct file reads to inspect omitted changes before deciding.',
+      'Review the `# Diff Context` header carefully for pre-audit facts (Verify status, Scope Drift' + (liveVerifyEnabled ? ', Live verification coverage summary/surface drift' : '') + ', Dirty Start warnings, added-line hygiene hints). If the diff contains a `[TRUNCATED]` marker or lists shard files (e.g. `review-1-diff-*.patch` and `review-1-diff-index.md`), read ALL listed shards / omitted files before deciding — NEVER approve with unreviewed changed files.',
+      `Shared blocking rubric: ${AUDIT_BLOCKING_RUBRIC}`,
       'Check correctness against `## Locked Plan`, logic bugs, concurrency/lifecycle/memory issues, security, edge cases, and meaningful optimizations.',
       ...(prdEnabled
         ? [
@@ -449,7 +465,7 @@ export const CORE_PROMPTS = {
               'every issue is a finding with a stable ID, `path:line`, `[blocking]`/`[recommended]`, and concrete suggested fix in `.super-orch/runtime/review-1.md`. Do NOT edit the cases file.',
           ]
         : []),
-      'Write your structured findings to `.super-orch/runtime/review-1.md` grouped into `## Blocking Issues`, `## Recommended Improvements`, and `## Verdict`. Every finding MUST have a stable ID (`B1`, `B2`... for blocking; `R1`, `R2`... for recommended), a severity tag `[blocking]` or `[recommended]`, a `path:line` location, observed vs expected behavior/impact, and a concrete suggested fix.',
+      'Write your structured findings to `.super-orch/runtime/review-1.md` grouped into `## Blocking Issues`, `## Recommended Improvements`, `## Coverage` (explicitly listing `Reviewed Files` and `Unreviewed Files`, which must be `none` before approving), and `## Verdict`. Every finding MUST have a stable ID (`B1`, `B2`... for blocking; `R1`, `R2`... for recommended), a severity tag `[blocking]` or `[recommended]`, a `path:line` location, observed vs expected behavior/impact, and a concrete suggested fix.',
       'JSON verdict counts MUST match `.super-orch/runtime/review-1.md`: `blocking_count` = number of Blocking Issues entries; `action_items_count` = total entries in Blocking Issues + Recommended Improvements (0 when none); `key_issues` = up to 6 concise ID + `path:line`-tagged bullets; `summary` = 1-2 sentences. `verdict` = `APPROVE` ONLY when `blocking_count` is 0 and no further Neo review is needed; otherwise `RE_REVIEW`.',
       'Set `needs_human: true` ONLY when a blocking item requires an explicit human product/business/credential decision that cannot be resolved from the repository (explain it in `.super-orch/runtime/review-1.md`); otherwise set `needs_human: false`.',
       `Do NOT edit business source code or protected \`.super-orch/runtime\` inputs${liveVerifyEnabled ? ' including the cases file' : ''}—only write \`.super-orch/runtime/review-1.md\`.`,
@@ -461,7 +477,7 @@ export const CORE_PROMPTS = {
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
-      'Read `.super-orch/runtime/review-1.md`, `.super-orch/runtime/plan.md`, and `.super-orch/runtime/review-1.diff` (inspect repo source files as needed).' +
+      'Read `.super-orch/runtime/review-1.md`, `.super-orch/runtime/plan.md`, `.super-orch/runtime/change-manifest.json` (if present — avoid broad repo scans when already listed), and `.super-orch/runtime/review-1.diff` (inspect repo source files as needed).' +
         (liveVerifyEnabled ? ' If the review explicitly requests a cases-file update, also read ' + casesNote + '.' : ''),
       ...(steeringContext ? [steeringContext] : []),
       'Fix all Blocking Issues (`B*`) and worthwhile Recommended Improvements (`R*`) listed in `.super-orch/runtime/review-1.md`.',
@@ -472,7 +488,7 @@ export const CORE_PROMPTS = {
         : []),
       'Keep changes minimal, clean, and consistent with existing code style. Run ONLY targeted checks for the items you changed; do NOT run the full `## Verify Commands` suite yourself—the harness runs it once right after your turn.',
       'Do NOT edit `.super-orch/runtime/review-1.md`, `.super-orch/runtime/review-1.diff`, or `.super-orch/runtime/plan.md`; they are protected harness inputs.',
-      `Write \`.super-orch/runtime/fix-1-response.md\` listing every review item by its stable ID as \`- [fixed|not_fixed|conflict] B1 — <files changed / reason>\` so Audit 2 can verify your work${liveVerifyEnabled ? ' (include a `cases-updated` item when the cases file was legitimately updated)' : ''}.`,
+      `Write \`.super-orch/runtime/fix-1-response.md\` listing every review item by its stable ID as \`- [fixed|not_fixed|conflict] B1 — <files changed / reason> | regression-test: <test file/name> | adjacent-branch-check: <what sibling branch was checked>\` so Audit 2 can verify your work${liveVerifyEnabled ? ' (include a `cases-updated` item when the cases file was legitimately updated)' : ''}. Do NOT mark a blocking finding \`[fixed]\` without adding/updating a targeted regression test (or explicitly explaining why a test is impossible). Check sibling conditional branches in every modified function before finishing.`,
       'If any requested fix conflicts fundamentally with `.super-orch/runtime/plan.md` or codebase constraints, write the conflict to `.super-orch/runtime/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
@@ -494,7 +510,7 @@ export const CORE_PROMPTS = {
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
       `Perform ${label}.`,
-      `Read \`${prevReviewFile}\`, \`.super-orch/runtime/review-${round}.diff\`, \`${prevResponseFile}\` (if present), and \`.super-orch/runtime/plan.md\`. Also read \`## Replan Log\` and \`.super-orch/runtime/replan-handoff.md\` (if present): if the plan changed after a replan, verify the diff still covers the revised \`## Locked Plan\`.`,
+      `Read \`${prevReviewFile}\`, \`.super-orch/runtime/change-manifest.json\` (if present), \`.super-orch/runtime/review-${round}.diff\`, \`${prevResponseFile}\` (if present), and \`.super-orch/runtime/plan.md\`. Also read \`## Replan Log\` and \`.super-orch/runtime/replan-handoff.md\` (if present): if the plan changed after a replan, verify the diff still covers the revised \`## Locked Plan\`.`,
       ...(steeringContext ? [steeringContext] : []),
       ...(prdEnabled
         ? [
@@ -510,7 +526,7 @@ export const CORE_PROMPTS = {
               ' Report drift as findings with stable ID, `path:line`, `[blocking]`/`[recommended]`, and suggested fix; do NOT edit the cases file.',
           ]
         : []),
-      'The diff file header states the actual range, pre-audit notes, and any missing response IDs. If it says the diff is a full diff (not incremental) or contains a `[TRUNCATED]` marker, inspect omitted/all changed files directly via `git diff` / file reads before deciding.',
+      'The diff file header states the actual range, pre-audit notes, any shard/index files, and any missing response IDs. If it says the diff is a full diff (not incremental) or contains a `[TRUNCATED]` marker, read ALL listed shards / omitted files directly via `git diff` / file reads before deciding and report `Reviewed Files` / `Unreviewed Files`.',
       `Verify that every blocking issue ID from Audit ${round - 1} (and every \`[fixed]\` claim in \`${prevResponseFile}\`) is properly fixed without introducing regressions.${liveVerifyEnabled ? ` If \`${prevResponseFile}\` claims \`cases-updated\`, verify the cases file change is consistent and still covers all affected surfaces.` : ''}`,
       `Write your findings to \`.super-orch/runtime/review-${round}.md\` with sections \`## Verification of Audit ${round - 1} Fixes\`, \`## Remaining Issues\`, and \`## Verdict\`. Every remaining issue MUST have a stable ID (\`B${round}-1\`, \`R${round}-1\`...), \`[blocking]\` or \`[recommended]\`, a \`path:line\` location, observed vs expected behavior/impact, and a concrete fix.`,
       `JSON verdict counts MUST match \`.super-orch/runtime/review-${round}.md\`: \`blocking_count\` = remaining \`[blocking]\` entries in \`## Remaining Issues\`; \`action_items_count\` = total remaining entries in \`## Remaining Issues\` (0 if none); \`key_issues\` = up to 6 concise ID + \`path:line\`-tagged bullets; \`summary\` = 1-2 sentences. Use \`APPROVE\` ONLY when \`blocking_count\` is 0 and no actionable issue remains; otherwise \`RE_REVIEW\`.`,
@@ -520,12 +536,14 @@ export const CORE_PROMPTS = {
     ].join(' ');
   },
 
-  coderFixAudit2({ round = 2, casesFile = null, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true } = {}) {
+  coderFixAudit2({ round = 2, casesFile = null, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true, compactSession = false } = {}) {
     const prevReviews = Array.from({ length: round }, (_, idx) => `.super-orch/runtime/review-${idx + 1}.md`).join(', ');
     const casesNote = casesFile ? `\`${casesFile}\`` : 'the independent live cases file';
     const steeringContext = formatSteeringPromptContext({ steeringNotes, activeSteering });
     return [
-      `Read \`.super-orch/runtime/review-${round}.md\` and \`.super-orch/runtime/plan.md\` (only open earlier review files if a finding explicitly references an unresolved prior ID).`,
+      compactSession
+        ? `You are starting a COMPACT fresh fix session (Round ${round}) to save context tokens. Read ONLY \`.super-orch/runtime/review-${round}.md\`, \`.super-orch/runtime/change-manifest.json\` (if present), \`.super-orch/runtime/review-${round}.diff\`, and \`.super-orch/runtime/plan.md\` — do NOT scan unrelated files.`
+        : `Read \`.super-orch/runtime/review-${round}.md\` and \`.super-orch/runtime/plan.md\` (only open earlier review files if a finding explicitly references an unresolved prior ID; prefer \`.super-orch/runtime/change-manifest.json\` if present for changed-file lookup).`,
       'Apply only the remaining fixes requested there, prioritizing `[blocking]` items.',
       ...(steeringContext ? [steeringContext] : []),
       ...(liveVerifyEnabled
@@ -535,7 +553,7 @@ export const CORE_PROMPTS = {
         : []),
       'Keep changes surgical and run ONLY targeted checks for the items you changed; do NOT run the full `## Verify Commands` suite yourself—the harness runs it once right after your turn.',
       `Do NOT edit ${prevReviews}, \`.super-orch/runtime/review-${round}.diff\`, or \`.super-orch/runtime/plan.md\`; they are protected harness inputs.`,
-      `Write \`.super-orch/runtime/fix-${round}-response.md\` listing each requested item by its stable ID as \`- [fixed|not_fixed|conflict] <ID> — <files changed / reason>\`${liveVerifyEnabled ? ' (include a `cases-updated` item if the cases file was legitimately updated)' : ''}.`,
+      `Write \`.super-orch/runtime/fix-${round}-response.md\` listing each requested item by its stable ID as \`- [fixed|not_fixed|conflict] <ID> — <files changed / reason> | regression-test: <test file/name> | adjacent-branch-check: <sibling branch checked>\`${liveVerifyEnabled ? ' (include a `cases-updated` item if the cases file was legitimately updated)' : ''}. Do NOT close a blocking finding as \`[fixed]\` without a targeted regression test (or explicit justification).`,
       'If any requested fix conflicts fundamentally with `.super-orch/runtime/plan.md` or codebase constraints, write the conflict to `.super-orch/runtime/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
