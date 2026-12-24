@@ -10,6 +10,7 @@ const skills = [
   { name: 'super-orch', src: path.join(repoRoot, 'skill', 'super-orch', 'SKILL.md') },
   { name: 'super-orch-btw', src: path.join(repoRoot, 'skill', 'super-orch-btw', 'SKILL.md') },
   { name: 'super-orch-retro', src: path.join(repoRoot, 'skill', 'super-orch-retro', 'SKILL.md') },
+  { name: 'super-orch-release', src: path.join(repoRoot, 'skill', 'super-orch-release', 'SKILL.md') },
 ];
 
 for (const skill of skills) {

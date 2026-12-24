@@ -41,7 +41,7 @@ const ARCHIVE_FILES = [
 
 const ARCHIVE_EXCLUDED_LOCAL_INPUT_RE =
   /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$|\.local\.(?:env|json)$/i;
-const ARCHIVE_EXCLUDED_PRIVATE_PATH_RE = /(?:^|\/)(?:\.super-orch\/live-tests|\.live-tests)\/local(?:\/|$)|(?:^|\/)profiles\.local\.env$|(?:^|\/)paths\.local\.json$/i;
+const ARCHIVE_EXCLUDED_PRIVATE_PATH_RE = /(?:^|\/)(?:\.super-orch\/(?:live-tests|deploy)|\.live-tests)\/local(?:\/|$)|(?:^|\/)profiles\.local\.env$|(?:^|\/)paths\.local\.json$|(?:^|\/)[^/]*\.local\.(?:env|json)$/i;
 
 function isExcludedLocalInputFile(fileName) {
   const base = path.basename(String(fileName || ''));

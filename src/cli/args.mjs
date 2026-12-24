@@ -52,6 +52,7 @@ export function parseArgs(argv) {
     deployGate: undefined,
     deployPlan: undefined,
     deployTimeoutMs: undefined,
+    skipEnvCheck: false,
     rollback: false,
     slug: undefined,
     verbose: undefined,
@@ -138,6 +139,7 @@ export function parseArgs(argv) {
       opts.deployTimeoutMs = Math.trunc(seconds * 1000);
     }
     else if (arg === '--deploy-timeout') throw new Error('Missing value for --deploy-timeout <seconds>');
+    else if (arg === '--skip-env-check') opts.skipEnvCheck = true;
     else if (arg === '--rollback') opts.rollback = true;
     else if (arg === '--no-replan') opts.maxReplans = 0;
     else if (arg === '--introspect') opts.introspect = requireValue('--introspect');
@@ -224,6 +226,8 @@ USAGE
                                     Lock-free mid-run /super-orch-btw mailbox management (never acquires run.lock)
   super-orch retro [summary|status|run|backfill|proposals|config|export-issue] [options]
                                     Lock-free Layer 1/2/3 introspection, proposal triage, export-issue & backfill (never acquires run.lock)
+  super-orch release <init|plan|run|rollback|status|history> [--env <name>] [--since <ref>] [--ai-summary] [--approve] [--commit] [--skip-env-check] [--deploy-plan <path>] [--deploy-timeout <s>] [--dry-run] [--json]
+                                    Project-level .super-orch/deploy/ assets & unified multi-requirement release (uses run.lock for run/rollback)
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
@@ -278,6 +282,8 @@ OPTIONS
   --deploy-plan <path>            Repo-relative deploy plan file (default .super-orch/runtime/deploy-plan.md)
   --deploy-timeout <seconds>      Per-step deployment command timeout in seconds (default 900)
   --rollback                      Run ## 5. Rollback Commands from the deploy plan for the current run (acquires run.lock)
+  --skip-env-check                Explicitly bypass rollback preflight missing-env-key block (marked envCheckSkipped=true in report/state)
+  --env <name>                    Target environment for super-orch release commands
   --slug <name>                   Custom slug for archive folder, report and PRD filenames
   --no-report                     Skip generating distilled report.md
   --no-archive                    Skip archiving artifacts under archive/

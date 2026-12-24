@@ -40,6 +40,7 @@ test('paths: unified .super-orch layout defaults and legacy .ai / .live-tests ba
     assert.deepEqual(getGitInfoExcludeEntries(fresh), [
       '.super-orch/runtime/',
       '.super-orch/live-tests/local/',
+      '.super-orch/deploy/local/',
     ]);
 
     // Legacy workspace with .ai/ and .live-tests/ stays compatible without moving user files.
@@ -49,7 +50,11 @@ test('paths: unified .super-orch layout defaults and legacy .ai / .live-tests ba
     assert.equal(legacyRt.relPath, '.ai');
     assert.equal(legacyRt.legacy, true);
     assert.equal(resolveDefaultLiveTestsDirRel(legacy), '.live-tests');
-    assert.deepEqual(getGitInfoExcludeEntries(legacy), ['.ai/', '.live-tests/local/']);
+    assert.deepEqual(getGitInfoExcludeEntries(legacy), [
+      '.ai/',
+      '.live-tests/local/',
+      '.super-orch/deploy/local/',
+    ]);
     ensureGitInfoExclude(legacy, { liveTestsDir: '.live-tests' });
     const legacyExclude = fs.readFileSync(path.join(legacy, '.git', 'info', 'exclude'), 'utf8');
     assert.match(legacyExclude, /^\.ai\/$/m);

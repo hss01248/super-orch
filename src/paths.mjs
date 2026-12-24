@@ -7,6 +7,10 @@ export const LEGACY_RUNTIME_DIR = '.ai';
 export const DEFAULT_LIVE_TESTS_DIR = '.super-orch/live-tests';
 export const LEGACY_LIVE_TESTS_DIR = '.live-tests';
 export const DEFAULT_LIVE_LOCAL_SUBDIR = 'local';
+export const DEFAULT_DEPLOY_DIR = '.super-orch/deploy';
+export const DEFAULT_DEPLOY_LOCAL_SUBDIR = 'local';
+export const DEFAULT_DEPLOY_RELEASES_DIR = '.super-orch/deploy/releases';
+export const DEFAULT_RUNTIME_RELEASES_DIR = '.super-orch/runtime/releases';
 
 export const DEFAULT_LIVE_CASES_FILE = `${DEFAULT_RUNTIME_DIR}/live-verify-cases.md`;
 export const LEGACY_LIVE_CASES_FILE = `${LEGACY_RUNTIME_DIR}/live-verify-cases.md`;
@@ -181,13 +185,28 @@ export function getLocalLiveExcludePaths(cwd = null, liveTestsDir = null) {
   return [...set];
 }
 
+export function getLocalDeployExcludePaths(cwd = null) {
+  void cwd;
+  return [
+    `${DEFAULT_DEPLOY_DIR}/${DEFAULT_DEPLOY_LOCAL_SUBDIR}`,
+    DEFAULT_DEPLOY_RELEASES_DIR,
+  ];
+}
+
+export function getLocalDeployPrivateExcludePaths() {
+  return [`${DEFAULT_DEPLOY_DIR}/${DEFAULT_DEPLOY_LOCAL_SUBDIR}`];
+}
+
 /**
  * Entries written into `.git/info/exclude` for the active workspace layout.
+ * `.super-orch/deploy/releases/` is intentionally NOT excluded so `--commit` can
+ * track and submit the shared release ledger/summaries.
  */
 export function getGitInfoExcludeEntries(cwd, { liveTestsDir = null } = {}) {
   const runtimeRel = getRuntimeDirRel(cwd);
   const liveRel = liveTestsDir ? toPosix(liveTestsDir) : resolveDefaultLiveTestsDirRel(cwd);
   const entries = [`${runtimeRel}/`];
   if (liveRel) entries.push(`${liveRel}/${DEFAULT_LIVE_LOCAL_SUBDIR}/`);
+  entries.push(`${DEFAULT_DEPLOY_DIR}/${DEFAULT_DEPLOY_LOCAL_SUBDIR}/`);
   return [...new Set(entries)];
 }

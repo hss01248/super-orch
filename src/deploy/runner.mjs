@@ -477,6 +477,9 @@ export function renderDeployReport({
   if (result.failedCommand) lines.push(`- **Failed Command**: \`${String(result.failedCommand).split(/\r?\n/)[0]}\``);
   if (result.exitCode != null) lines.push(`- **Exit Code**: ${result.exitCode}`);
   if (result.timedOut) lines.push('- **Timed Out**: true');
+  if (result.envCheckSkipped === true) {
+    lines.push('- **Env Check Skipped**: true (envCheckSkipped: true; rollback env preflight bypassed with --skip-env-check)');
+  }
   if (result.skippedReason) lines.push(`- **Skipped Reason**: ${result.skippedReason}`);
   if (Array.isArray(result.deploySteps)) {
     lines.push(`- **Deploy Steps**: ${result.deploySteps.length}`);
@@ -525,16 +528,32 @@ export function renderDeployReport({
   return redactSecretValues(markdown, redactValues);
 }
 
-export function writeDeployPreview(cwd, data = {}) {
-  const targetPath = getRuntimePath(cwd, 'deploy-preview.md');
+function resolveDeployArtifactPath(cwd, fileName, data = {}, options = {}) {
+  const optionOutDir =
+    typeof options === 'string'
+      ? options
+      : options && typeof options === 'object'
+        ? options.outDir ?? null
+        : null;
+  const outDir = optionOutDir ?? data?.outDir ?? data?.runtimeOutDir ?? null;
+  if (outDir !== null && outDir !== undefined && String(outDir).trim()) {
+    const raw = String(outDir).trim();
+    const dirAbs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
+    return path.join(dirAbs, fileName);
+  }
+  return getRuntimePath(cwd, fileName);
+}
+
+export function writeDeployPreview(cwd, data = {}, options = {}) {
+  const targetPath = resolveDeployArtifactPath(cwd, 'deploy-preview.md', data, options);
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const content = redactSecretValues(renderDeployPreview(data), data.redactValues || []);
   fs.writeFileSync(targetPath, content.endsWith('\n') ? content : `${content}\n`, 'utf8');
   return targetPath;
 }
 
-export function writeDeployReport(cwd, data = {}) {
-  const targetPath = getRuntimePath(cwd, 'deploy-report.md');
+export function writeDeployReport(cwd, data = {}, options = {}) {
+  const targetPath = resolveDeployArtifactPath(cwd, 'deploy-report.md', data, options);
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const content = renderDeployReport(data);
   fs.writeFileSync(targetPath, content.endsWith('\n') ? content : `${content}\n`, 'utf8');

@@ -7,6 +7,7 @@ import {
 import {
   DEFAULT_LIVE_TESTS_DIR,
   LEGACY_LIVE_TESTS_DIR,
+  getLocalDeployExcludePaths,
   getLocalLiveExcludePaths,
   getRuntimeExcludePaths,
 } from '../paths.mjs';
@@ -65,7 +66,7 @@ export function statusPathspec(extraExcludes = []) {
 
 export function defaultPrivateExcludeSpecs(existing = []) {
   const normalizedExisting = normalizeExtraExcludePaths(existing);
-  return getLocalLiveExcludePaths()
+  return [...new Set([...getLocalLiveExcludePaths(), ...getLocalDeployExcludePaths()])]
     .filter((rel) => !normalizedExisting.includes(rel))
     .map((rel) => `:!${rel}`);
 }
@@ -172,6 +173,7 @@ export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
     ...new Set([
       ...getRuntimeExcludePaths(cwd),
       ...getLocalLiveExcludePaths(cwd),
+      ...getLocalDeployExcludePaths(cwd),
       ...excludes.filter(
         (rel) =>
           rel !== '.ai' &&
@@ -204,6 +206,7 @@ export function createFinalCommit(cwd, subject, { body = '', extraExcludes = [] 
     ...new Set([
       ...getRuntimeExcludePaths(cwd),
       ...getLocalLiveExcludePaths(cwd),
+      ...getLocalDeployExcludePaths(cwd),
       ...excludes.filter(
         (rel) =>
           rel !== '.ai' &&

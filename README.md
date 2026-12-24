@@ -317,7 +317,7 @@ super-orch --from-plan --no-live-promote
 - **安全硬锁**：`Environment` 匹配 `prod/production/prd` 或 `RiskLevel: high` 时强制 `Gate: gated` + `RequireCleanTree: true`，计划或 CLI 写 `auto`/`false` 直接记错阻断；占位符和明文凭据（URI 内嵌凭据、`api_key`/`token`/`secret` 赋值、`AKIA...`/`gh*_`/`glpat-`/`xox*` 等）fail-closed；`deploy-plan.md`（默认/自定义合法路径）在全部 Coder/Fix/Live/Report 快照中自动纳入防篡改保护。
 - **执行与暂停恢复**：Stage 2 未就绪以 `deploy_plan_blocked` 阻断进入 Stage 3（同时写入 `deployStatus=needs_human`/`deploySummary`）；Stage 8 依次检查 `deploy_dirty_tree`（工作区脏）/ `deploy_env_blocked`（缺分层 env 键）/ `deploy_branch_mismatch`（分支不匹配）、`deploy_gate`（`gated` 时生成脱敏 `deploy-preview.md` 并暂停）、确定性执行部署命令与健康检查。失败暂停 `deploy_failed`（状态 `needs_human`，报告 `.super-orch/runtime/deploy-report.md`，Orca `🙋 [部署失败待处理]` + unread + BEL）；`--resume` 对 gate 单次放行（审批令牌绑定 commit + 部署计划指纹，commit/计划变化需重新审批），对脏工作区/缺 env/失败重新校验或重试（`finalizeSoftResetDone` 守卫确保人工 `git commit` 后 `--resume` 不会被 `softResetToBase` 回退，且部署 commit 实时取当前 HEAD）；部署命令已执行后的 AI Check/Diagnose 异常会暂停为 `deploy_failed (phase=post_deploy)` 并拒绝在 `--resume` 时自动重跑部署；`--no-deploy`/`cancelDeploy` 始终优先于既有终态，`--resume --deploy` 可重新触发此前跳过的部署。
 - **与 auto-commit 的顺序**：`autoCommit` 默认开启时，finalize 先提交代码与文档改动（满足部署的干净工作区要求），再执行部署；部署通过/回滚后追加到正式报告的 Deploy 小节会再生成一条 `docs(<slug>): record deploy result` 提交，保持工作区干净；`autoCommit: false` 时沿用人工提交后 `--resume` 的 `deploy_dirty_tree` 流程。
-- **显式回滚**：`super-orch --rollback` 仅允许回滚已部署（`passed`/`failed`/`rolled_back` 或 `deploy_failed`）的运行，在 `run.lock` 保护下校验计划启用且无明文凭据后顺序执行 `## 5. Rollback Commands`，写入脱敏 `deploy-report.md`，更新 `state.json`（`deployStatus=rolled_back` 或失败 `failed`，保持原 `deployCommit` 不变并单独记录回滚 commit）、正式报告末尾 `<!-- super-orch-deploy-section -->` 小节、`summary.md` 与已存在归档，并输出「已回滚」或失败处理提示。
+- **显式回滚**：`super-orch --rollback` 仅允许回滚已部署（`passed`/`failed`/`rolled_back` 或 `deploy_failed`）的运行，在 `run.lock` 保护下校验计划启用且无明文凭据后顺序执行 `## 5. Rollback Commands`，并先校验必需环境变量键就绪（缺键阻断并列出缺失键名与配置来源指引；显式传 `--skip-env-check` 可应急绕过并在报告/输出/状态中明确标注 `envCheckSkipped: true`），写入脱敏 `deploy-report.md`，更新 `state.json`（`deployStatus=rolled_back` 或失败 `failed`，保持原 `deployCommit` 不变并单独记录回滚 commit）、正式报告末尾 `<!-- super-orch-deploy-section -->` 小节、`summary.md` 与已存在归档，并输出「已回滚」或失败处理提示。
 - **已有流程兼容**：`summary.md` 输出 Deploy 状态/目标/commit/回滚参考与产物；归档纳入 `deploy-plan.md`/`deploy-preview.md`/`deploy-report.md` 且严格排除本地私密 env；`/super-orch-btw` 支持 `manifest.cancelDeploy: true` 或 `[cancel-deploy]`/`cancel_deploy`/`取消部署` 确定性取消部署，并在下游清理时重置部署状态与过期产物。
 
 ```powershell
@@ -330,9 +330,56 @@ super-orch --resume --no-deploy
 # 调整部署门控/计划路径/每步超时（默认 gated / .super-orch/runtime/deploy-plan.md / 900s）
 super-orch --from-plan --deploy --deploy-gate auto --deploy-plan docs/deploy-plan.md --deploy-timeout 1200
 
-# 独立显式回滚（遵循 run.lock；执行 ## 5. Rollback Commands 并更新报告/摘要/归档）
+# 独立显式回滚（遵循 run.lock；先校验必需 env 键，执行 ## 5. Rollback Commands 并更新报告/摘要/归档）
 super-orch --rollback
+
+# 应急绕过回滚前必需 env 键校验（报告/输出明确标注 envCheckSkipped=true）
+super-orch --rollback --skip-env-check
 ```
+
+### 部署二期：项目级部署资产 `.super-orch/deploy/` 与统一发布 `super-orch release`
+
+项目级可入库部署资产与多需求合并统一发布（默认零 LLM 成本、不自动 commit/push、不自动回滚；生产/高风险双硬锁始终生效）：
+
+```text
+.super-orch/deploy/
+├── .gitignore                 # 忽略 local/ 与 *.local.*
+├── config.json                # defaultEnv/autoTag/tagPattern/aiSummary/environments(profile,priorEnv,requirePriorEnv,...)
+├── base.md                    # 六段基础部署模板（metadata + ## 1..6，无明文凭据）
+├── profiles/<env>.md          # 环境模板：metadata 浅合并、Env Requirements 按键合并去重、六段章节整段覆盖
+├── releases/                  # 可入库轻量发布台账 ledger.jsonl 与 <releaseId>.md 发布单摘要（--commit 仅本地提交此目录）
+└── local/                     # 永不入库：profiles.local.env + <env>.local.env（写入 .git/info/exclude，排除出归档/git-guard/回滚）
+```
+
+```powershell
+# 幂等初始化项目级部署资产（已有文件不覆盖）
+super-orch release init
+
+# 规划预览（锚点：--since > 台账最近 passed > 匹配环境最新本地 tag > 最近 20 提交兜底并标注「首次发布兜底区间」；
+# 自动关联 archive/*/state.json、docs/prd/、docs/dev-reports/；仅展示 env 键名/就绪状态）
+super-orch release plan --env staging [--since <ref>] [--ai-summary]
+
+# 审阅预览后单次放行（run.lock 互斥；gated/生产高风险强制 --approve；复用 plan 固定的 releaseId/renderedPlanRelPath，
+# 双指纹 planFingerprint + engineApprovalFingerprint 任一漂移/已消费即 blocked_gate；默认不自动提交或推送）
+super-orch release run --env staging --approve [--commit] [--dry-run]
+
+# 显式回滚最近一次 passed/failed 发布（--release-id 可指定；回滚前强制校验必需 env 键，
+# 缺键阻断；显式 --skip-env-check 可绕过并在报告/台账/输出标注 envCheckSkipped=true）
+super-orch release rollback --env staging [--release-id <id>] [--skip-env-check]
+
+# 查询当前环境状态与历史发布台账（--json 便于脚本/助手消费）
+super-orch release status --env staging [--json]
+super-orch release history --env staging [--json]
+```
+
+- **模板继承与变量**：`base.md -> profiles/<env>.md -> 任务级 deploy-plan.md（可选 `Profile: <env>` 局部覆盖）` 三层合并后统一执行合规/健康检查合同/生产双硬锁校验；仅白名单内置变量 `{{ENV}}` / `{{COMMIT}}` / `{{BRANCH}}` / `{{RELEASE_ID}}` 允许替换，其他 `{{...}}`、未决占位符与明文凭据 fail-closed 阻断。单任务 `--deploy` 未声明 `Profile` 时 100% 沿用一期行为。
+- **7 级私密 env 分层（仅内存合并、敏感值统一脱敏、绝不落盘/入库/归档）**：`process.env` > 运行时/CLI `extraEnv` 与 `.super-orch/runtime/live-inputs.local.env` > 当前 worktree `.super-orch/deploy/local/<env>.local.env` > 当前 worktree `profiles.local.env` > 主仓库 `.super-orch/deploy/local/<env>.local.env` > 主仓库 `profiles.local.env` > 既有 `.super-orch/live-tests/local/` 分层；单任务 `Profile: <env>` 自动按元数据推导环境读取对应 `deploy/local/<env>.local.env`。
+- **产物分层与台账**：可入库 `.super-orch/deploy/releases/ledger.jsonl` + `<releaseId>.md`（`<YYYYMMDD-HHmmss>-<shortCommit>`）；本地不入库 `.super-orch/runtime/releases/latest-<env>.json` 指针与 `<releaseId>/`（`rendered-deploy-plan.md`、`deploy-preview.md`、`deploy-report.md`、`approval.json`）。
+- **终态枚举**：`passed` / `failed` / `rolled_back` / `blocked_prior_env` / `blocked_gate` / `cancelled`；每次 run/rollback 终态均追加台账（含 `blockedKind`/`failedStage`），仅 `passed` 进入默认发布锚点与前置环境通过判定；`blocked_*`/`cancelled` 不消费 `approval.json`，进入实际执行（`passed`/`failed`）后 `approval.json` 标记 `consumed: true`；CLI 仅 `passed` 与 `rolled_back` 返回 0。
+- **前置环境与双硬锁**：`priorEnv` 同 commit 无 `passed` 记录时默认警告，`requirePriorEnv: true` 硬阻断为 `blocked_prior_env`；生产/高风险始终强制干净工作区 + `--approve` 人工确认，不可绕过。
+- **只读 AI 护栏**：`--ai-summary`（可选，默认不调用模型；复用 coder 模型/强度，可由 `config.json` 的 `aiSummary` 覆盖）、执行期 `onAiCheck` / `onDiagnose` 均启用受保护快照（任务级核心运行时产物 + 实际 deploy plan；release 额外覆盖 `.super-orch/runtime/releases/<releaseId>/` 目录、`latest-<env>.json` 与 `.super-orch/deploy/releases/ledger.jsonl`）与仓库工作树源码指纹校验，发现改动立即恢复受保护产物并拒绝继续。
+- **本地标签与显式提交**：`config.json` `autoTag: true` 时成功后按 `tagPattern` 创建本地 Git Tag（默认不 push）；`--commit` 仅本地暂存/提交 `.super-orch/deploy/releases/` 台账变更（不 push、不提交业务代码）。
+- **配套 Skill**：`skill/super-orch-release/SKILL.md` 随 `npm run install-skill` 安装，用于交互式确认环境/工作区/摘要润色/预览/风险与显式放行，绝不静默跳过人工确认。
 
 ### 中途掌舵 `/super-orch-btw` 与增量二期
 

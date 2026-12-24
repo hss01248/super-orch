@@ -1,15 +1,14 @@
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { resolveDefaultLiveTestsDirRel } from '../paths.mjs';
-import {
-  loadLayeredLiveInputSources,
-  resolveMainWorktreeRoot,
-} from '../live-assets.mjs';
+import { resolveMainWorktreeRoot } from '../live-assets.mjs';
 import { evaluateLiveInputReadiness } from '../live-verify.mjs';
 import { createGitGuard } from '../git-guard.mjs';
-
-const SECRET_KEY_NAME_RE =
-  /(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|DSN|CONNECTION[_-]?STRING|AUTH|SIGNING|WEBHOOK)/i;
+import {
+  SECRET_KEY_NAME_RE,
+  deriveDeployEnvName,
+  loadDeployEnvLayers,
+} from './env-layers.mjs';
 
 export function getCurrentGitBranch(cwd) {
   try {
@@ -94,18 +93,36 @@ export function resolveDeployCommandEnv(
   cwd,
   planInfo,
   config = null,
-  { processEnv = process.env, mainRepoRoot = null } = {},
+  { processEnv = process.env, mainRepoRoot = null, envName = null, extraEnv = null } = {},
 ) {
   const resolvedCwd = path.resolve(cwd || process.cwd());
-  let layered = { env: {}, fileEnv: {}, files: [] };
+  const effectiveEnvName = deriveDeployEnvName({ envName, planInfo });
+  let layered = {
+    env: {},
+    fileEnv: {},
+    files: [],
+    layers: [],
+    redactValues: [],
+    enabledDeployLayers: false,
+  };
   try {
-    layered = loadLayeredLiveInputSources(resolvedCwd, {
+    layered = loadDeployEnvLayers(resolvedCwd, {
       config,
       processEnv,
+      extraEnv,
+      envName: effectiveEnvName,
+      explicitEnvName: envName,
       mainRepoRoot: mainRepoRoot || resolveMainWorktreeRoot(resolvedCwd),
     });
   } catch {
-    layered = { env: {}, fileEnv: {}, files: [] };
+    layered = {
+      env: {},
+      fileEnv: {},
+      files: [],
+      layers: [],
+      redactValues: [],
+      enabledDeployLayers: false,
+    };
   }
   const mergedEnv = layered.env || {};
   const requirements = Array.isArray(planInfo?.envRequirements) ? planInfo.envRequirements : [];
@@ -113,19 +130,27 @@ export function resolveDeployCommandEnv(
     { env: requirements },
     mergedEnv,
   );
-  const { extraEnv, redactValues } = buildExtraEnvAndRedactions(
+  const { extraEnv: resolvedExtraEnv, redactValues: builtRedactValues } = buildExtraEnvAndRedactions(
     requirements,
     mergedEnv,
     layered.fileEnv,
   );
+  const redactValues = [
+    ...new Set([
+      ...(Array.isArray(layered.redactValues) ? layered.redactValues : []),
+      ...builtRedactValues,
+    ]),
+  ];
   return {
     layered,
     mergedEnv,
-    extraEnv,
+    extraEnv: resolvedExtraEnv,
     redactValues,
     readiness,
     missingEnvKeys: [...(readiness.missingEnvKeys || [])],
     requiredEnvKeys: requirements.filter((item) => item.required !== false).map((item) => item.key),
+    envName: effectiveEnvName,
+    enabledDeployLayers: Boolean(layered.enabledDeployLayers),
   };
 }
 
@@ -160,6 +185,7 @@ export function runDeployPreflight({
   git: gitInput = null,
   processEnv = process.env,
   mainRepoRoot = null,
+  envName = null,
 } = {}) {
   const resolvedCwd = path.resolve(cwd || process.cwd());
   const git = gitInput || createGitGuard();
@@ -173,6 +199,8 @@ export function runDeployPreflight({
     'profiles.local.env',
     'paths.local.json',
     'live-inputs.local.env',
+    '.super-orch/deploy/local',
+    '.super-orch/deploy/releases',
   ];
   if (
     !planInfo?.isProductionOrHighRisk &&
@@ -234,11 +262,12 @@ export function runDeployPreflight({
   const envCtx = resolveDeployCommandEnv(resolvedCwd, planInfo, config, {
     processEnv,
     mainRepoRoot: mainRepoRoot || resolveMainWorktreeRoot(resolvedCwd),
+    envName,
   });
   const envBlocked = envCtx.missingEnvKeys.length > 0;
   if (envBlocked) {
     errors.push(
-      `Deploy environment is missing required env key(s): ${envCtx.missingEnvKeys.join(', ')} (fill .super-orch/runtime/live-inputs.local.env or profiles.local.env; values are never logged)`,
+      `Deploy environment is missing required env key(s): ${envCtx.missingEnvKeys.join(', ')} (fill .super-orch/runtime/live-inputs.local.env or .super-orch/deploy/local/<env>.local.env / profiles.local.env; values are never logged)`,
     );
   }
 

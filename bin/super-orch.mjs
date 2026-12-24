@@ -70,6 +70,12 @@ async function main() {
     if (retroRes && retroRes.ok === false) process.exitCode = 1;
     return;
   }
+  if (argv[0] === 'release') {
+    const { handleReleaseCli } = await import('../src/cli/release-cli.mjs');
+    const releaseRes = await handleReleaseCli(argv.slice(1), cwd);
+    if (releaseRes && releaseRes.ok === false) process.exitCode = 1;
+    return;
+  }
   const opts = parseArgs(argv);
 
   if (opts.help) {
@@ -395,6 +401,7 @@ async function main() {
         config: rollbackConfig,
         git,
         logger,
+        skipEnvCheck: Boolean(opts.skipEnvCheck),
       });
       const savedState = loadState(cwd) || rollbackState;
       // Keep the original deployed commit immutable for audit; record rollback HEAD separately.
@@ -449,6 +456,7 @@ async function main() {
           commit: savedState.deployCommit,
           rollbackRef: savedState.deployRollbackRef,
           rollbackSteps: Array.isArray(result.rollbackSteps) ? result.rollbackSteps.length : 0,
+          envCheckSkipped: result.envCheckSkipped === true,
           at: new Date().toISOString(),
         };
         recordStepResult(savedState, 'deploy', {
@@ -457,12 +465,17 @@ async function main() {
           target: savedState.deployTarget,
           commit: savedState.deployCommit,
           rollbackRef: savedState.deployRollbackRef,
+          envCheckSkipped: result.envCheckSkipped === true,
           reportPath: result.reportPath || null,
         });
         saveState(cwd, savedState);
         refreshRollbackArtifacts();
         console.log(
-          `✅ 已回滚：target=${savedState.deployTarget || 'n/a'} · commit=${savedState.deployCommit ? String(savedState.deployCommit).slice(0, 12) : 'n/a'} · report=${result.reportPath || getRuntimeRelPath(cwd, 'deploy-report.md')}`,
+          `✅ 已回滚：target=${savedState.deployTarget || 'n/a'} · commit=${savedState.deployCommit ? String(savedState.deployCommit).slice(0, 12) : 'n/a'} · report=${result.reportPath || getRuntimeRelPath(cwd, 'deploy-report.md')}${
+            result.envCheckSkipped === true
+              ? ' · envCheckSkipped=true（已显式 --skip-env-check 跳过回滚前环境变量检查）'
+              : ''
+          }`,
         );
       } else {
         const errors = Array.isArray(result.errors) ? result.errors.filter(Boolean) : [];
@@ -476,16 +489,25 @@ async function main() {
           failedCommand: result.failedCommand || null,
           exitCode: result.exitCode ?? null,
           errors,
+          ...(Array.isArray(result.missingEnvKeys) && result.missingEnvKeys.length > 0
+            ? { missingEnvKeys: [...result.missingEnvKeys] }
+            : {}),
+          envCheckSkipped: result.envCheckSkipped === true,
           reportPath: result.reportPath || null,
           at: new Date().toISOString(),
-          hint: '回滚失败；查看 deploy-report.md 修复后重新运行 super-orch --rollback',
+          hint:
+            result.failedStage === 'preflight_env'
+              ? '回滚前必需环境变量键缺失；补齐本地私密 env 后重试，或显式传 --skip-env-check 临时跳过（会在报告与输出中标注）'
+              : '回滚失败；查看 deploy-report.md 修复后重新运行 super-orch --rollback',
         };
         savedState.deploySummary = {
           status: 'failed',
           phase: 'rollback',
           target: savedState.deployTarget,
           commit: savedState.deployCommit,
+          failedStage: result.failedStage || 'rollback',
           error: errors[0] || 'rollback failed',
+          envCheckSkipped: result.envCheckSkipped === true,
           at: new Date().toISOString(),
         };
         recordStepResult(savedState, 'deploy', {
@@ -496,11 +518,16 @@ async function main() {
           commit: savedState.deployCommit,
           failedStage: result.failedStage || 'rollback',
           exitCode: result.exitCode ?? null,
+          envCheckSkipped: result.envCheckSkipped === true,
           reportPath: result.reportPath || null,
         });
         saveState(cwd, savedState);
         refreshRollbackArtifacts();
-        const message = `❌ 回滚失败：${errors[0] || 'rollback command failed'} · 查看 ${result.reportPath || getRuntimeRelPath(cwd, 'deploy-report.md')}，修复后重新运行 super-orch --rollback`;
+        const message = `❌ 回滚失败：${errors[0] || 'rollback command failed'} · 查看 ${result.reportPath || getRuntimeRelPath(cwd, 'deploy-report.md')}${
+          result.failedStage === 'preflight_env'
+            ? ' · 补齐缺失的环境变量键，或显式传 --skip-env-check 跳过环境检查'
+            : '，修复后重新运行 super-orch --rollback'
+        }`;
         try {
           if (typeof logger.err === 'function') logger.err(message);
         } catch {

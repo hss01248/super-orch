@@ -15,6 +15,11 @@ import {
   isExcludedSecretValue,
   parseRequiredHumanInputs,
 } from '../live-verify.mjs';
+import {
+  composeDeployPlanFromAssets,
+  getDeployDirAbs,
+  getPlanMetadataProfile,
+} from './assets.mjs';
 
 const DEPLOY_PLACEHOLDER_RE = /\[(?:TODO|TBD|OPEN|UNRESOLVED|PENDING)\]/i;
 const DEPLOY_NONE_RE = /^(?:none|n\/a|skip|无)$/i;
@@ -495,6 +500,7 @@ export function inspectDeployPlan(cwd, planText, config = null, options = {}) {
     index,
     metadata: {
       environment: 'unspecified',
+      profile: null,
       gate: null,
       requireCleanTree: null,
       branchConstraint: null,
@@ -520,19 +526,65 @@ export function inspectDeployPlan(cwd, planText, config = null, options = {}) {
   };
 
   if (!planFileAbs) {
-    return { ...baseResult, errors: [...new Set(errors)] };
+    if (typeof options?.planTextOverride === 'string') {
+      const fallbackRel = options.planFileRel || options.planFilePath || DEFAULT_DEPLOY_PLAN_FILE;
+      const checked = validateDeployPlanRelPath(resolvedCwd, fallbackRel);
+      if (checked.valid) {
+        planFileRel = checked.relPath;
+        planFileAbs = checked.absPath;
+      }
+    }
   }
-  if (!fs.existsSync(planFileAbs)) {
+  if (!planFileAbs) {
+    return { ...baseResult, planFileRel, planFileAbs, errors: [...new Set(errors)] };
+  }
+  const hasTextOverride = typeof options?.planTextOverride === 'string';
+  if (!hasTextOverride && !fs.existsSync(planFileAbs)) {
     errors.push(`Deploy plan file not found: ${planFileRel}`);
-    return { ...baseResult, errors: [...new Set(errors)] };
+    return { ...baseResult, planFileRel, planFileAbs, errors: [...new Set(errors)] };
   }
   let text = '';
-  try {
-    text = fs.readFileSync(planFileAbs, 'utf8').replace(/^\uFEFF/, '');
-  } catch (err) {
-    errors.push(`Unable to read deploy plan file ${planFileRel}: ${err?.message || err}`);
-    return { ...baseResult, errors: [...new Set(errors)] };
+  if (hasTextOverride) {
+    text = String(options.planTextOverride ?? '').replace(/^\uFEFF/, '');
+  } else {
+    try {
+      text = fs.readFileSync(planFileAbs, 'utf8').replace(/^\uFEFF/, '');
+    } catch (err) {
+      errors.push(`Unable to read deploy plan file ${planFileRel}: ${err?.message || err}`);
+      return { ...baseResult, planFileRel, planFileAbs, errors: [...new Set(errors)] };
+    }
   }
+
+  const rawProfile = getPlanMetadataProfile(text);
+  const renderOptions = {
+    commit: options?.commit ?? null,
+    branch: options?.branch ?? null,
+    releaseId: options?.releaseId ?? null,
+    stateRunId: options?.stateRunId ?? null,
+    now: options?.now instanceof Date ? options.now : new Date(),
+  };
+  if (rawProfile && options?.skipProfileCompose !== true) {
+    const deployDirAbs = getDeployDirAbs(resolvedCwd);
+    if (!fs.existsSync(deployDirAbs) || !fs.statSync(deployDirAbs).isDirectory()) {
+      errors.push(
+        `Deploy plan references Profile "${rawProfile}" but project deploy assets are missing at .super-orch/deploy/`,
+      );
+    } else {
+      const composeErrors = [];
+      const composed = composeDeployPlanFromAssets({
+        cwd: resolvedCwd,
+        envName: options?.envName || null,
+        profile: rawProfile,
+        taskPlanText: text,
+        ...renderOptions,
+        errors: composeErrors,
+      });
+      if (composed.errors.length > 0) errors.push(...composed.errors);
+      if (composed.text) text = composed.text;
+    }
+  }
+  // Phase-1 compatibility: plans that do not declare `Profile:` are never treated as
+  // project templates and keep their original (non-interpolated) inspection semantics.
 
   const parsed = splitMarkdownH2(text);
   const preambleFields = parseKeyValueFields(
@@ -540,6 +592,7 @@ export function inspectDeployPlan(cwd, planText, config = null, options = {}) {
   );
   const fieldAliases = {
     environment: ['environment', '环境'],
+    profile: ['profile', '环境模板', '模板'],
     gate: ['gate', '门控'],
     requirecleantree: ['requirecleantree'],
     branchconstraint: ['branchconstraint', '分支约束'],
@@ -555,6 +608,7 @@ export function inspectDeployPlan(cwd, planText, config = null, options = {}) {
   };
 
   let environment = fieldValue('environment') || 'unspecified';
+  const profile = fieldValue('profile') || rawProfile || null;
   let gateRaw = null;
   if (fieldValue('gate') !== null) {
     const lowered = fieldValue('gate').toLowerCase();
@@ -697,6 +751,7 @@ export function inspectDeployPlan(cwd, planText, config = null, options = {}) {
 
   const metadata = {
     environment,
+    profile,
     gate: gateRaw,
     requireCleanTree: requireCleanTreeRaw,
     branchConstraint,

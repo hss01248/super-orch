@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  getLocalDeployExcludePaths,
   getLocalLiveExcludePaths,
   getRuntimeDir,
   getRuntimeExcludePaths,
@@ -111,7 +112,7 @@ export function mergeDirTreeBestEffort(src, dest) {
 export function rollbackWorkingTreeTo(cwd, targetRef, { extraExcludes = [] } = {}) {
   if (!isGitRepo(cwd) || !targetRef) return false;
   const excludes = normalizeExtraExcludePaths(extraExcludes);
-  for (const localEx of getLocalLiveExcludePaths(cwd)) {
+  for (const localEx of [...getLocalLiveExcludePaths(cwd), ...getLocalDeployExcludePaths(cwd)]) {
     if (!excludes.includes(localEx)) excludes.push(localEx);
   }
   const preserved = [];

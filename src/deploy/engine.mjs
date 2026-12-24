@@ -8,6 +8,7 @@ import { createGitGuard } from '../git-guard.mjs';
 import {
   inspectDeployPlan,
   inspectDeployPlanIndex,
+  validateDeployPlanRelPath,
 } from './plan.mjs';
 import {
   getCurrentGitBranch,
@@ -58,10 +59,55 @@ function readPlanText(cwd) {
   }
 }
 
-function resolveEnginePlan(cwd, config, planPath) {
+function resolveEnginePlan(
+  cwd,
+  config,
+  planPath,
+  {
+    planTextOverride = null,
+    planFileRelOverride = null,
+    skipPlanIndexCheck = false,
+  } = {},
+) {
   const planText = readPlanText(cwd);
   const index = inspectDeployPlanIndex(planText, { cwd, config });
+  const hasTextOverride = typeof planTextOverride === 'string';
+  const hasFileOverride =
+    typeof planFileRelOverride === 'string' && planFileRelOverride.trim().length > 0;
+  const planIndexText = hasTextOverride || skipPlanIndexCheck ? '' : planText;
+  if (hasTextOverride) {
+    const options = { planTextOverride, skipProfileCompose: true };
+    if (hasFileOverride) {
+      const checked = validateDeployPlanRelPath(cwd, planFileRelOverride.trim());
+      options.planFilePath = checked.valid ? checked.relPath : planFileRelOverride.trim();
+    } else if (typeof planPath === 'string' && planPath.trim()) {
+      options.planFilePath = planPath.trim();
+    } else if (index.planFileRel) {
+      options.planFilePath = index.planFileRel;
+    }
+    const info = inspectDeployPlan(cwd, planIndexText, config, options);
+    return {
+      planText,
+      index,
+      info,
+      explicitDeployPlanPath: true,
+      skipPlanIndexCheck: true,
+    };
+  }
   let overrideOptions = {};
+  if (hasFileOverride) {
+    const checked = validateDeployPlanRelPath(cwd, planFileRelOverride.trim());
+    const rel = checked.valid ? checked.relPath : planFileRelOverride.trim();
+    overrideOptions = { planFileRel: rel };
+    const info = inspectDeployPlan(cwd, planIndexText, config, overrideOptions);
+    return {
+      planText,
+      index,
+      info,
+      explicitDeployPlanPath: true,
+      skipPlanIndexCheck: Boolean(skipPlanIndexCheck),
+    };
+  }
   if (typeof planPath === 'string' && planPath.trim()) {
     const trimmed = planPath.trim();
     const resolvedAbs = path.resolve(cwd, trimmed);
@@ -78,8 +124,14 @@ function resolveEnginePlan(cwd, config, planPath) {
         // keep runtime plan text
       }
       const planIndex = inspectDeployPlanIndex(planDocText, { cwd, config });
-      const info = inspectDeployPlan(cwd, planDocText, config);
-      return { planText: planDocText, index: planIndex, info, explicitDeployPlanPath: false };
+      const info = inspectDeployPlan(cwd, skipPlanIndexCheck ? '' : planDocText, config);
+      return {
+        planText: planDocText,
+        index: planIndex,
+        info,
+        explicitDeployPlanPath: false,
+        skipPlanIndexCheck: Boolean(skipPlanIndexCheck),
+      };
     }
     let relOverride = trimmed;
     if (path.isAbsolute(trimmed)) {
@@ -90,12 +142,13 @@ function resolveEnginePlan(cwd, config, planPath) {
     }
     overrideOptions = { planFilePath: relOverride };
   }
-  const info = inspectDeployPlan(cwd, planText, config, overrideOptions);
+  const info = inspectDeployPlan(cwd, planIndexText, config, overrideOptions);
   return {
     planText,
     index,
     info,
     explicitDeployPlanPath: Boolean(overrideOptions.planFilePath),
+    skipPlanIndexCheck: Boolean(skipPlanIndexCheck),
   };
 }
 
@@ -142,6 +195,7 @@ function makeFailureResult({
   diagnose = null,
   previewPath = null,
   redactValues = [],
+  approvalFingerprint = null,
 }) {
   return {
     ok: false,
@@ -166,6 +220,7 @@ function makeFailureResult({
     diagnose,
     previewPath,
     reportPath: null,
+    approvalFingerprint: approvalFingerprint || null,
     redactValues: Array.isArray(redactValues) ? redactValues : [],
   };
 }
@@ -228,7 +283,7 @@ function normalizeAiCheckOutput(raw, redactValues = []) {
   return { ok: false, summary: 'AI Check returned no result', issues: [], explicit: false };
 }
 
-function computeDeployApprovalFingerprint({ commit, target, gate, planInfo }) {
+export function computeDeployApprovalFingerprint({ commit, target, gate, planInfo }) {
   const payload = {
     commit: commit || null,
     target: target || null,
@@ -293,18 +348,34 @@ function normalizeDiagnoseOutput(raw, redactValues = []) {
   return { summary: redactSecretValues(String(raw), redactValues), rootCause: '', suggestion: '', issues: [] };
 }
 
-function buildWriteData({ cwd, planInfo, result, commit, branch, target, now, planFileRel, mode, redactValues }) {
-  const reportPath = writeDeployReport(cwd, {
-    planInfo,
-    result,
-    commit,
-    branch,
-    target,
-    now,
-    planFileRel,
-    mode,
-    redactValues,
-  });
+function buildWriteData({
+  cwd,
+  planInfo,
+  result,
+  commit,
+  branch,
+  target,
+  now,
+  planFileRel,
+  mode,
+  redactValues,
+  runtimeOutDir = null,
+}) {
+  const reportPath = writeDeployReport(
+    cwd,
+    {
+      planInfo,
+      result,
+      commit,
+      branch,
+      target,
+      now,
+      planFileRel,
+      mode,
+      redactValues,
+    },
+    runtimeOutDir ? { outDir: runtimeOutDir } : {},
+  );
   return reportPath;
 }
 
@@ -350,6 +421,11 @@ async function maybeDiagnose({ cwd, planInfo, config, resultContext, onDiagnose,
 export async function runDeployEngine({
   cwd,
   planPath = null,
+  planTextOverride = null,
+  planFileRelOverride = null,
+  skipPlanIndexCheck = false,
+  envName = null,
+  runtimeOutDir = null,
   config = null,
   extraEnv = null,
   redactValues = [],
@@ -367,21 +443,34 @@ export async function runDeployEngine({
   const git = gitInput || createGitGuard();
   const resolvedNow = normalizeNow(now);
   const inputRedactValues = Array.isArray(redactValues) ? [...redactValues] : [];
-  const { index, info, explicitDeployPlanPath } = resolveEnginePlan(resolvedCwd, config, planPath);
+  const {
+    index,
+    info,
+    explicitDeployPlanPath,
+    skipPlanIndexCheck: resolvedSkipIndexCheck,
+  } = resolveEnginePlan(resolvedCwd, config, planPath, {
+    planTextOverride,
+    planFileRelOverride,
+    skipPlanIndexCheck,
+  });
   const planFileRel = info?.planFileRel || index?.planFileRel || null;
   const baseTarget = info?.metadata?.environment || 'unspecified';
 
   const recordPreview = (commit, branch, redact = redactValues) => {
     try {
-      return writeDeployPreview(resolvedCwd, {
-        planInfo: info,
-        commit,
-        branch,
-        target: baseTarget,
-        now: resolvedNow,
-        planFileRel,
-        redactValues: Array.isArray(redact) ? redact : [],
-      });
+      return writeDeployPreview(
+        resolvedCwd,
+        {
+          planInfo: info,
+          commit,
+          branch,
+          target: baseTarget,
+          now: resolvedNow,
+          planFileRel,
+          redactValues: Array.isArray(redact) ? redact : [],
+        },
+        runtimeOutDir ? { outDir: runtimeOutDir } : {},
+      );
     } catch (err) {
       if (logger && typeof logger.warn === 'function') {
         logger.warn(`[deploy] Failed to write deploy-preview.md: ${err?.message || err}`);
@@ -401,18 +490,22 @@ export async function runDeployEngine({
       planFileRel,
       mode,
       redactValues: redact,
+      runtimeOutDir,
     });
     result.reportPath = reportPath;
     return reportPath;
   };
 
-  const planGateBlocked = explicitDeployPlanPath
+  const skipIndexGate = Boolean(resolvedSkipIndexCheck);
+  const planGateBlocked = skipIndexGate
     ? !info.exists
-    : !isActivePlan(index, info) || !index.enabled || !info.exists;
+    : explicitDeployPlanPath
+      ? !info.exists
+      : !isActivePlan(index, info) || !index.enabled || !info.exists;
   if (planGateBlocked) {
     const errors = [
       ...(explicitDeployPlanPath ? [] : index?.errors || []),
-      ...(!explicitDeployPlanPath && !index?.enabled
+      ...(!explicitDeployPlanPath && !index?.enabled && !skipIndexGate
         ? ['plan.md ## Deploy Plan is missing or not enabled (Enabled: true required)']
         : []),
       ...(info.exists ? [] : [`Deploy plan file not found: ${planFileRel || '.super-orch/runtime/deploy-plan.md'}`]),
@@ -469,6 +562,7 @@ export async function runDeployEngine({
     planInfo: info,
     config,
     git,
+    envName,
     processEnv: {
       ...(processEnv || process.env || {}),
       ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}),
@@ -478,6 +572,12 @@ export async function runDeployEngine({
   const commit = preflight.deployCommit || null;
   const branch = preflight.branch || null;
   const mergedRedact = [...new Set([...(Array.isArray(redactValues) ? redactValues : []), ...(preflight.redactValues || [])])];
+  const approvalFingerprint = computeDeployApprovalFingerprint({
+    commit,
+    target: baseTarget,
+    gate: info.effectiveGate,
+    planInfo: info,
+  });
   const mergedEnv = {
     ...(preflight.extraEnv || {}),
     ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}),
@@ -492,6 +592,7 @@ export async function runDeployEngine({
       commit,
       branch,
       target: baseTarget,
+      approvalFingerprint,
       redactValues: mergedRedact,
     });
     failed.missingEnvKeys = [...(preflight.missingEnvKeys || [])];
@@ -504,12 +605,6 @@ export async function runDeployEngine({
   }
 
   const previewPath = recordPreview(commit, branch, mergedRedact);
-  const approvalFingerprint = computeDeployApprovalFingerprint({
-    commit,
-    target: baseTarget,
-    gate: info.effectiveGate,
-    planInfo: info,
-  });
   const approvalValid =
     approved === true &&
     Boolean(approvedFingerprint) &&
@@ -572,6 +667,7 @@ export async function runDeployEngine({
       timedOut: Boolean(deployRun.failedRes?.timedOut),
       deploySteps: deployRun.results,
       previewPath,
+      approvalFingerprint,
       redactValues: mergedRedact,
     });
     try {
@@ -621,6 +717,7 @@ export async function runDeployEngine({
       deploySteps: deployRun.results,
       healthSteps: healthRun.results,
       previewPath,
+      approvalFingerprint,
       redactValues: mergedRedact,
     });
     try {
@@ -687,6 +784,7 @@ export async function runDeployEngine({
                 issues: [redactSecretValues(err?.message || String(err), mergedRedact)],
               },
               previewPath,
+              approvalFingerprint,
               redactValues: mergedRedact,
             });
             recordReport(failed, { commit, branch, redact: mergedRedact });
@@ -720,6 +818,7 @@ export async function runDeployEngine({
             healthSteps: healthRun.results,
             aiCheckResult,
             previewPath,
+            approvalFingerprint,
             redactValues: mergedRedact,
           });
           try {
@@ -766,6 +865,7 @@ export async function runDeployEngine({
     diagnose: null,
     previewPath,
     reportPath: null,
+    approvalFingerprint,
     redactValues: mergedRedact,
   };
   recordReport(passed, { commit, branch, redact: mergedRedact });
@@ -784,6 +884,12 @@ export async function runDeployEngine({
 export async function runDeployRollback({
   cwd,
   planPath = null,
+  planTextOverride = null,
+  planFileRelOverride = null,
+  skipPlanIndexCheck = false,
+  envName = null,
+  runtimeOutDir = null,
+  skipEnvCheck = false,
   explicitDeployPlanPath = false,
   config = null,
   extraEnv = null,
@@ -797,10 +903,23 @@ export async function runDeployRollback({
   const resolvedCwd = path.resolve(cwd || process.cwd());
   const git = gitInput || createGitGuard();
   const resolvedNow = normalizeNow(now);
-  const { index, info } = resolveEnginePlan(resolvedCwd, config, planPath);
+  const resolvedPlan = resolveEnginePlan(resolvedCwd, config, planPath, {
+    planTextOverride,
+    planFileRelOverride,
+    skipPlanIndexCheck,
+  });
+  const { index, info } = resolvedPlan;
   const planFileRel = info?.planFileRel || index?.planFileRel || null;
   const baseTarget = info?.metadata?.environment || 'unspecified';
-  const isStandaloneRollback = Boolean(planPath || explicitDeployPlanPath || config?.deployPlanFileExplicit);
+  const isStandaloneRollback = Boolean(
+    planPath ||
+      explicitDeployPlanPath ||
+      resolvedPlan.explicitDeployPlanPath ||
+      planTextOverride ||
+      planFileRelOverride ||
+      skipPlanIndexCheck ||
+      config?.deployPlanFileExplicit,
+  );
 
   const errors = [];
   if (!info.exists) {
@@ -823,6 +942,26 @@ export async function runDeployRollback({
   }
 
   const redactBase = Array.isArray(redactValues) ? [...redactValues] : [];
+  const writeRollbackReport = (result, { commit = null, branch = null, redact = redactBase } = {}) => {
+    const reportPath = writeDeployReport(
+      resolvedCwd,
+      {
+        planInfo: planInfoForReport(info, { forceSafe: true }),
+        result,
+        commit,
+        branch,
+        target: baseTarget,
+        now: resolvedNow,
+        planFileRel,
+        mode: 'rollback',
+        redactValues: redact,
+      },
+      runtimeOutDir ? { outDir: runtimeOutDir } : {},
+    );
+    result.reportPath = reportPath;
+    return reportPath;
+  };
+
   if (errors.length > 0) {
     const failed = makeFailureResult({
       status: 'failed',
@@ -832,22 +971,14 @@ export async function runDeployRollback({
     });
     failed.rollbackSteps = [];
     failed.rolledBack = false;
+    failed.envCheckSkipped = false;
     failed.redactValues = [...redactBase];
-    failed.reportPath = writeDeployReport(resolvedCwd, {
-      planInfo: planInfoForReport(info, { forceSafe: true }),
-      result: failed,
-      commit: null,
-      branch: null,
-      target: baseTarget,
-      now: resolvedNow,
-      planFileRel,
-      mode: 'rollback',
-      redactValues: redactBase,
-    });
+    writeRollbackReport(failed, { redact: redactBase });
     return failed;
   }
 
   const envCtx = resolveDeployCommandEnv(resolvedCwd, info, config, {
+    envName,
     processEnv: {
       ...(processEnv || process.env || {}),
       ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}),
@@ -855,29 +986,33 @@ export async function runDeployRollback({
     mainRepoRoot,
   });
   const mergedRedact = [...new Set([...redactBase, ...(envCtx.redactValues || [])])];
-  if (Array.isArray(envCtx.missingEnvKeys) && envCtx.missingEnvKeys.length > 0) {
+  const missingEnvKeys = Array.isArray(envCtx.missingEnvKeys) ? [...envCtx.missingEnvKeys] : [];
+  if (missingEnvKeys.length > 0 && skipEnvCheck !== true) {
     const failed = makeFailureResult({
       status: 'failed',
-      errors: [`Rollback refused: missing required environment variable(s): ${envCtx.missingEnvKeys.join(', ')}`],
+      errors: [
+        `Rollback refused: missing required environment variable(s): ${missingEnvKeys.join(', ')} (fill .super-orch/runtime/live-inputs.local.env or .super-orch/deploy/local/<env>.local.env / profiles.local.env, or pass --skip-env-check to bypass deliberately; values are never logged)`,
+      ],
       planInfo: info,
       target: baseTarget,
+      failedStage: 'preflight_env',
     });
     failed.rollbackSteps = [];
     failed.rolledBack = false;
-    failed.missingEnvKeys = [...envCtx.missingEnvKeys];
+    failed.missingEnvKeys = missingEnvKeys;
+    failed.envCheckSkipped = false;
     failed.redactValues = [...mergedRedact];
-    failed.reportPath = writeDeployReport(resolvedCwd, {
-      planInfo: planInfoForReport(info, { forceSafe: true }),
-      result: failed,
-      commit: null,
-      branch: null,
-      target: baseTarget,
-      now: resolvedNow,
-      planFileRel,
-      mode: 'rollback',
-      redactValues: mergedRedact,
-    });
+    writeRollbackReport(failed, { redact: mergedRedact });
     return failed;
+  }
+  const envCheckSkipped = skipEnvCheck === true;
+  const envWarnings = [];
+  if (envCheckSkipped) {
+    envWarnings.push(
+      missingEnvKeys.length > 0
+        ? `Rollback env preflight skipped (--skip-env-check): missing required env key(s): ${missingEnvKeys.join(', ')}`
+        : 'Rollback env preflight skipped (--skip-env-check)',
+    );
   }
   const commit = getRollbackCommit(resolvedCwd, git);
   const branch = getCurrentGitBranch(resolvedCwd);
@@ -916,18 +1051,11 @@ export async function runDeployRollback({
       rollbackSteps: rollbackRun.results,
     });
     failed.rolledBack = false;
+    failed.envCheckSkipped = envCheckSkipped;
+    failed.missingEnvKeys = missingEnvKeys;
+    failed.warnings = envWarnings;
     failed.redactValues = [...mergedRedact];
-    failed.reportPath = writeDeployReport(resolvedCwd, {
-      planInfo: planInfoForReport(info),
-      result: failed,
-      commit,
-      branch,
-      target: baseTarget,
-      now: resolvedNow,
-      planFileRel,
-      mode: 'rollback',
-      redactValues: mergedRedact,
-    });
+    writeRollbackReport(failed, { commit, branch, redact: mergedRedact });
     return failed;
   }
 
@@ -938,6 +1066,7 @@ export async function runDeployRollback({
     blockedKind: null,
     needsHuman: false,
     errors: [],
+    warnings: envWarnings,
     gate: info.effectiveGate,
     commit,
     branch,
@@ -951,19 +1080,11 @@ export async function runDeployRollback({
     diagnose: null,
     previewPath: null,
     reportPath: null,
+    envCheckSkipped,
+    missingEnvKeys,
     redactValues: mergedRedact,
   };
-  passed.reportPath = writeDeployReport(resolvedCwd, {
-    planInfo: planInfoForReport(info),
-    result: passed,
-    commit,
-    branch,
-    target: baseTarget,
-    now: resolvedNow,
-    planFileRel,
-    mode: 'rollback',
-    redactValues: mergedRedact,
-  });
+  writeRollbackReport(passed, { commit, branch, redact: mergedRedact });
   if (logger && typeof logger.ok === 'function') {
     logger.ok(`[deploy] Rollback completed (commit ${commit ? commit.slice(0, 8) : 'n/a'})`);
   }

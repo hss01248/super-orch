@@ -5,6 +5,7 @@ import {
   getRuntimeRelPath,
   DEFAULT_DEPLOY_PLAN_FILE,
 } from './paths.mjs';
+import { isDeployPrivatePath } from './deploy/assets.mjs';
 import {
   inspectDeployPlanIndex,
   validateDeployPlanRelPath,
@@ -12,15 +13,18 @@ import {
 import { redactSecretValues } from './live-verify.mjs';
 
 export * from './deploy/plan.mjs';
+export * from './deploy/assets.mjs';
+export * from './deploy/env-layers.mjs';
 export * from './deploy/preflight.mjs';
 export * from './deploy/runner.mjs';
 export * from './deploy/engine.mjs';
+export * from './deploy/release.mjs';
 
 export const DEPLOY_SECTION_MARKER = '<!-- super-orch-deploy-section -->';
 export const DEPLOY_SECTION_END_MARKER = '<!-- /super-orch-deploy-section -->';
 
 const LOCAL_SENSITIVE_FILE_RE =
-  /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$|\.local\.(?:env|json)$|^profiles\.local\.env$|^paths\.local\.json$/i;
+  /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$|\.local\.(?:env|json)$|^profiles\.local\.env$|^paths\.local\.json$|(?:^|\/)\.super-orch\/deploy\/local(?:\/|$)|(?:^|\/)\.super-orch\/deploy\/profiles\/[^/]*\.local\.env$/i;
 
 export function deployStatusLabel(status) {
   switch (String(status || '').trim()) {
@@ -175,7 +179,7 @@ export function refreshDeployArchiveCopies(
   const copied = [];
   const copyIfExists = (srcAbs, destName) => {
     if (!destName || isSensitiveLocalName(destName)) return;
-    if (srcAbs && isSensitiveLocalName(path.basename(String(srcAbs)))) return;
+    if (srcAbs && (isSensitiveLocalName(path.basename(String(srcAbs))) || isDeployPrivatePath(srcAbs))) return;
     if (!srcAbs || !fs.existsSync(srcAbs) || !fs.statSync(srcAbs).isFile()) return;
     try {
       const dest = path.join(archiveAbs, destName);
