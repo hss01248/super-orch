@@ -456,6 +456,7 @@ export async function runStage7VerifyPhase(ctx, s7) {
                 ? deps.waitForHumanInput
                 : waitForHumanAction;
             let waitRes;
+            const waitStartedAt = Date.now();
             try {
               waitRes = await liveWaitFn({
                 humanAction: waitRecord.humanAction,
@@ -469,6 +470,11 @@ export async function runStage7VerifyPhase(ctx, s7) {
               });
             } catch {
               waitRes = { action: 'quit' };
+            }
+            if (waitUsesTty) {
+              const waitedSec = Math.max(0, (Date.now() - waitStartedAt) / 1000);
+              const priorWaitSec = Number(state.humanWaitSec);
+              state.humanWaitSec = (Number.isFinite(priorWaitSec) && priorWaitSec > 0 ? priorWaitSec : 0) + waitedSec;
             }
             const waitAction = waitRes?.action || 'non_tty';
             if (waitAction === 'non_tty' && waitCountIncremented) {

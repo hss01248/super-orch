@@ -7,10 +7,12 @@ import {
 } from '../../config.mjs';
 import {
   createInitialState,
+  generateRunId,
   loadState,
   rotateRunLog,
   saveState,
 } from '../../state.mjs';
+import { getWorkflowBuildInfo } from '../../introspect/paths.mjs';
 import {
   cleanStaleRunArtifacts,
 } from '../../archive.mjs';
@@ -85,6 +87,22 @@ export function initializePipelineState(ctx) {
     state.deltaCycle = Number.isFinite(Number(state.deltaCycle))
       ? Math.max(0, Math.trunc(Number(state.deltaCycle)))
       : 0;
+    const buildInfo = getWorkflowBuildInfo();
+    if (!state.runId || typeof state.runId !== 'string' || !state.runId.trim()) {
+      state.runId = generateRunId();
+    }
+    state.workflowVersion = state.workflowVersion || buildInfo.workflowVersion;
+    state.workflowCommit = state.workflowCommit || buildInfo.workflowCommit;
+    state.introspect = state.introspect && typeof state.introspect === 'object' ? state.introspect : null;
+    const priorHumanWait = Number(state.humanWaitSec);
+    state.humanWaitSec = Number.isFinite(priorHumanWait) && priorHumanWait > 0 ? priorHumanWait : 0;
+    if (state.pausedAt) {
+      const pausedMs = new Date(state.pausedAt).getTime();
+      if (Number.isFinite(pausedMs)) {
+        state.humanWaitSec += Math.max(0, (Date.now() - pausedMs) / 1000);
+      }
+    }
+    state.pausedAt = null;
     if (completedBtwWakeup) {
       completedBtwWakeupPending = true;
       logger.info(

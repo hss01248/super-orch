@@ -24,6 +24,12 @@ export function normalizeCallRecord(call, index) {
     stage: call.stage || call.step || 'unknown',
     runner,
     model: call.model || (kind === 'verify' ? 'local-verify' : 'unknown'),
+    effort: call.effort != null && String(call.effort).trim() ? String(call.effort).trim() : null,
+    sessionReused: Boolean(call.sessionReused),
+    errorCategory:
+      call.errorCategory != null && String(call.errorCategory).trim()
+        ? String(call.errorCategory).trim()
+        : null,
     kind,
     attempt: Number(call.attempt || 0),
     durationSec: Math.max(0, Number(call.durationSec || 0)),
@@ -78,6 +84,12 @@ export function appendCall(state, call = {}) {
     stage: call.stage || call.step || 'unknown',
     runner: call.runner || 'unknown',
     model: call.model || (kind === 'verify' ? 'local-verify' : 'unknown'),
+    effort: call.effort != null && String(call.effort).trim() ? String(call.effort).trim() : null,
+    sessionReused: Boolean(call.sessionReused),
+    errorCategory:
+      call.errorCategory != null && String(call.errorCategory).trim()
+        ? String(call.errorCategory).trim()
+        : null,
     kind,
     attempt: Number(call.attempt || 0),
     durationSec: Math.max(0, Number(call.durationSec || 0)),

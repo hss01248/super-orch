@@ -36,6 +36,12 @@ import {
 import {
   writeSummaryFile,
 } from '../../pipeline/summary.mjs';
+import {
+  isIntrospectDisabled,
+  prepareLayer2SnapshotIfTriggered,
+  runLayer1Introspection,
+} from '../../introspect/terminal.mjs';
+import { renderIntrospectDigest } from '../../introspect/analyze.mjs';
 
 export async function runFinalize(ctx) {
   const {
@@ -103,6 +109,9 @@ export async function runFinalize(ctx) {
     }
 
     state.finishedAt = new Date().toISOString();
+    // Clear stale introspection summary before formal report/summary generation so
+    // report.md and docs/dev-reports never inherit a previous `## Workflow Introspection` section.
+    state.introspect = null;
     ensureRedactionValuesInitialized();
     let summaryPath = writeSummaryFile(cwd, state, {
       verifyInfo,
@@ -387,9 +396,28 @@ export async function runFinalize(ctx) {
     state.status = 'completed';
     state.currentStep = null;
     state.finishedAt = new Date().toISOString();
+    state.pausedAt = null;
     delete state.orcaAttentionTarget;
+
+    let introspection = null;
+    let layer2Snapshot = null;
+    if (!isIntrospectDisabled(config, state)) {
+      try {
+        ensureRedactionValuesInitialized();
+        introspection = runLayer1Introspection({
+          cwd,
+          state,
+          config,
+          redactValues: getCurrentRedactionValues(),
+        });
+        if (!introspection.introspectWrite?.ok) {
+          logger.warn(`[introspect] Failed to write introspect.json: ${introspection.introspectWrite?.error || 'unknown error'}`);
+        }
+      } catch (introspectErr) {
+        logger.warn(`[introspect] Layer 1 introspection failed (non-fatal): ${introspectErr.message}`);
+      }
+    }
     saveState(cwd, state);
-    ensureRedactionValuesInitialized();
     summaryPath = writeSummaryFile(cwd, state, {
       verifyInfo,
       gitStat,
@@ -397,14 +425,33 @@ export async function runFinalize(ctx) {
     });
 
     if (archiveDir) {
-      // Refresh summary.md and state.json inside the archive so archive pointers are self-consistent
+      // Refresh summary.md, state.json and introspect.json inside the archive so archive pointers are self-consistent
       try {
         const archiveAbsDir = path.isAbsolute(archiveDir) ? archiveDir : path.join(cwd, archiveDir);
         fs.mkdirSync(archiveAbsDir, { recursive: true });
         fs.copyFileSync(summaryPath, path.join(archiveAbsDir, 'summary.md'));
         fs.copyFileSync(getRuntimePath(cwd, 'state.json'), path.join(archiveAbsDir, 'state.json'));
+        const runtimeIntrospectPath = getRuntimePath(cwd, 'introspect.json');
+        if (fs.existsSync(runtimeIntrospectPath)) {
+          fs.copyFileSync(runtimeIntrospectPath, path.join(archiveAbsDir, 'introspect.json'));
+        }
       } catch (archiveErr) {
         logger.warn(`[finalize] Failed to refresh archive copies under ${archiveDir}: ${archiveErr.message}`);
+      }
+    }
+
+    if (introspection?.analysis) {
+      try {
+        layer2Snapshot = prepareLayer2SnapshotIfTriggered({
+          cwd,
+          state,
+          analysis: introspection.analysis,
+          config,
+          redactValues: getCurrentRedactionValues(),
+          archiveAbsPath: archiveDir ? path.resolve(cwd, archiveDir) : null,
+        });
+      } catch (snapshotErr) {
+        logger.warn(`[introspect] Failed to stage Layer 2 snapshot (non-fatal): ${snapshotErr.message}`);
       }
     }
 
@@ -452,6 +499,18 @@ export async function runFinalize(ctx) {
       if (typeof logger.block === 'function') logger.block(`\n${finalStatsBlock}`);
       else logger.info(finalStatsBlock);
     }
+    if (introspection?.analysis) {
+      try {
+        const digest = renderIntrospectDigest(introspection.analysis, {
+          jobId: layer2Snapshot?.jobId || null,
+          mode: config.introspect,
+        });
+        if (typeof logger.block === 'function') logger.block(`\n${digest}`);
+        else logger.info(digest);
+      } catch {
+        // digest rendering must never break completion
+      }
+    }
 
     return {
       restart: false,
@@ -461,6 +520,8 @@ export async function runFinalize(ctx) {
       reportPath: fs.existsSync(reportPath) ? reportPath : null,
       archiveDir,
       formalReportPath,
+      introspectJobDir: layer2Snapshot?.jobDir || null,
+      introspectJobId: layer2Snapshot?.jobId || null,
       },
     };
 }

@@ -41,6 +41,7 @@ import {
 
 import { buildSpawnCommand, parseArgs, printHelp } from '../src/cli/args.mjs';
 import { handleBtwCli } from '../src/cli/btw-cli.mjs';
+import { runIntrospectJob, spawnIntrospectWorker } from '../src/introspect/worker.mjs';
 import {
   DEFAULT_LIVE_CASES_FILE,
   getRuntimePath,
@@ -53,6 +54,11 @@ async function main() {
   const cwd = process.cwd();
   if (argv[0] === 'btw') {
     await handleBtwCli(argv.slice(1), cwd);
+    return;
+  }
+  if (argv[0] === 'retro') {
+    const { handleRetroCli } = await import('../src/cli/retro-cli.mjs');
+    await handleRetroCli(argv.slice(1), cwd);
     return;
   }
   const opts = parseArgs(argv);
@@ -331,6 +337,8 @@ async function main() {
     prdGate: opts.prdGate,
     slug: opts.slug,
     verbose: opts.verbose,
+    introspect: opts.introspect,
+    introspectSync: opts.introspectSync,
   };
   if (cliOverrides.verify !== undefined && cliOverrides.noVerify === undefined) {
     cliOverrides.noVerify = false;
@@ -404,6 +412,7 @@ async function main() {
       if (st && st.status === 'running') {
         const at = new Date().toISOString();
         st.status = 'paused';
+        st.pausedAt = at;
         st.error = {
           step: st.currentStep,
           message: `Interrupted by ${signal} — run \`super-orch --resume\` to continue.`,
@@ -458,6 +467,8 @@ async function main() {
     logger.warn(`Took over stale ${getRuntimeRelPath(cwd, 'run.lock')} from dead pid ${lock.stale.pid}.`);
   }
 
+  let pendingIntrospectJobDir = null;
+  let pendingIntrospectSync = false;
   try {
     // Interactive grill-me -> auto-handoff mode (when invoked as bare `super-orch`)
     let mode = 'from-plan';
@@ -501,7 +512,7 @@ async function main() {
       mode = 'from-plan';
     }
 
-    await runPipeline({
+    const pipelineResult = await runPipeline({
       cwd,
       config,
       mode,
@@ -517,12 +528,38 @@ async function main() {
         logger,
       },
     });
+    if (pipelineResult?.introspectJobDir) {
+      pendingIntrospectJobDir = pipelineResult.introspectJobDir;
+      pendingIntrospectSync = Boolean(config.introspectSync);
+    }
+  } catch (err) {
+    if (err?.introspectJobDir) {
+      pendingIntrospectJobDir = err.introspectJobDir;
+      pendingIntrospectSync = Boolean(err.introspectSync ?? config.introspectSync);
+    }
+    throw err;
   } finally {
     releaseLock();
     try {
       releaseAllActiveResourceLocks();
     } catch {
       // ignore lock cleanup failures
+    }
+    if (pendingIntrospectJobDir) {
+      // Layer 2 worker is launched strictly after run.lock and resource locks are released.
+      try {
+        if (pendingIntrospectSync) {
+          await runIntrospectJob(pendingIntrospectJobDir);
+        } else {
+          spawnIntrospectWorker(pendingIntrospectJobDir);
+        }
+      } catch (introspectErr) {
+        try {
+          logger.warn(`[introspect] Failed to launch Layer 2 worker (non-fatal): ${introspectErr?.message || introspectErr}`);
+        } catch {
+          // worker issues must never alter the main exit code
+        }
+      }
     }
   }
 }

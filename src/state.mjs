@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { pickSavedConfig } from './config.mjs';
+import { getWorkflowBuildInfo } from './introspect/paths.mjs';
 import {
   DEFAULT_LIVE_CASES_FILE,
   DEFAULT_LIVE_TESTS_DIR,
@@ -64,19 +66,33 @@ export function ensureGitInfoExclude(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DI
   }
 }
 
+export function generateRunId(now = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return `${stamp}-${suffix}`;
+}
+
 export function createInitialState(
   config,
   { task = '', mode = 'from-plan', baseCommit = null, startedDirty = false } = {},
 ) {
   const now = new Date().toISOString();
+  const buildInfo = getWorkflowBuildInfo();
   return {
     version: 1,
+    runId: generateRunId(),
+    workflowVersion: buildInfo.workflowVersion,
+    workflowCommit: buildInfo.workflowCommit,
     status: 'running',
     mode,
     task,
     startedAt: now,
     updatedAt: now,
     finishedAt: null,
+    pausedAt: null,
+    humanWaitSec: 0,
+    introspect: null,
     baseCommit,
     startedDirty,
     checkpoints: {

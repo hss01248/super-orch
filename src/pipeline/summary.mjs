@@ -4,6 +4,7 @@ import { getRuntimePath, getRuntimeRelPath } from '../paths.mjs';
 import { formatLocalTime } from '../state.mjs';
 import { redactSecretValues } from '../live-verify.mjs';
 import { computeRunStats, renderStatsMarkdown } from '../stats.mjs';
+import { renderIntrospectSummaryMarkdown } from '../introspect/analyze.mjs';
 
 
 export function formatSec(sec) {
@@ -262,6 +263,9 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
       ? [`- Fix Post-Live Response: \`${getRuntimeRelPath(cwd, 'fix-post-live-response.md')}\``]
       : []),
     `- Logs: \`${getRuntimeRelPath(cwd, 'run.log')}\``,
+    ...(state.introspect && typeof state.introspect === 'object'
+      ? ['', ...renderIntrospectSummaryMarkdown(state.introspect).split('\n')]
+      : []),
   ];
 
   const outPath = getRuntimePath(cwd, 'summary.md');

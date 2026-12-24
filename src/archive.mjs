@@ -32,6 +32,7 @@ const ARCHIVE_FILES = [
   'review-post-live.md',
   'fix-post-live-response.md',
   'state.json',
+  'introspect.json',
   'run.log',
 ];
 
@@ -172,6 +173,7 @@ export function cleanStaleRunArtifacts(cwd, { cleanPrd = false, preservePaths = 
     'live-fix-response.md',
     'fix-post-live-response.md',
     'final-stat.txt',
+    'introspect.json',
   ];
   for (const name of staleFiles) {
     // Never clean local human input files (for example .ai/live-inputs.local.env).
