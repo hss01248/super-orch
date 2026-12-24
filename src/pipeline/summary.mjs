@@ -66,6 +66,13 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
     '# Super-Orch Run Summary',
     '',
     `- **Status**: \`${state.status}\``,
+    ...(state.finalCommit
+      ? [`- **Final Commit**: \`${state.finalCommit}\` (local worktree branch; not merged)`]
+      : state.finalCommitError
+        ? [`- **Final Commit**: failed (${state.finalCommitError})`]
+        : state.config?.autoCommit === false
+          ? [`- **Final Commit**: skipped (\`autoCommit=false\`)`]
+          : []),
     `- **Started**: ${formatLocalTime(state.startedAt, { withOffset: true })}`,
     `- **Finished**: ${formatLocalTime(state.finishedAt || new Date(), { withOffset: true })}`,
     `- **Total Wall Time**: ${formatSec(stats.wallTimeSec)}`,

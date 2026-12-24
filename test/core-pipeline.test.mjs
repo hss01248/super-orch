@@ -694,8 +694,13 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
     assert.ok(fs.existsSync(path.join(dir, state.archiveDir, 'plan.md')));
     assert.ok(!fs.existsSync(path.join(dir, state.archiveDir, 'self.diff')), 'large diffs must not bloat archive');
 
-    // WIP checkpoint was soft-reset back to baseHead, preserving changes in workspace
-    assert.equal(git.getHeadCommit(dir), baseHead);
+    // WIP checkpoints were squashed to baseHead and finalized into a single local commit on the current branch.
+    assert.ok(state.finalCommit && state.finalCommit !== baseHead);
+    assert.equal(git.getHeadCommit(dir), state.finalCommit);
+    assert.equal(
+      execFileSync('git', ['rev-list', '--count', `${baseHead}..HEAD`], { cwd: dir, encoding: 'utf8' }).trim(),
+      '1',
+    );
     assert.ok(fs.readFileSync(path.join(dir, 'app.js'), 'utf8').includes('export const mul'));
 
     // Orca received visible sidebar displayName badges and final in-review + unread notification

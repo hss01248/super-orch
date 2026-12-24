@@ -5,6 +5,7 @@ export {
   hasWorkingChanges,
   getWorkingTreeFingerprint,
   createCheckpoint,
+  createFinalCommit,
   DEFAULT_NOISE_EXCLUDES,
 } from './git-guard/core.mjs';
 export {

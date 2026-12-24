@@ -180,6 +180,45 @@ export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
   return getHeadCommit(cwd);
 }
 
+/**
+ * Commit all final workspace changes on the current branch/worktree (without merging or pushing).
+ * Always excludes runtime dirs (`.super-orch/runtime`, `.ai`), local live-test dirs, and caller excludes.
+ */
+export function createFinalCommit(cwd, subject, { body = '', extraExcludes = [] } = {}) {
+  if (!isGitRepo(cwd)) {
+    return { committed: false, commit: null, skippedReason: 'not_git_repo', filesCount: 0 };
+  }
+  const excludes = normalizeExtraExcludePaths(extraExcludes);
+  git(cwd, ['add', '-A']);
+  const resetPaths = [
+    ...new Set([
+      ...getRuntimeExcludePaths(cwd),
+      ...getLocalLiveExcludePaths(cwd),
+      ...excludes.filter(
+        (rel) =>
+          rel !== '.ai' &&
+          !rel.startsWith('.ai/') &&
+          rel !== '.super-orch/runtime' &&
+          !rel.startsWith('.super-orch/runtime/'),
+      ),
+    ]),
+  ];
+  git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths], { allowFail: true });
+  const staged = git(cwd, ['diff', '--cached', '--name-only'], { allowFail: true });
+  const files = (staged || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (files.length === 0) {
+    return { committed: false, commit: getHeadCommit(cwd), skippedReason: 'no_changes', filesCount: 0 };
+  }
+  const args = ['commit', '--no-verify', '-m', String(subject || 'feat: complete super-orch task')];
+  const bodyText = String(body || '').trim();
+  if (bodyText) args.push('-m', bodyText);
+  git(cwd, args);
+  return { committed: true, commit: getHeadCommit(cwd), filesCount: files.length };
+}
+
 export const DEFAULT_LIVE_LOCAL_EXCLUDE = `${DEFAULT_LIVE_TESTS_DIR}/local`;
 export const LEGACY_LIVE_LOCAL_EXCLUDE = `${LEGACY_LIVE_TESTS_DIR}/local`;
 

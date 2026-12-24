@@ -24,6 +24,7 @@ export const DEFAULT_CONFIG = {
   maxTransientRetries: 2,
   retryBackoffMs: 5000,
   keepWip: false,
+  autoCommit: true,
   standalone: true,
   stepTimeoutMs: 45 * 60 * 1000,
   idleTimeoutMs: 5 * 60 * 1000,

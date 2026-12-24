@@ -8,6 +8,7 @@ import {
 import {
   DEFAULT_LIVE_LOCAL_EXCLUDE,
   createCheckpoint,
+  createFinalCommit,
   getHeadCommit,
   getStatusShort,
   getWorkingTreeFingerprint,
@@ -223,6 +224,7 @@ export function createGitGuard() {
     getWorkingTreeFingerprint,
     getChangedFiles,
     createCheckpoint,
+    createFinalCommit,
     writeDiffFile,
     writeDiffStatFile,
     softResetToBase,

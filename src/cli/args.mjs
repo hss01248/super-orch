@@ -73,6 +73,8 @@ export function parseArgs(argv) {
     else if (arg === '--stats') opts.stats = true;
     else if (arg === '--no-verify') opts.noVerify = true;
     else if (arg === '--keep-wip') opts.keepWip = true;
+    else if (arg === '--auto-commit') opts.autoCommit = true;
+    else if (arg === '--no-auto-commit') opts.autoCommit = false;
     else if (arg === '--strict-audit') opts.strictAudit = true;
     else if (arg === '--no-strict-audit') opts.strictAudit = false;
     else if (arg === '--force-audit-2') opts.forceAudit2 = true;
@@ -189,6 +191,8 @@ OPTIONS
   --step-timeout <seconds>        Hard max duration per model step in seconds (default: 2700)
   --idle-timeout <seconds>        Stall timeout with zero output in seconds (default: 300)
   --keep-wip                      Keep temporary super-orch-wip commits instead of soft-resetting
+  --auto-commit                   Commit final changes to the current worktree branch on completion (default: enabled)
+  --no-auto-commit                Leave final changes uncommitted in the working tree
   --max-audit-rounds <n>          Max Neo audit rounds, 1..3 (default: 3; round 3 only when blocking remains)
   --strict-audit                  Pause as needs_human if final audit still has blocking > 0 without re-audit
   --no-strict-audit               Explicitly disable --strict-audit (overrides saved/flow config)

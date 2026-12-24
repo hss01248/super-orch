@@ -46,6 +46,7 @@ export async function runFinalize(ctx) {
     drainBtwQueue,
     ensureRedactionValuesInitialized,
     ensureReviewMetrics,
+    getCasesExtraExcludes,
     getDiffExcludes,
     getLiveCasesProtectionEntries,
     getLiveCasesResolution,
@@ -81,7 +82,7 @@ export async function runFinalize(ctx) {
     }
 
     const verifyInfo = getVerifyInfo();
-    const gitStat = git.isGitRepo(cwd)
+    let gitStat = git.isGitRepo(cwd)
       ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
       : '';
     const finalStatPath = getRuntimePath(cwd, 'final-stat.txt');
@@ -384,6 +385,68 @@ export async function runFinalize(ctx) {
     });
     if (finalBtw.restart) return { restart: true };
 
+    const finalVerdict = state.finalAuditVerdict || state.audit2Verdict || state.audit1Verdict || 'DONE';
+    if (config.autoCommit === false) {
+      if (!isDone('commit')) {
+        recordStepResult(state, 'commit', { skipped: true, reason: 'disabled' });
+      }
+    } else if (!isDone('commit') && git.isGitRepo(cwd) && typeof git.createFinalCommit === 'function') {
+      state.currentStep = 'commit';
+      saveState(cwd, state);
+      const subject = `feat(${slug}): complete super-orch task`;
+      const bodyLines = [];
+      if (state.publishedPrd?.displayPath) bodyLines.push(`PRD: ${state.publishedPrd.displayPath}`);
+      if (formalReportPath) bodyLines.push(`Report: ${formalReportPath}`);
+      if (finalVerdict) bodyLines.push(`Audit: ${finalVerdict}`);
+      if (state.liveVerifyStatus) bodyLines.push(`Live Verify: ${state.liveVerifyStatus}`);
+      const coreAdds = Array.isArray(state.livePromoteSummary?.coreAdditions)
+        ? state.livePromoteSummary.coreAdditions.map((c) => c.promotedId || c.id).filter(Boolean)
+        : [];
+      if (coreAdds.length > 0) {
+        bodyLines.push(`Core test additions (review): ${coreAdds.join(', ')}`);
+      }
+      try {
+        const commitExcludes =
+          typeof getCasesExtraExcludes === 'function'
+            ? getCasesExtraExcludes(getPlanText())
+            : getLocalLiveExcludes();
+        const commitRes = git.createFinalCommit(cwd, subject, {
+          body: bodyLines.join('\n'),
+          extraExcludes: commitExcludes,
+        });
+        if (commitRes.committed) {
+          state.finalCommit = commitRes.commit;
+          delete state.finalCommitError;
+          recordStepResult(state, 'commit', {
+            commit: commitRes.commit,
+            filesCount: commitRes.filesCount,
+            subject,
+          });
+          logger.ok(
+            `Committed final changes to current worktree: ${String(commitRes.commit || '').slice(0, 8)} (${commitRes.filesCount} file(s))`,
+          );
+        } else {
+          state.finalCommit = null;
+          delete state.finalCommitError;
+          recordStepResult(state, 'commit', {
+            skipped: true,
+            reason: commitRes.skippedReason || 'no_changes',
+          });
+        }
+        gitStat = git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() });
+      } catch (commitErr) {
+        state.finalCommit = null;
+        state.finalCommitError = commitErr?.message || String(commitErr);
+        recordStepResult(state, 'commit', {
+          skipped: true,
+          reason: 'error',
+          error: state.finalCommitError,
+        });
+        logger.warn(`[finalize] Failed to auto-commit final changes: ${state.finalCommitError}`);
+      }
+      saveState(cwd, state);
+    }
+
     state.status = 'completed';
     state.currentStep = null;
     state.finishedAt = new Date().toISOString();
@@ -408,7 +471,6 @@ export async function runFinalize(ctx) {
       }
     }
 
-    const finalVerdict = state.finalAuditVerdict || state.audit2Verdict || state.audit1Verdict || 'DONE';
     const unresolvedReview = state.reviewUnresolvedWarning;
     const unresolvedRound = unresolvedReview?.stage?.replace('audit_', '') || '2';
     const unresolvedHasBlocking = Number(unresolvedReview?.blockingCount || 0) > 0;
@@ -426,7 +488,9 @@ export async function runFinalize(ctx) {
             : `✅ Super-Orch 完成 (${finalVerdict}, 无 blocking；recommended 已修未复审) · 请查看 .super-orch/runtime/review-${unresolvedRound}.md 与 .super-orch/runtime/report.md`
         : formalReportPath
           ? `✅ Super-Orch 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
-          : `✅ Super-Orch 完成 (${finalVerdict}) · 请查收 .super-orch/runtime/report.md 与 git diff`) + steeringCommentSuffix;
+          : `✅ Super-Orch 完成 (${finalVerdict}) · 请查收 .super-orch/runtime/report.md 与 git diff`) +
+      (state.finalCommit ? ` · 已提交 ${String(state.finalCommit).slice(0, 8)}` : '') +
+      steeringCommentSuffix;
     syncOrcaBadge({
       icon: doneIcon,
       comment: doneComment,

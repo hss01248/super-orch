@@ -1423,12 +1423,13 @@ test('pipeline: Stage 7 PASS auto-promotes assets, writes summary/report context
     const reportText = fs.readFileSync(reportPath, 'utf8');
     assert.match(reportText, /测试资产|\| ?模型|Live/);
 
-    // Changes remain in the working tree (not committed into HEAD/base history).
+    // Final auto-commit includes promoted assets on the current worktree branch (local only).
+    assert.ok(state.finalCommit);
     const committed = execFileSync('git', ['show', '--name-only', '--format=', 'HEAD'], {
       cwd: dir,
       encoding: 'utf8',
     });
-    assert.ok(!committed.includes('.live-tests/suites/core-flows.md'));
+    assert.ok(committed.includes('.live-tests/suites/core-flows.md'));
     assert.equal(fs.existsSync(corePath), true);
     assert.ok(fs.existsSync(path.join(dir, '.live-tests', 'fixtures', 'manifest.json')));
   } finally {

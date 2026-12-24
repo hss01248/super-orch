@@ -19,6 +19,8 @@ import {
 import { localizePromptPaths } from '../src/pipeline/runtime/runners-bridge.mjs';
 import { resolveEffectiveLiveVerifyTimeoutMs } from '../src/pipeline/stages/stage7-live-verify.mjs';
 import { classifyDiffFileTier } from '../src/git-guard/diff.mjs';
+import { createFinalCommit } from '../src/git-guard.mjs';
+import { execFileSync } from 'node:child_process';
 import { findMissingScopePaths } from '../src/pipeline/plan-preflight.mjs';
 import { inspectLiveVerificationPlan } from '../src/live-verify/plan-inspect.mjs';
 import { renderStatsMarkdown } from '../src/stats/render.mjs';
@@ -396,6 +398,46 @@ test('P2 polish: diff tier demotes generated files, log formatter drops duplicat
       liveInfo.scopeNotes.some((n) => /suggests desktop changes/.test(n)),
       false,
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('finalize auto-commit: commits worktree changes locally excluding runtime/local dirs without empty commits', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'super-orch-final-commit-'));
+  try {
+    const gitExec = (args) =>
+      execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    gitExec(['init', '-b', 'feat-demo']);
+    gitExec(['config', 'user.email', 'test@example.com']);
+    gitExec(['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(dir, 'app.js'), 'console.log(1);\n', 'utf8');
+    gitExec(['add', '-A']);
+    gitExec(['commit', '-m', 'chore: base']);
+    const baseHead = gitExec(['rev-parse', 'HEAD']);
+
+    // Modify business file + write runtime & local files that must NEVER be committed
+    fs.writeFileSync(path.join(dir, 'app.js'), 'console.log(2);\n', 'utf8');
+    fs.mkdirSync(path.join(dir, '.super-orch', 'runtime'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.super-orch', 'runtime', 'state.json'), '{}', 'utf8');
+    fs.mkdirSync(path.join(dir, '.super-orch', 'live-tests', 'local'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.super-orch', 'live-tests', 'local', 'profiles.local.env'), 'SECRET=1', 'utf8');
+
+    const res = createFinalCommit(dir, 'feat(demo): complete super-orch task', {
+      body: 'Audit: APPROVE',
+    });
+    assert.equal(res.committed, true);
+    assert.equal(res.filesCount, 1);
+    assert.notEqual(res.commit, baseHead);
+    assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD']), 'feat-demo');
+    const committedFiles = gitExec(['show', '--pretty=', '--name-only', 'HEAD']);
+    assert.equal(committedFiles, 'app.js');
+
+    // Second run with no changes must skip cleanly (no empty commit)
+    const noop = createFinalCommit(dir, 'feat(demo): complete super-orch task');
+    assert.equal(noop.committed, false);
+    assert.equal(noop.skippedReason, 'no_changes');
+    assert.equal(noop.commit, res.commit);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
