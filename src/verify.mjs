@@ -274,10 +274,59 @@ export function rewritePosixAndForPowerShell(command) {
     .join('; ');
 }
 
+/**
+ * Classify a verify command into an execution domain group so independent surfaces
+ * (e.g. server, web, mobile) can run concurrently while intra-domain commands stay ordered.
+ * Commands that produce shared SDK/OpenAPI artifacts are placed in a leading serial batch.
+ */
+export function classifyVerifyCommandDomain(command) {
+  const src = String(command ?? '').trim();
+  if (!src) return { phase: 'main', group: 'default' };
+  if (/(?:sync:open-api|generate-open-api|@immich\/sdk|\bopen-api\b)/i.test(src)) {
+    return { phase: 'pre', group: 'sdk' };
+  }
+  const filterMatch = src.match(/\bpnpm\s+--filter\s+["']?([^\s"']+)["']?/i);
+  if (filterMatch) {
+    return { phase: 'main', group: `pkg:${filterMatch[1].toLowerCase()}` };
+  }
+  const dirMatch = src.match(/(?:^|;\s*)(?:Set-Location\s+(?:-Path\s+)?|cd\s+)["']?([^\s;"']+)["']?/i);
+  if (dirMatch) {
+    const top = dirMatch[1].replace(/\\/g, '/').replace(/^\.\//, '').split('/')[0].toLowerCase();
+    if (top && top !== '.' && top !== '..') {
+      return { phase: 'main', group: `dir:${top}` };
+    }
+  }
+  if (/\b(?:flutter|dart)\b/i.test(src)) {
+    return { phase: 'main', group: 'dir:mobile' };
+  }
+  if (/\bgradlew(?:\.bat)?\b/i.test(src)) {
+    return { phase: 'main', group: 'dir:android' };
+  }
+  return { phase: 'main', group: 'default' };
+}
+
+export function groupVerifyCommands(commands) {
+  const pre = [];
+  const mainGroups = new Map();
+  for (const cmd of Array.isArray(commands) ? commands : []) {
+    const { phase, group } = classifyVerifyCommandDomain(cmd);
+    if (phase === 'pre') {
+      pre.push(cmd);
+      continue;
+    }
+    if (!mainGroups.has(group)) mainGroups.set(group, []);
+    mainGroups.get(group).push(cmd);
+  }
+  return {
+    pre,
+    groups: [...mainGroups.entries()].map(([name, cmds]) => ({ name, commands: cmds })),
+  };
+}
+
 export async function runSingleCommand(
   cwd,
   command,
-  { timeoutMs = 5 * 60 * 1000, logger = null, closeGraceMs = 1500 } = {},
+  { timeoutMs = 5 * 60 * 1000, logger = null, closeGraceMs = 1500, quietSuccessLog = false } = {},
 ) {
   const isWin = process.platform === 'win32';
   const execCommand = isWin ? rewritePosixAndForPowerShell(command) : command;
@@ -353,7 +402,7 @@ export async function runSingleCommand(
     const append = (chunk) => {
       const s = chunk.toString('utf8');
       output += s;
-      if (logger) logger.raw(s);
+      if (logger && !quietSuccessLog) logger.raw(s);
     };
 
     child.stdout.on('data', append);
@@ -380,7 +429,11 @@ export async function runSingleCommand(
   });
 }
 
-export async function runVerifySuite(cwd, commands, { timeoutMs = 5 * 60 * 1000, logger = null } = {}) {
+export async function runVerifySuite(
+  cwd,
+  commands,
+  { timeoutMs = 5 * 60 * 1000, logger = null, parallel = true } = {},
+) {
   const errLogPath = getRuntimePath(cwd, 'verify-error.log');
   // Clear any stale failure log from an earlier stage/attempt so replan/verify-fix never read outdated errors.
   if (fs.existsSync(errLogPath)) {
@@ -394,29 +447,87 @@ export async function runVerifySuite(cwd, commands, { timeoutMs = 5 * 60 * 1000,
     return { ok: true, skipped: true, results: [] };
   }
 
-  const results = [];
-  for (const command of commands) {
-    if (logger) logger.info(`Verify: ${command}`);
-    const res = await runSingleCommand(cwd, command, { timeoutMs, logger });
-    results.push(res);
-    if (!res.ok) {
-      fs.mkdirSync(path.dirname(errLogPath), { recursive: true });
-      const truncated = res.output.length > 24_000 ? res.output.slice(-24_000) : res.output;
-      fs.writeFileSync(
-        errLogPath,
-        `# Failed Command\n${command}\n\n# Exit Code\n${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}\n\n# Output\n${truncated}\n`,
-        'utf8',
-      );
-      return {
-        ok: false,
-        skipped: false,
-        failedCommand: command,
-        exitCode: res.exitCode,
-        errorLogPath: errLogPath,
-        results,
-      };
+  const startedAll = Date.now();
+  const recordFailure = (command, res, results) => {
+    fs.mkdirSync(path.dirname(errLogPath), { recursive: true });
+    const truncated = res.output.length > 24_000 ? res.output.slice(-24_000) : res.output;
+    if (logger && truncated) {
+      logger.raw(`${truncated}\n`);
     }
+    fs.writeFileSync(
+      errLogPath,
+      `# Failed Command\n${command}\n\n# Exit Code\n${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}\n\n# Output\n${truncated}\n`,
+      'utf8',
+    );
+    return {
+      ok: false,
+      skipped: false,
+      failedCommand: command,
+      exitCode: res.exitCode,
+      errorLogPath: errLogPath,
+      durationSec: (Date.now() - startedAll) / 1000,
+      results,
+    };
+  };
+
+  const runGroup = async (cmds, label = null) => {
+    const groupResults = [];
+    for (const command of cmds) {
+      if (logger) logger.info(`Verify${label ? ` [${label}]` : ''}: ${command}`);
+      const res = await runSingleCommand(cwd, command, {
+        timeoutMs,
+        logger,
+        quietSuccessLog: true,
+      });
+      groupResults.push(res);
+      if (logger && res.ok) {
+        logger.info(`Verify ok${label ? ` [${label}]` : ''} (${res.durationSec.toFixed(1)}s): ${command}`);
+      }
+      if (!res.ok) {
+        return { ok: false, failedCommand: command, failedRes: res, results: groupResults };
+      }
+    }
+    return { ok: true, results: groupResults };
+  };
+
+  const { pre, groups } = groupVerifyCommands(commands);
+  const canParallel = parallel && groups.length >= 2 && !groups.some((g) => g.name === 'default');
+  const results = [];
+
+  if (!canParallel) {
+    const seq = await runGroup(commands);
+    results.push(...seq.results);
+    if (!seq.ok) return recordFailure(seq.failedCommand, seq.failedRes, results);
+    return { ok: true, skipped: false, durationSec: (Date.now() - startedAll) / 1000, results };
   }
 
-  return { ok: true, skipped: false, results };
+  // Run shared SDK/OpenAPI generators first, sequentially.
+  if (pre.length > 0) {
+    const preRun = await runGroup(pre, 'pre');
+    results.push(...preRun.results);
+    if (!preRun.ok) return recordFailure(preRun.failedCommand, preRun.failedRes, results);
+  }
+
+  if (logger) {
+    logger.info(
+      `[verify] Running ${groups.length} independent domain group(s) in parallel: ${groups.map((g) => g.name).join(', ')}`,
+    );
+  }
+  const groupOutcomes = await Promise.all(groups.map((g) => runGroup(g.commands, g.name)));
+  let firstFailure = null;
+  for (const outcome of groupOutcomes) {
+    results.push(...outcome.results);
+    if (!outcome.ok && !firstFailure) firstFailure = outcome;
+  }
+  if (firstFailure) {
+    return recordFailure(firstFailure.failedCommand, firstFailure.failedRes, results);
+  }
+
+  return {
+    ok: true,
+    skipped: false,
+    parallelGroups: groups.map((g) => g.name),
+    durationSec: (Date.now() - startedAll) / 1000,
+    results,
+  };
 }

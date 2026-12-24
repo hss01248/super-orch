@@ -74,6 +74,11 @@ export function buildUntrackedPatch(cwd, untrackedFiles) {
 
 export function classifyDiffFileTier(relPath) {
   const p = String(relPath || '').replace(/\\/g, '/');
+  // Lowest priority (tier 3): auto-generated SDK/OpenAPI/localization/SQL snapshot artifacts
+  if (/(^|\/)(open-api|openapi|generated|__generated__)\//i.test(p)) return 3;
+  if (/\.(g|gr|drift)\.dart$/i.test(p)) return 3;
+  if (/(^|\/)queries\/[^/]+\.sql$/i.test(p)) return 3;
+  if (/(^|\/)i18n\/[^/]+\.json$/i.test(p)) return 3;
   if (/(^|\/)(docs|fixtures|mocks|__snapshots__|assets)\//i.test(p)) return 2;
   if (/\.(md|mdx|txt|snap|svg|png|jpe?g|gif|webp|ico|pdf|lock|json|ya?ml|toml)$/i.test(p)) return 2;
   if (/(^|\/)(test|tests|__tests__|spec|specs)\//i.test(p) || /\.(test|spec)\.[^/]+$/i.test(p)) return 1;

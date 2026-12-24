@@ -27,6 +27,32 @@ import {
   snapshotProtectedAiFiles,
 } from '../../pipeline/guards.mjs';
 
+const DEFAULT_LIVE_VERIFY_TIMEOUT_MS = 15 * 60 * 1000;
+const MAX_AUTO_LIVE_VERIFY_TIMEOUT_MS = 30 * 60 * 1000;
+
+export function resolveEffectiveLiveVerifyTimeoutMs(
+  baseTimeoutMs,
+  { affectedSurfaces = [], drivers = [] } = {},
+) {
+  const base = Number.isFinite(baseTimeoutMs) && baseTimeoutMs > 0 ? baseTimeoutMs : DEFAULT_LIVE_VERIFY_TIMEOUT_MS;
+  // Respect explicit user overrides.
+  if (base !== DEFAULT_LIVE_VERIFY_TIMEOUT_MS) return base;
+  const surfaces = new Set(
+    (Array.isArray(affectedSurfaces) ? affectedSurfaces : []).map((s) => String(s || '').toLowerCase()),
+  );
+  const driverSet = new Set(
+    (Array.isArray(drivers) ? drivers : []).map((d) => String(d || '').toLowerCase()),
+  );
+  let extraMs = 0;
+  if (surfaces.size >= 2) {
+    extraMs += (surfaces.size - 1) * 5 * 60 * 1000;
+  }
+  if (surfaces.has('android') || driverSet.has('adb')) {
+    extraMs += 5 * 60 * 1000;
+  }
+  return Math.min(MAX_AUTO_LIVE_VERIFY_TIMEOUT_MS, base + extraMs);
+}
+
 export async function runStage7VerifyPhase(ctx, s7) {
   const {
     callOpencode,
@@ -194,6 +220,10 @@ export async function runStage7VerifyPhase(ctx, s7) {
               // ignore stale report cleanup failure
             }
             executed = true;
+            const effectiveTimeoutMs = resolveEffectiveLiveVerifyTimeoutMs(config.liveVerifyTimeoutMs, {
+              affectedSurfaces: planInfo.affectedSurfaces,
+              drivers: effectiveDrivers,
+            });
             const res = await callOpencode({
               stageLabel: `live_verify_r${attemptNum}`,
               logicalStep: 'live_verify',
@@ -201,7 +231,7 @@ export async function runStage7VerifyPhase(ctx, s7) {
               prompt,
               initialSessionId: null,
               title: `Super-Orch live_verify #${attemptNum}`,
-              timeoutMs: config.liveVerifyTimeoutMs ?? 15 * 60 * 1000,
+              timeoutMs: effectiveTimeoutMs,
               extraEnv: liveEnvCtx.extraEnv,
               redactValues: liveEnvCtx.redactValues,
             });

@@ -265,8 +265,13 @@ export function formatOpencodeLogEvent(evt, { maxChars = LOG_TRUNCATE_DEFAULT_MA
   if (typeof nextState.output === 'string') {
     nextState.output = truncateLogString(nextState.output, maxChars);
   }
+  const hasStructuredInput = Boolean(nextState.input && typeof nextState.input === 'object');
   if (typeof nextState.rawInput === 'string') {
-    nextState.rawInput = truncateLogString(nextState.rawInput, maxChars);
+    if (hasStructuredInput) {
+      delete nextState.rawInput;
+    } else {
+      nextState.rawInput = truncateLogString(nextState.rawInput, maxChars);
+    }
   }
   if (nextState.input && typeof nextState.input === 'object') {
     const nextInput = { ...nextState.input };
@@ -280,11 +285,15 @@ export function formatOpencodeLogEvent(evt, { maxChars = LOG_TRUNCATE_DEFAULT_MA
   if (nextState.metadata && typeof nextState.metadata === 'object') {
     const nextMeta = { ...nextState.metadata };
     if (Array.isArray(nextMeta.content)) {
-      nextMeta.content = nextMeta.content.map((item) =>
-        item && typeof item === 'object' && typeof item.text === 'string'
-          ? { ...item, text: truncateLogString(item.text, Math.min(maxChars, 400)) }
-          : item,
-      );
+      if (typeof nextState.output === 'string' && nextState.output.length > 0) {
+        delete nextMeta.content;
+      } else {
+        nextMeta.content = nextMeta.content.map((item) =>
+          item && typeof item === 'object' && typeof item.text === 'string'
+            ? { ...item, text: truncateLogString(item.text, Math.min(maxChars, 400)) }
+            : item,
+        );
+      }
     }
     nextState.metadata = nextMeta;
   }

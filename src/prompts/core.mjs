@@ -209,6 +209,7 @@ export const CORE_PROMPTS = {
       'Read `.super-orch/runtime/plan.md` and strictly implement every item in `## Locked Plan`.',
       ...(steeringContext ? [steeringContext] : []),
       'Follow existing repository conventions and formatting. Do not touch unrelated files or leave placeholder TODOs.',
+      'Efficiency: batch independent reads/searches in parallel in the same turn, prefer dedicated read/grep/glob tools over single-file shell cat/sed calls, consolidate multiple edits per file, work domain-by-domain on multi-surface tasks (e.g. Backend/SDK -> Web -> Mobile), avoid running package install unless dependencies changed, and do not mix PowerShell cmdlets into bash commands.',
       'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.super-orch/runtime/blocker.md` and put `NEED_REPLAN` on its own standalone line so Neo can revise the plan. When completing normally, do NOT create `.super-orch/runtime/blocker.md` and do NOT mention the token `NEED_REPLAN` in your summary.',
       'Run ONLY fast, targeted checks for the files/tests you actually changed (e.g. a single test file or syntax check). Do NOT run the full `## Verify Commands` suite yourself—the harness automatically runs it once right after your turn finishes.',
     ].join(' ');
@@ -250,6 +251,7 @@ export const CORE_PROMPTS = {
         : []),
       steeringContext,
       'Follow existing repository conventions and formatting. Do not touch unrelated files or leave placeholder TODOs.',
+      'Efficiency: batch independent reads/searches in parallel in the same turn, prefer dedicated read/grep/glob tools over single-file shell cat/sed calls, consolidate multiple edits per file, work domain-by-domain on multi-surface tasks (e.g. Backend/SDK -> Web -> Mobile), avoid running package install unless dependencies changed, and do not mix PowerShell cmdlets into bash commands.',
       'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.super-orch/runtime/blocker.md` and put `NEED_REPLAN` on its own standalone line so Neo can revise the plan. When completing normally, do NOT create `.super-orch/runtime/blocker.md` and do NOT mention the token `NEED_REPLAN` in your summary.',
       'Run ONLY fast, targeted checks for the files/tests you actually changed (e.g. a single test file or syntax check). Do NOT run the full `## Verify Commands` suite yourself—the harness automatically runs it once right after your turn finishes.',
     ]
@@ -263,6 +265,7 @@ export const CORE_PROMPTS = {
     return [
       'Read the current `.super-orch/runtime/review-*.md` finding file, `.super-orch/runtime/plan.md`, and the related diff; inspect repo source files as needed.',
       'Fix all requested blocking issues and worthwhile recommended improvements, keeping changes minimal and consistent with existing code style.',
+      'Efficiency: batch independent reads/edits in parallel, prefer dedicated read/grep/glob tools over shell cat/sed, and do not mix PowerShell cmdlets into bash commands.',
       `Do not edit protected harness inputs (including \`.super-orch/runtime/plan.md\`, review files, and ${casesNote}).`,
       ...(steeringContext ? [steeringContext] : []),
     ].join(' ');

@@ -113,6 +113,9 @@ export function ensurePlanSkeleton(planText) {
   };
 }
 
+const KNOWN_SCOPE_FILE_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|json|mdx?|txt|svelte|vue|dart|py|go|rs|java|kts?|sql|ya?ml|toml|css|scss|less|html?|xml|gradle|sh|ps1|bat|cmd|env|lock|svg|png|jpe?g|webp|proto|graphql)$/i;
+
 export function findMissingScopePaths(cwd, planText) {
   if (!cwd) return [];
   const scope = extractMarkdownSection(planText, /^scope\b/i);
@@ -125,7 +128,8 @@ export function findMissingScopePaths(cwd, planText) {
       const token = match[1].trim().replace(/:\d+(?:-\d+)?$/, '');
       if (!token || token.includes('*') || token.includes('?') || token.includes('<') || token.includes(' ')) continue;
       if (/^(?:https?:|mailto:|--)/i.test(token)) continue;
-      if (!token.includes('/') && !token.includes('\\') && !/\.[a-zA-Z0-9]{1,8}$/.test(token)) continue;
+      const hasSlash = token.includes('/') || token.includes('\\');
+      if (!hasSlash && !KNOWN_SCOPE_FILE_EXT_RE.test(token)) continue;
       if (path.isAbsolute(token) || seen.has(token)) continue;
       seen.add(token);
       if (!fs.existsSync(path.join(cwd, token))) {

@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { classifyError } from '../src/retry.mjs';
-import { runSingleCommand, rewritePosixAndForPowerShell } from '../src/verify.mjs';
+import {
+  groupVerifyCommands,
+  rewritePosixAndForPowerShell,
+  runSingleCommand,
+  runVerifySuite,
+} from '../src/verify.mjs';
 import { formatOpencodeLogEvent } from '../src/runners/opencode.mjs';
 import { extractAgyStreamStats } from '../src/runners/agy.mjs';
 import {
@@ -12,6 +17,10 @@ import {
   snapshotProtectedAiFiles,
 } from '../src/pipeline/guards.mjs';
 import { localizePromptPaths } from '../src/pipeline/runtime/runners-bridge.mjs';
+import { resolveEffectiveLiveVerifyTimeoutMs } from '../src/pipeline/stages/stage7-live-verify.mjs';
+import { classifyDiffFileTier } from '../src/git-guard/diff.mjs';
+import { findMissingScopePaths } from '../src/pipeline/plan-preflight.mjs';
+import { inspectLiveVerificationPlan } from '../src/live-verify/plan-inspect.mjs';
 import { renderStatsMarkdown } from '../src/stats/render.mjs';
 import { createLogger, rotateRunLog } from '../src/state.mjs';
 import { PROMPTS } from '../src/prompts.mjs';
@@ -86,8 +95,21 @@ test('P2 log hygiene: formatOpencodeLogEvent truncates huge tool_use payloads wi
   assert.ok(formatted.part.state.output.length < 1600);
   assert.match(formatted.part.state.output, /truncated .* chars in run\.log/);
   assert.ok(formatted.part.state.input.content.length < 1600);
-  assert.ok(formatted.part.state.rawInput.length < 1600);
-  assert.ok(formatted.part.state.metadata.content[0].text.length < 500);
+  assert.equal('rawInput' in formatted.part.state, false, 'duplicate rawInput dropped when structured input exists');
+  assert.equal('content' in formatted.part.state.metadata, false, 'duplicate metadata.content dropped when output exists');
+
+  const rawOnly = formatOpencodeLogEvent(
+    {
+      type: 'tool_use',
+      part: {
+        tool: 'read',
+        state: { status: 'completed', rawInput: huge, metadata: { content: [{ type: 'text', text: huge }] } },
+      },
+    },
+    { maxChars: 1500 },
+  );
+  assert.ok(rawOnly.part.state.rawInput.length < 1600);
+  assert.ok(rawOnly.part.state.metadata.content[0].text.length < 500);
 });
 
 test('P2 log rotation: rotateRunLog moves existing run.log to run.log.prev', () => {
@@ -269,4 +291,112 @@ test('P0 stats: extractAgyStreamStats collects usage and renderStatsMarkdown sep
   });
   assert.doesNotMatch(md, /含思考/);
   assert.match(md, /输出\*\*：30 ｜ \*\*思考\*\*：65/);
+});
+
+test('P1 verify: groupVerifyCommands separates SDK pre-batch and runs independent domains in parallel', async () => {
+  const grouped = groupVerifyCommands([
+    'pnpm --filter immich run build',
+    'pnpm --filter immich run sync:sql',
+    'pnpm --filter @immich/sdk run build',
+    'pnpm --filter immich-web run build',
+    'Set-Location -Path mobile -ErrorAction Stop; flutter test',
+  ]);
+  assert.deepEqual(grouped.pre, ['pnpm --filter @immich/sdk run build']);
+  assert.deepEqual(
+    grouped.groups.map((g) => g.name),
+    ['pkg:immich', 'pkg:immich-web', 'dir:mobile'],
+  );
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'super-orch-par-verify-'));
+  try {
+    const rawLogs = [];
+    const infoLogs = [];
+    const fakeLogger = {
+      raw: (s) => rawLogs.push(s),
+      info: (s) => infoLogs.push(s),
+    };
+    const started = Date.now();
+    const res = await runVerifySuite(
+      dir,
+      [
+        'pnpm --filter web-a -v && node -e "setTimeout(()=>console.log(\'noisy-a\'), 600)"',
+        'pnpm --filter mob-b -v && node -e "setTimeout(()=>console.log(\'noisy-b\'), 600)"',
+      ],
+      { logger: fakeLogger, timeoutMs: 15_000 },
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.parallelGroups, ['pkg:web-a', 'pkg:mob-b']);
+    assert.ok(elapsed < 10_000, `expected parallel completion, got ${elapsed}ms`);
+    assert.equal(rawLogs.join(''), '', 'passing verify output must not spam run.log');
+    assert.ok(infoLogs.some((l) => l.includes('Verify ok')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1 live_verify: dynamic timeout scales for multi-surface/android while respecting explicit overrides', () => {
+  const min = 60 * 1000;
+  assert.equal(resolveEffectiveLiveVerifyTimeoutMs(15 * min, { affectedSurfaces: ['web'], drivers: ['orca-browser'] }), 15 * min);
+  assert.equal(
+    resolveEffectiveLiveVerifyTimeoutMs(15 * min, { affectedSurfaces: ['backend', 'web', 'android'], drivers: ['orca-browser', 'adb'] }),
+    30 * min,
+  );
+  assert.equal(
+    resolveEffectiveLiveVerifyTimeoutMs(10 * min, { affectedSurfaces: ['backend', 'web', 'android'], drivers: ['adb'] }),
+    10 * min,
+  );
+  assert.match(PROMPTS.coderLiveVerify(), /parallel when possible/i);
+  assert.match(PROMPTS.coderImplement(), /Efficiency:/);
+});
+
+test('P2 polish: diff tier demotes generated files, log formatter drops duplicate copies, preflight ignores properties & exempted heuristics', () => {
+  assert.equal(classifyDiffFileTier('server/src/services/auth.service.ts'), 0);
+  assert.equal(classifyDiffFileTier('server/src/services/auth.service.spec.ts'), 1);
+  assert.equal(classifyDiffFileTier('docs/guide.md'), 2);
+  assert.equal(classifyDiffFileTier('open-api/immich-openapi-specs.json'), 3);
+  assert.equal(classifyDiffFileTier('mobile/lib/routing/router.gr.dart'), 3);
+  assert.equal(classifyDiffFileTier('server/src/queries/session.repository.sql'), 3);
+  assert.equal(classifyDiffFileTier('i18n/zh_Hans.json'), 3);
+
+  const evt = formatOpencodeLogEvent({
+    type: 'tool_use',
+    part: {
+      tool: 'read',
+      state: {
+        status: 'completed',
+        input: { path: 'a.ts' },
+        rawInput: '{"path":"a.ts"}',
+        output: 'file contents',
+        metadata: { content: [{ type: 'text', text: 'file contents' }], truncated: false },
+      },
+    },
+  });
+  assert.equal('rawInput' in evt.part.state, false);
+  assert.equal('content' in evt.part.state.metadata, false);
+  assert.equal(evt.part.state.output, 'file contents');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'super-orch-p2-preflight-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'desktop'), { recursive: true });
+    const plan = [
+      '## Scope & Files',
+      '- Update `request.ip` handling and `desktop/` is excluded',
+      '',
+      '## Live Verification Plan',
+      '- **Test Cases File**: .super-orch/runtime/live-verify-cases.md',
+      '- **Drivers**: orca-browser',
+      '- **Affected Surfaces**: backend',
+      '- **Surface Exemptions**: desktop — Non-Goals excludes desktop launcher',
+      '',
+    ].join('\n');
+    assert.deepEqual(findMissingScopePaths(dir, plan), []);
+    const liveInfo = inspectLiveVerificationPlan(plan, { cwd: dir });
+    assert.equal(
+      liveInfo.scopeNotes.some((n) => /suggests desktop changes/.test(n)),
+      false,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

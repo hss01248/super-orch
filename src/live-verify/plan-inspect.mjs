@@ -485,10 +485,11 @@ export function inspectLiveVerificationPlan(
       scopeNotes.push('Scope references Android files but Live Verification Plan has no android surface coverage or exemption');
     }
   }
-  if (detectedSurfaces.includes('web') && !affectedParsed.surfaces.includes('web') && usesNewFormat) {
+  const exemptSurfaces = surfaceListFromExemptions(exemptionsParsed.items);
+  if (detectedSurfaces.includes('web') && !affectedParsed.surfaces.includes('web') && !exemptSurfaces.has('web') && usesNewFormat) {
     scopeNotes.push('Scope heuristic suggests web/frontend changes; consider adding web to Affected Surfaces or a Surface Exemption');
   }
-  if (detectedSurfaces.includes('desktop') && !affectedParsed.surfaces.includes('desktop') && usesNewFormat) {
+  if (detectedSurfaces.includes('desktop') && !affectedParsed.surfaces.includes('desktop') && !exemptSurfaces.has('desktop') && usesNewFormat) {
     scopeNotes.push('Scope heuristic suggests desktop changes; consider adding desktop to Affected Surfaces or a Surface Exemption');
   }
 
