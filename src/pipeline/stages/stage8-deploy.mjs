@@ -1,0 +1,597 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { getRuntimePath, getRuntimeRelPath } from '../../paths.mjs';
+import { recordStepResult, saveState } from '../../state.mjs';
+import { PROMPTS } from '../../prompts.mjs';
+import { createTypedError } from '../../retry.mjs';
+import { redactSecretValues } from '../../live-verify.mjs';
+import { resolveVerifyCommands } from '../../verify.mjs';
+import { writeSummaryFile } from '../summary.mjs';
+import {
+  restoreProtectedAiFiles,
+  snapshotProtectedAiFiles,
+} from '../guards.mjs';
+import {
+  refreshDeployArchiveCopies,
+  runDeployEngine,
+  syncDeploySectionToFiles,
+} from '../../deploy.mjs';
+
+function currentRedactionValues(ctx) {
+  try {
+    if (typeof ctx.ensureRedactionValuesInitialized === 'function') {
+      ctx.ensureRedactionValuesInitialized();
+    }
+  } catch {
+    // best-effort redaction init
+  }
+  try {
+    const values = typeof ctx.getCurrentRedactionValues === 'function' ? ctx.getCurrentRedactionValues() : [];
+    return Array.isArray(values) ? values : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDeploySummary(ctx, extraRedactValues = []) {
+  const { cwd, config, state, git, logger } = ctx;
+  const redactionValues = [
+    ...new Set([
+      ...currentRedactionValues(ctx),
+      ...(Array.isArray(extraRedactValues) ? extraRedactValues : []),
+    ]),
+  ];
+  let verifyInfo = { source: 'none', commands: [] };
+  try {
+    if (typeof ctx.getVerifyInfo === 'function') {
+      verifyInfo = ctx.getVerifyInfo();
+    } else {
+      const planText = fs.existsSync(getRuntimePath(cwd, 'plan.md'))
+        ? fs.readFileSync(getRuntimePath(cwd, 'plan.md'), 'utf8')
+        : '';
+      verifyInfo = resolveVerifyCommands({ cwd, config, planText });
+    }
+  } catch {
+    verifyInfo = { source: 'none', commands: [] };
+  }
+  let gitStat = '';
+  try {
+    if (git && typeof git.isGitRepo === 'function' && git.isGitRepo(cwd) && typeof git.getStatusShort === 'function') {
+      const excludes = typeof ctx.getLocalLiveExcludes === 'function' ? ctx.getLocalLiveExcludes() : [];
+      gitStat = git.getStatusShort(cwd, { extraExcludes: excludes });
+    }
+  } catch {
+    gitStat = '';
+  }
+  try {
+    return writeSummaryFile(cwd, state, {
+      verifyInfo,
+      gitStat,
+      redactValues: redactionValues,
+    });
+  } catch (err) {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(`[deploy] Failed to refresh summary.md: ${err?.message || err}`);
+    }
+    return null;
+  }
+}
+
+function formatCommandSummary(step) {
+  const firstLine = String(step?.command ?? step ?? '')
+    .split(/\r?\n/)[0]
+    .trim();
+  return firstLine.length > 160 ? `${firstLine.slice(0, 157)}...` : firstLine;
+}
+
+function buildGatePreviewDetails({ planInfo, target, commit, branch, redactValues = [] }) {
+  const metadata = planInfo?.metadata || {};
+  const riskLevel = metadata.riskLevel || 'low';
+  const releaseChanges = String(planInfo?.releaseChanges || '').replace(/\s+/g, ' ').trim();
+  const deployCommands = Array.isArray(planInfo?.deployCommands) ? planInfo.deployCommands : [];
+  const rollbackCommands = Array.isArray(planInfo?.rollbackCommands) ? planInfo.rollbackCommands : [];
+  const safe = (value) => redactSecretValues(String(value ?? ''), redactValues);
+  const shortRelease = releaseChanges
+    ? releaseChanges.length > 300
+      ? `${releaseChanges.slice(0, 297)}...`
+      : releaseChanges
+    : 'none';
+  const summary = safe(
+    [
+      `target=${target || metadata.environment || 'unspecified'}`,
+      `branch=${branch || 'n/a'}`,
+      `commit=${commit || 'n/a'}`,
+      `risk=${riskLevel}`,
+      `release=${shortRelease}`,
+      `deployCommands=${deployCommands.length}${deployCommands[0] ? ` first=${formatCommandSummary(deployCommands[0])}` : ''}`,
+      `rollbackCommands=${rollbackCommands.length}${rollbackCommands[0] ? ` first=${formatCommandSummary(rollbackCommands[0])}` : ''}`,
+    ].join(' · '),
+  );
+  return {
+    riskLevel,
+    releaseChanges: safe(shortRelease),
+    deployCommands,
+    rollbackCommands,
+    summary,
+  };
+}
+
+function persistDeployTerminalState(
+  ctx,
+  {
+    syncReport = true,
+    planFileRel = null,
+    includeFormalReport = true,
+    onlyIfMarkerExists = false,
+    extraRedactValues = [],
+  } = {},
+) {
+  const { cwd, config, state, logger } = ctx;
+  saveState(cwd, state);
+  if (syncReport) {
+    try {
+      syncDeploySectionToFiles(cwd, state, {
+        logger,
+        includeFormalReport,
+        onlyIfMarkerExists,
+      });
+    } catch (err) {
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn(`[deploy] Failed to update report deploy section: ${err?.message || err}`);
+      }
+    }
+  }
+  writeDeploySummary(ctx, extraRedactValues);
+  try {
+    refreshDeployArchiveCopies(cwd, state, {
+      logger,
+      config,
+      planFileRel,
+    });
+  } catch (err) {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(`[deploy] Failed to refresh archive deploy artifacts: ${err?.message || err}`);
+    }
+  }
+}
+
+function createReadonlyDeployCoder(ctx, stageLabel, buildPrompt) {
+  return async (context = {}) => {
+    const { cwd, state, logger, git } = ctx;
+    const redactValues = currentRedactionValues(ctx);
+    const extraExcludes =
+      typeof ctx.getLocalLiveExcludes === 'function' ? ctx.getLocalLiveExcludes() : [];
+    const beforeFingerprint =
+      git && typeof git.getWorkingTreeFingerprint === 'function'
+        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes })
+        : null;
+    const protectedSnapshot = snapshotProtectedAiFiles(cwd, [
+      'plan.md',
+      'report.md',
+      'deploy-preview.md',
+      'deploy-report.md',
+    ]);
+    let callResult = null;
+    let callError = null;
+    try {
+      callResult = await ctx.callOpencode({
+        stageLabel,
+        prompt: buildPrompt(context),
+        title: `Super-Orch ${stageLabel}`,
+        initialSessionId: null,
+        timeoutMs: Math.min(Number(ctx.config?.stepTimeoutMs) || 15 * 60 * 1000, 5 * 60 * 1000),
+        redactValues,
+      });
+    } catch (err) {
+      callError = err;
+    }
+    const restored = restoreProtectedAiFiles(cwd, protectedSnapshot, {
+      logger,
+      stageLabel,
+    });
+    const afterFingerprint =
+      git && typeof git.getWorkingTreeFingerprint === 'function'
+        ? git.getWorkingTreeFingerprint(cwd, { extraExcludes })
+        : null;
+    const fingerprintChanged = Boolean(
+      beforeFingerprint && afterFingerprint && beforeFingerprint !== afterFingerprint,
+    );
+    if (fingerprintChanged || restored.length > 0) {
+      try {
+        if (typeof ctx.ensureReviewMetrics === 'function') {
+          const metrics = ctx.ensureReviewMetrics();
+          if (fingerprintChanged) metrics.sourceGuardTriggered += 1;
+          if (restored.length > 0) metrics.protectedAiRestoredCount += restored.length;
+        } else {
+          state.reviewMetrics = state.reviewMetrics && typeof state.reviewMetrics === 'object'
+            ? state.reviewMetrics
+            : { sourceGuardTriggered: 0, protectedAiRestoredCount: 0 };
+          if (fingerprintChanged) state.reviewMetrics.sourceGuardTriggered = (state.reviewMetrics.sourceGuardTriggered || 0) + 1;
+          if (restored.length > 0) state.reviewMetrics.protectedAiRestoredCount = (state.reviewMetrics.protectedAiRestoredCount || 0) + restored.length;
+        }
+      } catch {
+        // ignore metrics failure
+      }
+      saveState(cwd, state);
+      throw createTypedError(
+        `DeepSeek modified repository files outside .super-orch/runtime/ during ${stageLabel} (read-only deploy guard); restored protected files and refusing to continue deploy.`,
+        { kind: 'non_retryable', retryable: false },
+      );
+    }
+    if (callError) throw callError;
+    return callResult?.text ?? '';
+  };
+}
+
+async function drainDeploySafetyPoint(ctx) {
+  if (typeof ctx.drainBtwQueue !== 'function') return { restart: false };
+  const { isDone } = ctx;
+  const finished = typeof isDone === 'function' && isDone('archive') ? 'archive' : null;
+  const btw = await ctx.drainBtwQueue({
+    justFinishedStep: finished,
+    nextPlannedStep: 'deploy',
+  });
+  return btw || { restart: false };
+}
+
+/**
+ * Stage 8 thin wrapper around the independent deploy engine. Owns state.json
+ * persistence, btw cancellation, readonly coder guards, report section updates,
+ * summary refresh, archive refresh, and needs_human pause signaling.
+ */
+export async function runStage8Deploy(ctx) {
+  const { cwd, config, state, logger, git, isDone } = ctx;
+
+  const btw = await drainDeploySafetyPoint(ctx);
+  if (btw.restart) return { restart: true };
+
+  const terminalStatuses = new Set(['skipped', 'passed', 'rolled_back']);
+  if (
+    typeof isDone === 'function' &&
+    isDone('deploy') &&
+    terminalStatuses.has(state.deployStatus) &&
+    !state.deployNeedsHuman
+  ) {
+    return { restart: false, status: state.deployStatus, skippedExisting: true };
+  }
+
+  const deployRequested = config?.deploy === true;
+  const cancelled = state.deployCancelledByBtw === true;
+  state.deployEnabled = deployRequested && !cancelled;
+
+  if (cancelled || !deployRequested) {
+    const reason = cancelled ? 'cancelled_by_btw' : 'deploy_disabled';
+    state.deployStatus = 'skipped';
+    state.deployNeedsHuman = null;
+    state.deployGateApproved = false;
+    state.deployCommit = null;
+    state.deployRollbackRef = null;
+    state.deployTarget = state.deployTarget || null;
+    state.deploySummary = {
+      status: 'skipped',
+      reason,
+      at: new Date().toISOString(),
+    };
+    state.currentStep = 'deploy';
+    recordStepResult(state, 'deploy', { skipped: true, reason });
+    persistDeployTerminalState(ctx, { syncReport: true, onlyIfMarkerExists: true });
+    if (logger && typeof logger.info === 'function') {
+      logger.info(`[deploy] Skipped (${reason}).`);
+    }
+    return { restart: false, status: 'skipped', reason };
+  }
+
+  if (state.deployNeedsHuman && state.deployNeedsHuman.phase === 'rollback') {
+    state.deployStatus = 'failed';
+    state.status = 'needs_human';
+    state.currentStep = 'deploy';
+    saveState(cwd, state);
+    const message =
+      'Previous deploy rollback failed; refusing to re-run deploy on resume. Fix the issue and run `super-orch --rollback`.';
+    if (logger && typeof logger.err === 'function') logger.err(`[deploy] ${message}`);
+    const err = new Error(message);
+    err.needsHuman = true;
+    err.retryable = false;
+    err.deployHuman = true;
+    throw err;
+  }
+
+  const redactValues = currentRedactionValues(ctx);
+  const onAiCheck =
+    typeof ctx.callOpencode === 'function'
+      ? createReadonlyDeployCoder(ctx, 'deploy_ai_check', (context) =>
+          PROMPTS.coderDeployAiCheck({
+            aiCheck: context.aiCheck,
+            metadata: context.metadata,
+            target: context.target,
+            commit: context.commit,
+            branch: context.branch,
+            planFileRel: context.planFileRel,
+            deploySteps: context.deploySteps,
+            healthSteps: context.healthSteps,
+          }),
+        )
+      : null;
+  const onDiagnose =
+    typeof ctx.callOpencode === 'function'
+      ? createReadonlyDeployCoder(ctx, 'deploy_diagnose', (context) =>
+          PROMPTS.coderDeployDiagnose({
+            failedStage: context.failedStage,
+            failedCommand: context.failedCommand,
+            exitCode: context.exitCode,
+            timedOut: context.timedOut,
+            errors: context.errors,
+            metadata: context.metadata,
+            target: context.target,
+            commit: context.commit,
+            branch: context.branch,
+            planFileRel: context.planFileRel,
+            deploySteps: context.deploySteps,
+            healthSteps: context.healthSteps,
+          }),
+        )
+      : null;
+
+  let result;
+  try {
+    result = await runDeployEngine({
+      cwd,
+      config,
+      approved: state.deployGateApproved === true,
+      git,
+      logger,
+      redactValues,
+      onAiCheck,
+      onDiagnose,
+      now: new Date(),
+    });
+  } catch (err) {
+    state.deployGateApproved = false;
+    saveState(cwd, state);
+    throw err;
+  }
+  state.deployGateApproved = false;
+
+  const planInfo = result.planInfo || null;
+  const target = result.target || planInfo?.metadata?.environment || state.deployTarget || null;
+  const commit = result.commit || state.deployCommit || null;
+  const branch = result.branch || null;
+  const effectiveRedactValues = [
+    ...new Set([
+      ...(Array.isArray(redactValues) ? redactValues : []),
+      ...(Array.isArray(result.redactValues) ? result.redactValues : []),
+    ]),
+  ];
+  state.deployTarget = target;
+  state.deployCommit = commit;
+  state.deployRollbackRef = result.rollbackRef || commit || state.deployRollbackRef || null;
+  const planFileRel = planInfo?.planFileRel || null;
+  if (planFileRel) state.deployPlanFile = planFileRel;
+  const shouldSyncReport = Boolean(
+    result.previewPath ||
+      result.reportPath ||
+      ['passed', 'failed', 'gate'].includes(result.status),
+  );
+
+  if (result.status === 'gate') {
+    const gateDetails = buildGatePreviewDetails({
+      planInfo,
+      target,
+      commit,
+      branch,
+      redactValues: effectiveRedactValues,
+    });
+    state.deployStatus = 'needs_human';
+    state.deployNeedsHuman = {
+      kind: 'deploy_gate',
+      gate: 'gated',
+      target,
+      branch,
+      commit,
+      riskLevel: gateDetails.riskLevel,
+      summary: gateDetails.summary,
+      previewPath: result.previewPath || null,
+      reportPath: result.reportPath || null,
+      at: new Date().toISOString(),
+      hint: '审查 deploy-preview.md 后运行 super-orch --resume 单次放行本次部署；部署默认不自动执行',
+    };
+    state.deploySummary = {
+      status: 'gate',
+      gate: 'gated',
+      target,
+      branch,
+      commit,
+      riskLevel: gateDetails.riskLevel,
+      summary: gateDetails.summary,
+      previewPath: result.previewPath || null,
+      at: new Date().toISOString(),
+    };
+    state.currentStep = 'deploy';
+    state.status = 'needs_human';
+    persistDeployTerminalState(ctx, {
+      syncReport: shouldSyncReport,
+      planFileRel,
+      includeFormalReport: false,
+      extraRedactValues: effectiveRedactValues,
+    });
+    const previewRel = result.previewPath || getRuntimeRelPath(cwd, 'deploy-preview.md');
+    const previewBlock = redactSecretValues(
+      [
+        '🙋 [部署门控] 等待人工确认（未执行部署）',
+        `- 目标环境: ${target || 'unspecified'}`,
+        `- 当前分支: ${branch || 'n/a'}`,
+        `- 当前 Commit: ${commit || 'n/a'}`,
+        `- 风险等级: ${gateDetails.riskLevel}`,
+        `- 变更风险说明: ${gateDetails.releaseChanges}`,
+        `- 部署命令 (${gateDetails.deployCommands.length}): ${gateDetails.deployCommands.map((step, idx) => `${idx + 1}. ${formatCommandSummary(step)}`).join(' | ') || 'none'}`,
+        `- 回滚命令 (${gateDetails.rollbackCommands.length}): ${gateDetails.rollbackCommands.map((step, idx) => `${idx + 1}. ${formatCommandSummary(step)}`).join(' | ') || 'none'}`,
+        `- 预览文件: ${previewRel}`,
+        '审查 deploy-preview.md 后运行 super-orch --resume 单次放行本次部署；部署默认不自动执行。',
+      ].join('\n'),
+      effectiveRedactValues,
+    );
+    if (logger && typeof logger.block === 'function') logger.block(`\n${previewBlock}`);
+    else if (logger && typeof logger.info === 'function') logger.info(previewBlock);
+    const message = `Deploy gate requires approval: review ${result.previewPath || getRuntimeRelPath(cwd, 'deploy-preview.md')} then run \`super-orch --resume\` (single-use approval).`;
+    const safeMessage = redactSecretValues(message, effectiveRedactValues);
+    if (logger && typeof logger.warn === 'function') logger.warn(`[deploy] ${safeMessage}`);
+    const err = new Error(safeMessage);
+    err.needsHuman = true;
+    err.retryable = false;
+    err.deployHuman = true;
+    throw err;
+  }
+
+  if (result.status === 'blocked') {
+    const kind = result.blockedKind || 'deploy_plan_blocked';
+    const errors = Array.isArray(result.errors) ? [...result.errors] : [];
+    const hints = {
+      deploy_plan_blocked:
+        '修复 plan.md ## Deploy Plan / deploy-plan.md 合规问题（或使用 --no-deploy）后运行 super-orch --resume',
+      deploy_dirty_tree:
+        '提交或清理工作区未提交改动（git commit / git stash）后运行 super-orch --resume；部署会重新解析当前 HEAD 作为 deployCommit',
+      deploy_env_blocked:
+        '填写 .super-orch/runtime/live-inputs.local.env / .super-orch/live-tests/local/profiles.local.env 中缺失键后运行 super-orch --resume',
+      deploy_branch_mismatch:
+        '切换到 BranchConstraint 允许的分支后运行 super-orch --resume（或调整 deploy-plan.md BranchConstraint）',
+    };
+    state.deployStatus = 'needs_human';
+    state.deployNeedsHuman = {
+      kind,
+      target,
+      commit,
+      errors,
+      ...(Array.isArray(result.missingEnvKeys) && result.missingEnvKeys.length > 0
+        ? { missingEnvKeys: [...result.missingEnvKeys] }
+        : {}),
+      ...(result.statusShort ? { statusShort: result.statusShort } : {}),
+      ...(result.branch ? { branch: result.branch } : {}),
+      previewPath: result.previewPath || null,
+      reportPath: result.reportPath || null,
+      at: new Date().toISOString(),
+      hint: hints[kind] || '处理部署前置条件后运行 super-orch --resume',
+    };
+    state.deploySummary = {
+      status: 'blocked',
+      kind,
+      target,
+      commit,
+      errors: errors.slice(0, 6),
+      at: new Date().toISOString(),
+    };
+    state.currentStep = 'deploy';
+    state.status = 'needs_human';
+    persistDeployTerminalState(ctx, {
+      syncReport: shouldSyncReport,
+      planFileRel,
+      includeFormalReport: false,
+      extraRedactValues: effectiveRedactValues,
+    });
+    const message = `Deploy blocked (${kind}): ${errors[0] || state.deployNeedsHuman.hint}`;
+    const safeMessage = redactSecretValues(message, effectiveRedactValues);
+    if (logger && typeof logger.warn === 'function') logger.warn(`[deploy] ${safeMessage}`);
+    const err = new Error(safeMessage);
+    err.needsHuman = true;
+    err.retryable = false;
+    err.deployHuman = true;
+    throw err;
+  }
+
+  if (result.status === 'failed') {
+    const errors = Array.isArray(result.errors) ? [...result.errors] : [];
+    const failedStage = result.failedStage || 'deploy';
+    state.deployStatus = 'failed';
+    state.deployNeedsHuman = {
+      kind: 'deploy_failed',
+      failedStage,
+      failedCommand: result.failedCommand || null,
+      exitCode: result.exitCode ?? null,
+      timedOut: Boolean(result.timedOut),
+      errors,
+      diagnose: result.diagnose || null,
+      previewPath: result.previewPath || null,
+      reportPath: result.reportPath || null,
+      at: new Date().toISOString(),
+      hint: '部署或健康检查失败；未自动修改代码、重试或回滚。修复后运行 super-orch --resume 重试，或运行 super-orch --rollback 执行显式回滚',
+    };
+    state.deploySummary = {
+      status: 'failed',
+      failedStage,
+      failedCommand: result.failedCommand || null,
+      exitCode: result.exitCode ?? null,
+      target,
+      commit,
+      error: errors[0] || 'deploy failed',
+      at: new Date().toISOString(),
+    };
+    state.currentStep = 'deploy';
+    state.status = 'needs_human';
+    recordStepResult(state, 'deploy', {
+      status: 'failed',
+      target,
+      commit,
+      failedStage,
+      failedCommand: result.failedCommand || null,
+      exitCode: result.exitCode ?? null,
+      timedOut: Boolean(result.timedOut),
+      reportPath: result.reportPath || null,
+    });
+    persistDeployTerminalState(ctx, {
+      syncReport: shouldSyncReport,
+      planFileRel,
+      includeFormalReport: false,
+      extraRedactValues: effectiveRedactValues,
+    });
+    const message = `Deploy failed at ${failedStage}${result.failedCommand ? ` (${String(result.failedCommand).split(/\r?\n/)[0]})` : ''}: ${errors[0] || 'unknown error'}. Nothing was auto-fixed or rolled back; inspect deploy-report.md, fix, then run \`super-orch --resume\` to retry or \`super-orch --rollback\` to roll back explicitly.`;
+    const safeMessage = redactSecretValues(message, effectiveRedactValues);
+    if (logger && typeof logger.err === 'function') logger.err(`[deploy] ${safeMessage}`);
+    const err = new Error(safeMessage);
+    err.needsHuman = true;
+    err.retryable = false;
+    err.deployHuman = true;
+    throw err;
+  }
+
+  if (result.status === 'passed') {
+    state.deployStatus = 'passed';
+    state.deployNeedsHuman = null;
+    state.deploySummary = {
+      status: 'passed',
+      target,
+      commit,
+      rollbackRef: result.rollbackRef || commit || null,
+      commandCount: Array.isArray(result.deploySteps) ? result.deploySteps.length : 0,
+      healthCount: Array.isArray(result.healthSteps) ? result.healthSteps.length : 0,
+      ...(result.aiCheckResult
+        ? { aiCheckOk: Boolean(result.aiCheckResult.ok), aiCheckSummary: result.aiCheckResult.summary || '' }
+        : {}),
+      at: new Date().toISOString(),
+    };
+    state.currentStep = 'deploy';
+    recordStepResult(state, 'deploy', {
+      status: 'passed',
+      target,
+      commit,
+      rollbackRef: result.rollbackRef || commit || null,
+      commandCount: Array.isArray(result.deploySteps) ? result.deploySteps.length : 0,
+      healthCount: Array.isArray(result.healthSteps) ? result.healthSteps.length : 0,
+      ...(result.aiCheckResult ? { aiCheckOk: Boolean(result.aiCheckResult.ok) } : {}),
+      reportPath: result.reportPath || null,
+    });
+    persistDeployTerminalState(ctx, {
+      syncReport: shouldSyncReport,
+      planFileRel,
+      extraRedactValues: effectiveRedactValues,
+    });
+    if (logger && typeof logger.ok === 'function') {
+      logger.ok(
+        `[deploy] 部署通过 (target=${target || 'n/a'}, commit=${commit ? commit.slice(0, 12) : 'n/a'})`,
+      );
+    }
+    return { restart: false, status: 'passed', result };
+  }
+
+  const unexpected = `Unexpected deploy engine status: ${result.status}`;
+  const err = createTypedError(unexpected, { kind: 'non_retryable', retryable: false });
+  throw err;
+}

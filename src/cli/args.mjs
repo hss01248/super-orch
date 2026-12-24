@@ -48,6 +48,11 @@ export function parseArgs(argv) {
     prd: undefined,
     prdDir: undefined,
     prdGate: undefined,
+    deploy: undefined,
+    deployGate: undefined,
+    deployPlan: undefined,
+    deployTimeoutMs: undefined,
+    rollback: false,
     slug: undefined,
     verbose: undefined,
     title: 'Super-Orch',
@@ -94,6 +99,27 @@ export function parseArgs(argv) {
     else if (arg === '--no-prd') opts.prd = false;
     else if (arg === '--prd-gate') opts.prdGate = 'always';
     else if (arg === '--no-prd-gate') opts.prdGate = 'never';
+    else if (arg === '--deploy') opts.deploy = true;
+    else if (arg === '--no-deploy') opts.deploy = false;
+    else if (arg === '--deploy-gate' && argv[i + 1]) {
+      const gate = String(argv[++i]).trim().toLowerCase();
+      if (gate !== 'gated' && gate !== 'auto') {
+        throw new Error('Invalid --deploy-gate value (expected gated|auto)');
+      }
+      opts.deployGate = gate;
+    }
+    else if (arg === '--deploy-gate') throw new Error('Missing value for --deploy-gate <gated|auto>');
+    else if (arg === '--deploy-plan' && argv[i + 1]) opts.deployPlan = argv[++i];
+    else if (arg === '--deploy-plan') throw new Error('Missing value for --deploy-plan <path>');
+    else if (arg === '--deploy-timeout' && argv[i + 1]) {
+      const seconds = Number(argv[++i]);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        throw new Error('Invalid --deploy-timeout value (expected positive seconds)');
+      }
+      opts.deployTimeoutMs = Math.trunc(seconds * 1000);
+    }
+    else if (arg === '--deploy-timeout') throw new Error('Missing value for --deploy-timeout <seconds>');
+    else if (arg === '--rollback') opts.rollback = true;
     else if (arg === '--no-replan') opts.maxReplans = 0;
     else if (arg === '--verbose' || arg === '-v') opts.verbose = true;
     else if (arg === '--task' && argv[i + 1]) opts.task = argv[++i];
@@ -219,6 +245,12 @@ OPTIONS
   --no-prd                        Disable PRD generation, gate, protection, sync and publishing
   --prd-gate                      Always pause for human confirmation of prd.md before Plan/Refine
   --no-prd-gate                   Never pause for PRD confirmation (auto policy: --task triggers gate)
+  --deploy                        Enable single-task deployment (default off; requires plan.md Deploy Plan + deploy-plan.md)
+  --no-deploy                     Explicitly disable deployment (overrides flow.json and saved --resume config)
+  --deploy-gate <gated|auto>      Deployment gate mode (default gated; production/high-risk is always forced gated)
+  --deploy-plan <path>            Repo-relative deploy plan file (default .super-orch/runtime/deploy-plan.md)
+  --deploy-timeout <seconds>      Per-step deployment command timeout in seconds (default 900)
+  --rollback                      Run ## 5. Rollback Commands from the deploy plan for the current run (acquires run.lock)
   --slug <name>                   Custom slug for archive folder, report and PRD filenames
   --no-report                     Skip generating distilled report.md
   --no-archive                    Skip archiving artifacts under archive/

@@ -81,7 +81,8 @@ super-orch --resume --spawn
 
 If the user selects `仅排队暂不拉起`, stop and tell them the change is queued. Never launch silently.
 
-## Step 2: Build a Staged Bundle (`.super-orch/runtime/btw/staging/`)
+- **Deterministic cancel deploy before the deploy safety point**: submit a `note_only` bundle with `manifest.cancelDeploy: true` (no other fields required), or include a steering note starting with the deterministic marker `[cancel-deploy]`, `cancel_deploy`, or `取消部署` (e.g. `steeringNotes: ["[cancel-deploy] 本次不部署"]`). When consumed at the finalize deploy safety point, the backend sets `deployCancelledByBtw=true`, `deployEnabled=false`, clears `deployNeedsHuman`/`deployGateApproved`, skips execution, and records `deployStatus=skipped` (`reason: cancelled_by_btw`); `deploy-plan.md` is preserved while stale `deploy-preview.md`/`deploy-report.md` are cleaned when deploy downstream steps are cleared.
+- **Step 2: Build a Staged Bundle (`.super-orch/runtime/btw/staging/`)**
 
 1. Create a draft directory `.super-orch/runtime/btw/staging/<your-draft-id>/`.
 2. Base any carried documents on `effectiveBaselinePaths` from `super-orch btw status --json` (NOT blindly on the hot workspace path) so consecutive follow-ups chain correctly.

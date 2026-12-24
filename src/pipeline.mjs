@@ -129,6 +129,7 @@ import {
 import {
   PROTECTED_CODER_AI_FILES,
   captureChangedPathsSnapshot,
+  getDeployPlanProtectionEntries,
   pathChangedBeforeCall,
   restoreCasesFileSnapshot,
   restoreProtectedAiFiles,
@@ -150,6 +151,14 @@ import { runStage2Refine } from './pipeline/stages/stage2-refine.mjs';
 import { runStage7Live } from './pipeline/stages/stage7-live.mjs';
 import { runPromoteAndSyncPrd } from './pipeline/stages/promote-sync-prd.mjs';
 import { runFinalize } from './pipeline/stages/finalize.mjs';
+import {
+  DEPLOY_SECTION_MARKER,
+  inspectDeployPlan,
+  inspectDeployPlanIndex,
+  runDeployEngine,
+  runDeployRollback,
+  upsertDeployReportSection,
+} from './deploy.mjs';
 import { initializePipelineState } from './pipeline/runtime/state-init.mjs';
 import { createOrcaSyncHelpers } from './pipeline/runtime/orca-sync.mjs';
 import { createRunnerBridge } from './pipeline/runtime/runners-bridge.mjs';
@@ -178,6 +187,13 @@ export {
   appendQuestionsToPlan,
   buildPlanDiffText,
   detectBlockerEscalation,
+  getDeployPlanProtectionEntries,
+  inspectDeployPlan,
+  inspectDeployPlanIndex,
+  runDeployEngine,
+  runDeployRollback,
+  upsertDeployReportSection,
+  DEPLOY_SECTION_MARKER,
 };
 
 /**
@@ -721,6 +737,11 @@ export async function runPipeline({
         (err.inputGateHuman ||
           (state.inputGateNeedsHuman && typeof state.inputGateNeedsHuman === 'object')),
     );
+    const deployHuman = Boolean(
+      err.needsHuman &&
+        (err.deployHuman ||
+          (state.deployNeedsHuman && typeof state.deployNeedsHuman === 'object')),
+    );
     if (stage7Human) {
       state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
     }
@@ -856,6 +877,80 @@ export async function runPipeline({
       logger.info(
         `Pre-implement input gate needs human input: fill ${gate.inputsFile || getRuntimeRelPath(cwd, 'live-inputs.local.env')} (keys: ${(gate.missingEnvKeys || []).join(', ') || 'none'}; manual tasks: ${(gate.missingManualTasks || []).join(', ') || 'none'}) and run \`super-orch --resume\`. Secret values are never logged.`,
       );
+    } else if (deployHuman) {
+      const deployPause = state.deployNeedsHuman || {};
+      const deployKind = deployPause.kind || 'deploy_pending';
+      const deployErrors = Array.isArray(deployPause.errors)
+        ? deployPause.errors.filter(Boolean).slice(0, 2).join('; ')
+        : '';
+      let deployComment;
+      if (deployKind === 'deploy_plan_blocked') {
+        deployComment = `🙋 [部署计划阻断] ${deployErrors || 'deploy-plan.md / plan.md ## Deploy Plan 未就绪'} · 修复后运行 super-orch --resume（或使用 --no-deploy 跳过部署）`;
+      } else if (deployKind === 'deploy_gate') {
+        const gateTarget = deployPause.target || 'unspecified';
+        const gateBranch = deployPause.branch || 'n/a';
+        const gateCommit = deployPause.commit ? String(deployPause.commit).slice(0, 12) : 'n/a';
+        const gateRisk = deployPause.riskLevel || 'low';
+        deployComment = `🙋 [部署门控] 目标=${gateTarget} · 分支=${gateBranch} · commit=${gateCommit} · 风险=${gateRisk} · 预览=${deployPause.previewPath || getRuntimeRelPath(cwd, 'deploy-preview.md')}；请审阅确认后运行 super-orch --resume 单次放行本次部署`;
+      } else if (deployKind === 'deploy_dirty_tree') {
+        deployComment = `🙋 [等待提交] 工作区存在未提交改动；请 git commit 或清理工作区后运行 super-orch --resume（部署会重新解析当前 HEAD 作为 deployCommit）`;
+      } else if (deployKind === 'deploy_env_blocked') {
+        const missingKeys = Array.isArray(deployPause.missingEnvKeys) && deployPause.missingEnvKeys.length > 0
+          ? deployPause.missingEnvKeys.join(', ')
+          : 'required deploy env keys';
+        deployComment = `🙋 [缺少部署环境变量] 缺失键: ${missingKeys}（仅键名）· 填写 .super-orch/runtime/live-inputs.local.env 或本地 profile 后运行 super-orch --resume`;
+      } else if (deployKind === 'deploy_branch_mismatch') {
+        deployComment = `🙋 [部署分支不匹配] ${deployErrors || '当前分支不满足 BranchConstraint'} · 切换到允许分支后运行 super-orch --resume`;
+      } else if (deployKind === 'deploy_failed') {
+        const failedPart = `${deployPause.failedStage || 'deploy'}${deployPause.failedCommand ? ` (${String(deployPause.failedCommand).split(/\r?\n/)[0]})` : ''}`;
+        deployComment = `🙋 [部署失败待处理] ${failedPart} 失败${deployErrors ? `：${deployErrors}` : ''} · 未自动改代码/重试/回滚；查看 deploy-report.md 修复后可运行 super-orch --resume 重试，或运行 super-orch --rollback 显式回滚`;
+      } else {
+        deployComment = `🙋 [部署待处理] ${deployErrors || safeErrMessage} · 处理后运行 super-orch --resume`;
+      }
+      deployComment = redactWithCurrentSecrets(deployComment);
+      syncOrcaBadge({
+        icon: '🙋',
+        tag: '部署待处理',
+        comment: deployComment,
+        workspaceStatus: 'in-progress',
+        unread: true,
+      });
+      if (deployKind === 'deploy_gate' && typeof orca.openFile === 'function') {
+        try {
+          orca.openFile(getRuntimeRelPath(cwd, 'deploy-preview.md'), { focus: false });
+        } catch {
+          // ignore Orca open failures
+        }
+      }
+      const deployReportResult = await reportOrcaAgentStatus({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question: ensureResumeHint(deployComment),
+      });
+      void deployReportResult;
+      try {
+        if (typeof logger.bell === 'function') logger.bell();
+      } catch {
+        // ignore bell failure
+      }
+      scheduleOrcaStatusRepost({
+        state: 'needs_input',
+        header: 'Super-Orch',
+        question: ensureResumeHint(deployComment),
+        delayMs: 1500,
+        expectedStatus: state.status,
+        expectedErrorAt: state.error?.at || null,
+      });
+      logger.err(deployComment);
+      if (deployKind === 'deploy_failed') {
+        logger.info(
+          `Deploy paused after failure (no auto-fix/retry/rollback). Inspect ${getRuntimeRelPath(cwd, 'deploy-report.md')}; fix then run \`super-orch --resume\`, or run \`super-orch --rollback\` for an explicit rollback.`,
+        );
+      } else {
+        logger.info(
+          `Deploy paused (${deployKind}) at step "${state.currentStep}". ${deployPause.hint || 'Resolve the deploy prerequisite and run `super-orch --resume`.'}`,
+        );
+      }
     } else {
       syncOrcaBadge({
         icon,
@@ -899,7 +994,7 @@ export async function runPipeline({
     } catch {
       // stats rendering must never mask the original failure
     }
-    if (stage7Human) {
+    if (stage7Human || deployHuman) {
       try {
         releaseRunLock(cwd);
       } catch {

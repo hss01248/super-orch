@@ -195,6 +195,14 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
       needRefine = rawManifest.needRefine;
     }
   }
+  let cancelDeploy = false;
+  if (rawManifest.cancelDeploy !== undefined) {
+    if (typeof rawManifest.cancelDeploy !== 'boolean') {
+      errors.push('manifest.cancelDeploy must be a boolean');
+    } else {
+      cancelDeploy = rawManifest.cancelDeploy;
+    }
+  }
   let steeringNotes = [];
   if (rawManifest.steeringNotes !== undefined) {
     if (!Array.isArray(rawManifest.steeringNotes)) {
@@ -264,8 +272,10 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
   }
 
   if (changeType === 'note_only') {
-    if (steeringNotes.length === 0 && !hasDelta) {
-      errors.push('note_only requires at least one non-empty steeringNotes entry or a non-empty delta.md');
+    if (steeringNotes.length === 0 && !hasDelta && !cancelDeploy) {
+      errors.push(
+        'note_only requires at least one non-empty steeringNotes entry, a non-empty delta.md, or cancelDeploy: true',
+      );
     }
   } else if (changeType === 'patch_tests') {
     if (!fileEntries.plan?.present && !fileEntries.cases?.present) {
@@ -525,6 +535,7 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
     summary: typeof rawManifest.summary === 'string' ? rawManifest.summary.trim() : '',
     changeType,
     needRefine,
+    cancelDeploy: Boolean(cancelDeploy),
     ...(rollbackTarget ? { rollbackTarget } : {}),
     files: normalizedFiles,
     steeringNotes,
@@ -563,6 +574,7 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
     rollbackTarget: hasSecretHits ? null : rollbackTarget,
     rollbackTargetInfo: hasSecretHits ? null : rollbackTargetInfo,
     rollbackBlocked,
+    cancelDeploy: hasSecretHits ? false : cancelDeploy,
     steeringNotes: hasSecretHits ? [] : steeringNotes,
     files: hasSecretHits
       ? { plan: null, prd: null, cases: null, delta: null }

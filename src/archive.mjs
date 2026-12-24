@@ -13,6 +13,9 @@ import {
 const ARCHIVE_FILES = [
   'task.md',
   'plan.md',
+  'deploy-plan.md',
+  'deploy-preview.md',
+  'deploy-report.md',
   'prd.md',
   'prd-initial.md',
   'self-review.md',
@@ -159,6 +162,8 @@ export function cleanStaleRunArtifacts(cwd, { cleanPrd = false, preservePaths = 
     'replan-context.diff',
     'report.md',
     'summary.md',
+    'deploy-preview.md',
+    'deploy-report.md',
     'verify-error.log',
     'refine-prev-plan.md',
     'refine-plan.diff',

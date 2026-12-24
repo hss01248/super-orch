@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_LIVE_FIXTURE_MAX_BYTES, validateLiveTestsDir } from './live-assets.mjs';
 import {
+  DEFAULT_DEPLOY_PLAN_FILE,
   DEFAULT_LIVE_CASES_FILE,
   DEFAULT_RUNTIME_DIR,
   LEGACY_RUNTIME_DIR,
@@ -53,6 +54,13 @@ export const DEFAULT_CONFIG = {
   prd: true,
   prdDir: 'docs/prd',
   prdGate: 'auto',
+  deploy: false,
+  deployGate: 'gated',
+  deployPlanFile: DEFAULT_DEPLOY_PLAN_FILE,
+  deployPlanFileExplicit: false,
+  deployTimeoutMs: 15 * 60 * 1000,
+  deployRequireCleanTree: true,
+  deployAiDiagnose: false,
   slug: null,
   verbose: false,
 };
@@ -102,6 +110,15 @@ export function resolveConfig(cwd, cliOverrides = {}) {
   const hasExplicitCasesFlag =
     Object.prototype.hasOwnProperty.call(cliOverrides || {}, 'liveCasesFileExplicit') &&
     typeof cliOverrides.liveCasesFileExplicit === 'boolean';
+  const hasCliDeployPlanFile =
+    Object.prototype.hasOwnProperty.call(cliOverrides || {}, 'deployPlanFile') &&
+    cliOverrides.deployPlanFile !== undefined;
+  const hasFileDeployPlanFile =
+    Object.prototype.hasOwnProperty.call(fileCfg, 'deployPlanFile') &&
+    fileCfg.deployPlanFile !== undefined;
+  const hasExplicitDeployPlanFlag =
+    Object.prototype.hasOwnProperty.call(cliOverrides || {}, 'deployPlanFileExplicit') &&
+    typeof cliOverrides.deployPlanFileExplicit === 'boolean';
   const merged = {
     ...DEFAULT_CONFIG,
     ...fileCfg,
@@ -224,6 +241,27 @@ export function resolveConfig(cwd, cliOverrides = {}) {
       ? Math.trunc(waitTimeoutNumber)
       : DEFAULT_CONFIG.liveHumanWaitTimeoutMs;
 
+  merged.deploy = normalizeDefaultFalseBool(merged.deploy);
+  const normalizedDeployGate = String(merged.deployGate ?? DEFAULT_CONFIG.deployGate).trim().toLowerCase();
+  merged.deployGate = normalizedDeployGate === 'auto' ? 'auto' : 'gated';
+  if (typeof merged.deployPlanFile === 'string') {
+    const trimmedDeployPlanFile = merged.deployPlanFile.trim();
+    merged.deployPlanFile = trimmedDeployPlanFile || DEFAULT_CONFIG.deployPlanFile;
+  } else {
+    merged.deployPlanFile = DEFAULT_CONFIG.deployPlanFile;
+  }
+  merged.deployPlanFileExplicit = hasExplicitDeployPlanFlag
+    ? Boolean(cliOverrides.deployPlanFileExplicit)
+    : Boolean(hasCliDeployPlanFile || hasFileDeployPlanFile);
+  merged.deployTimeoutMs = clampInt(
+    merged.deployTimeoutMs,
+    10_000,
+    2 * 60 * 60 * 1000,
+    DEFAULT_CONFIG.deployTimeoutMs,
+  );
+  merged.deployRequireCleanTree = normalizeDefaultTrueBool(merged.deployRequireCleanTree);
+  merged.deployAiDiagnose = normalizeDefaultFalseBool(merged.deployAiDiagnose);
+
   merged.prd = normalizeDefaultTrueBool(merged.prd);
   const normalizedPrdGate = String(merged.prdGate ?? DEFAULT_CONFIG.prdGate).trim().toLowerCase();
   merged.prdGate = ['auto', 'always', 'never'].includes(normalizedPrdGate)
@@ -265,6 +303,16 @@ function normalizeDefaultTrueBool(value) {
     if (['false', '0', 'no', 'off'].includes(cleaned)) return false;
   }
   return true;
+}
+
+function normalizeDefaultFalseBool(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const cleaned = value.trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(cleaned)) return true;
+  }
+  return false;
 }
 
 function normalizeLiveAssetRoots(raw) {
@@ -388,6 +436,14 @@ export function mergeResumeConfig(cwd, savedConfig, cliOverrides = {}) {
     Object.prototype.hasOwnProperty.call(saved, 'liveCasesFile')
   ) {
     mergedOverrides.liveCasesFileExplicit = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(definedCli, 'deployPlanFile')) {
+    mergedOverrides.deployPlanFileExplicit = true;
+  } else if (
+    !Object.prototype.hasOwnProperty.call(saved, 'deployPlanFileExplicit') &&
+    Object.prototype.hasOwnProperty.call(saved, 'deployPlanFile')
+  ) {
+    mergedOverrides.deployPlanFileExplicit = saved.deployPlanFile !== DEFAULT_CONFIG.deployPlanFile;
   }
   return resolveConfig(cwd, mergedOverrides);
 }

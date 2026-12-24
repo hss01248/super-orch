@@ -222,6 +222,72 @@ export function initializePipelineState(ctx) {
         ? state.livePromoteSummary
         : null;
 
+    // Deploy state normalization + --resume semantics.
+    state.deployCancelledByBtw = state.deployCancelledByBtw === true;
+    state.deployEnabled = config?.deploy === true && !state.deployCancelledByBtw;
+    state.deployStatus = typeof state.deployStatus === 'string' && state.deployStatus.trim()
+      ? state.deployStatus.trim()
+      : null;
+    state.deployTarget =
+      typeof state.deployTarget === 'string' && state.deployTarget.trim() ? state.deployTarget : null;
+    state.deployCommit =
+      typeof state.deployCommit === 'string' && state.deployCommit.trim() ? state.deployCommit : null;
+    state.deployRollbackRef =
+      typeof state.deployRollbackRef === 'string' && state.deployRollbackRef.trim()
+        ? state.deployRollbackRef
+        : null;
+    state.deployGateApproved = Boolean(state.deployGateApproved);
+    state.deployNeedsHuman =
+      state.deployNeedsHuman && typeof state.deployNeedsHuman === 'object'
+        ? state.deployNeedsHuman
+        : null;
+    state.deploySummary =
+      state.deploySummary && typeof state.deploySummary === 'object'
+        ? state.deploySummary
+        : typeof state.deploySummary === 'string'
+          ? { summary: state.deploySummary }
+          : null;
+    state.finalizeSoftResetDone = state.finalizeSoftResetDone === true;
+    state.deployPlanFile =
+      typeof state.deployPlanFile === 'string' && state.deployPlanFile.trim()
+        ? state.deployPlanFile.trim()
+        : null;
+    const deployPause = state.deployNeedsHuman;
+    if (deployPause && typeof deployPause === 'object') {
+      if (deployPause.kind === 'deploy_gate') {
+        state.deployGateApproved = true;
+        state.deployNeedsHuman = null;
+        logger.info(
+          '[resume] Deploy gate approved once for this resume; the deployment preview will execute and the approval flag resets afterward.',
+        );
+      } else if (
+        ['deploy_plan_blocked', 'deploy_dirty_tree', 'deploy_env_blocked', 'deploy_failed', 'deploy_branch_mismatch'].includes(
+          deployPause.kind,
+        )
+      ) {
+        state.deployGateApproved = false;
+        if (deployPause.kind === 'deploy_failed' && deployPause.phase === 'rollback') {
+          // A failed explicit rollback must never fall back to re-running deploy commands on --resume.
+          state.deployNeedsHuman = deployPause;
+          logger.info(
+            '[resume] Previous deploy rollback failed; resume will not re-run deploy. Fix the issue and run `super-orch --rollback`.',
+          );
+        } else {
+          state.deployNeedsHuman = null;
+          const deployIdx = state.completedSteps.indexOf('deploy');
+          if (deployIdx >= 0) state.completedSteps.splice(deployIdx, 1);
+          if (state.steps && Object.prototype.hasOwnProperty.call(state.steps, 'deploy')) {
+            delete state.steps.deploy;
+          }
+          if (deployPause.kind === 'deploy_plan_blocked' || deployPause.kind === 'deploy_dirty_tree' || deployPause.kind === 'deploy_env_blocked' || deployPause.kind === 'deploy_branch_mismatch') {
+            logger.info(`[resume] Re-checking deploy preflight after ${deployPause.kind}...`);
+          } else {
+            logger.info('[resume] Re-running deploy/health checks after deploy_failed pause...');
+          }
+        }
+      }
+    }
+
     const lvPause = state.liveVerifyNeedsHuman;
     if (lvPause && typeof lvPause === 'object') {
       if (lvPause.kind === 'live_verify_gate') {
@@ -322,6 +388,7 @@ export function initializePipelineState(ctx) {
       ? git.hasWorkingChanges(cwd, { extraExcludes: getLocalLiveExcludes() })
       : false;
     state = createInitialState(config, { task, mode, baseCommit, startedDirty });
+    state.deployEnabled = config?.deploy === true;
     if (task) {
       fs.writeFileSync(taskPath, `${task}\n`, 'utf8');
     }

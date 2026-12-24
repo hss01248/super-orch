@@ -38,6 +38,7 @@ import {
   restoreProtectedAiFiles,
   snapshotProtectedAiFiles,
 } from '../../pipeline/guards.mjs';
+import { evaluateDeployPlanGate, inspectDeployPlanIndex } from '../../deploy/plan.mjs';
 
 export async function runStage2RefineMain(ctx) {
   const {
@@ -73,6 +74,18 @@ export async function runStage2RefineMain(ctx) {
     state,
   } = ctx;
   const effectiveMode = state.mode || mode;
+  const isDeployRequested = () => config.deploy === true && state.deployCancelledByBtw !== true;
+  let deployReady = !isDeployRequested();
+  let deployGateState = null;
+  const refreshDeployReadiness = (planText) => {
+    if (!isDeployRequested()) {
+      deployReady = true;
+      deployGateState = null;
+      return;
+    }
+    deployGateState = evaluateDeployPlanGate(cwd, planText, config);
+    deployReady = deployGateState.ready === true;
+  };
 
     // Stage 2: Challenge & Refine (DeepSeek <-> Neo, up to maxRefineRounds)
     // =========================================================================
@@ -89,6 +102,15 @@ export async function runStage2RefineMain(ctx) {
         logger.info(`[preflight] Added missing plan section(s): ${preflight.addedSections.join(', ')}`);
       }
       preflightNotes = preflight.notes;
+      if (isDeployRequested() && typeof preflight.deployReady === 'boolean') {
+        deployReady = preflight.deployReady;
+        deployGateState = {
+          ready: preflight.deployReady,
+          enabled: preflight.deployEnabled,
+          info: preflight.deployInfo || null,
+          errors: [...(preflight.deployNotes || [])],
+        };
+      }
       for (const note of preflightNotes) {
         logger.warn(`[preflight] ${note}`);
       }
@@ -195,6 +217,7 @@ export async function runStage2RefineMain(ctx) {
           logger.warn(`[${askStep}] ${warning}`);
         }
 
+        refreshDeployReadiness(planText);
         const noQuestions = ask.noQuestions;
         const preAppendOpenCount = countOpenQuestions(planText);
         const lockedPlanReady = hasRealLockedPlan(planText);
@@ -212,6 +235,7 @@ export async function runStage2RefineMain(ctx) {
           verifySectionReady &&
           liveVerifyReady &&
           askPrdReady &&
+          deployReady &&
           askLiveReadiness.liveCasesReady &&
           askLiveReadiness.liveCoverageReady;
 
@@ -253,7 +277,7 @@ export async function runStage2RefineMain(ctx) {
         });
         if (refineAskBtw.restart) return { restart: true };
 
-        if (noQuestions && lockedPlanReady && verifySectionReady && liveVerifyReady && askPrdReady && actualOpenQuestions === 0) {
+        if (noQuestions && lockedPlanReady && verifySectionReady && liveVerifyReady && askPrdReady && deployReady && actualOpenQuestions === 0) {
           logger.ok(
             `DeepSeek reported no_questions and Locked Plan is ready — locking early after round ${round}`,
           );
@@ -277,7 +301,7 @@ export async function runStage2RefineMain(ctx) {
         }
         if (noQuestions) {
           logger.warn(
-            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifyReady=${verifySectionReady}, liveVerifyReady=${liveVerifyReady}, prdReady=${askPrdReady}, liveCasesReady=${askLiveReadiness.liveCasesReady}, liveCoverageReady=${askLiveReadiness.liveCoverageReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
+            `[${askStep}] Early lock rejected (lockedPlan=${lockedPlanReady}, verifyReady=${verifySectionReady}, liveVerifyReady=${liveVerifyReady}, prdReady=${askPrdReady}, deployReady=${deployReady}, liveCasesReady=${askLiveReadiness.liveCasesReady}, liveCoverageReady=${askLiveReadiness.liveCoverageReady}, openQuestions=${actualOpenQuestions}) — asking Neo to finalize.`,
           );
         }
         saveState(cwd, state);
@@ -294,18 +318,32 @@ export async function runStage2RefineMain(ctx) {
         const beforeAnswerCasesInfo = getLiveCasesResolution(beforeAnswerPlan);
         const beforeAnswerCasesRel =
           beforeAnswerCasesInfo.info.casesFileRelPath || beforeAnswerCasesInfo.casesFile?.relPath || null;
-        const beforeAnswerCasesSnapshot = beforeAnswerCasesRel
-          ? snapshotProtectedAiFiles(cwd, [
-              { name: beforeAnswerCasesRel, full: path.resolve(cwd, beforeAnswerCasesRel) },
-              ...getLiveAssetsProtectionEntries(),
-            ]).filter((item) => item.name !== 'plan.md' && !/^review-\d+\.md$/.test(item.name))
-          : [];
-        const answerExtraExcludes = getCasesExtraExcludes(beforeAnswerPlan);
+        const beforeAnswerDeployIndex = isDeployRequested()
+          ? inspectDeployPlanIndex(beforeAnswerPlan, { cwd, config })
+          : null;
+        const beforeAnswerCasesSnapshot = snapshotProtectedAiFiles(cwd, [
+          ...(beforeAnswerCasesRel
+            ? [{ name: beforeAnswerCasesRel, full: path.resolve(cwd, beforeAnswerCasesRel) }]
+            : []),
+          ...getLiveAssetsProtectionEntries(),
+        ]).filter((item) => item.name !== 'plan.md' && !/^review-\d+\.md$/.test(item.name));
         const beforeAnswerStatus =
           typeof git.getChangedFiles !== 'function' && typeof git.getStatusShort === 'function'
             ? git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() })
             : '';
         const beforeAnswerChangedSnapshot = captureChangedPathsSnapshot(git, cwd, beforeAnswerStatus);
+        const answerExtraExcludeSet = new Set(getCasesExtraExcludes(beforeAnswerPlan));
+        const beforeAnswerDeployRel =
+          beforeAnswerDeployIndex?.planFileRel && !isInsideRuntimeDir(beforeAnswerDeployIndex.planFileRel)
+            ? beforeAnswerDeployIndex.planFileRel
+            : null;
+        if (
+          beforeAnswerDeployRel &&
+          !answerExtraExcludeSet.has(beforeAnswerDeployRel)
+        ) {
+          answerExtraExcludeSet.add(beforeAnswerDeployRel);
+        }
+        const answerExtraExcludes = [...answerExtraExcludeSet];
         const beforeAnswerFingerprint =
           typeof git.getWorkingTreeFingerprint === 'function'
             ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: answerExtraExcludes })
@@ -315,6 +353,8 @@ export async function runStage2RefineMain(ctx) {
           prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds, {
             casesFile: beforeAnswerCasesRel,
             prdEnabled: state.prdEnabled,
+            deployEnabled: isDeployRequested(),
+            deployPlanFile: beforeAnswerDeployIndex?.planFileRel || null,
             ...getPromptFlags(),
           }),
           schemaName: `refine-answer-r${round}`,
@@ -334,6 +374,18 @@ export async function runStage2RefineMain(ctx) {
               !pathChangedBeforeCall(beforeAnswerChangedSnapshot, rel)
             ) {
               set.add(rel);
+            }
+            if (isDeployRequested()) {
+              const deployIndexAfter = inspectDeployPlanIndex(planAfter, { cwd, config });
+              const deployRel = deployIndexAfter?.planFileRel;
+              if (
+                deployRel &&
+                !isInsideRuntimeDir(deployRel) &&
+                !set.has(deployRel) &&
+                !pathChangedBeforeCall(beforeAnswerChangedSnapshot, deployRel)
+              ) {
+                set.add(deployRel);
+              }
             }
           } catch {
             // fall back to pre-answer excludes
@@ -432,6 +484,7 @@ export async function runStage2RefineMain(ctx) {
         const verifyReady = isVerifyReady(planAfterAnswer, config);
         const liveVerifyReady = isLiveVerifyPlanReady(planAfterAnswer, { cwd, config });
         prdReady = !state.prdEnabled || isPrdFileReady();
+        refreshDeployReadiness(planAfterAnswer);
         const answerLiveReadiness = getLiveReadinessBreakdown(planAfterAnswer);
         const liveCasesReady = answerLiveReadiness.liveCasesReady;
         const liveCoverageReady = answerLiveReadiness.liveCoverageReady;
@@ -448,6 +501,7 @@ export async function runStage2RefineMain(ctx) {
           verifyReady &&
           prdReady &&
           liveVerifyReady &&
+          deployReady &&
           liveCasesReady &&
           liveCoverageReady &&
           (wantsLocked || isFinalRound);
@@ -481,12 +535,12 @@ export async function runStage2RefineMain(ctx) {
 
         if (!locked && wantsLocked) {
           logger.warn(
-            `[${ansStep}] Neo reported locked=true but plan is not ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}) — keeping refine unlocked.`,
+            `[${ansStep}] Neo reported locked=true but plan is not ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, deployReady=${deployReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}) — keeping refine unlocked.`,
           );
         }
         if (!locked && isFinalRound) {
           logger.warn(
-            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}); proceeding to implement with warning.`,
+            `[${ansStep}] Refine final round still not fully ready (open=${remainingOpenCount}, lockedPlan=${lockedPlanReady}, verifyReady=${verifyReady}, prdReady=${prdReady}, liveVerifyReady=${liveVerifyReady}, deployReady=${deployReady}, liveCasesReady=${liveCasesReady}, liveCoverageReady=${liveCoverageReady}); proceeding to implement with warning.`,
           );
         }
         state.refineLocked = locked;
@@ -503,6 +557,7 @@ export async function runStage2RefineMain(ctx) {
             verifyReady,
             prdReady,
             liveVerifyReady,
+            deployReady,
             liveCasesReady,
             liveCoverageReady,
             at: new Date().toISOString(),
@@ -518,6 +573,7 @@ export async function runStage2RefineMain(ctx) {
           verifyReady,
           prdReady,
           liveVerifyReady,
+          deployReady,
           liveCasesReady,
           liveCoverageReady,
           ...(prdUpdatedByNeo ? { prdUpdated: true } : {}),
@@ -551,6 +607,35 @@ export async function runStage2RefineMain(ctx) {
       nextPlannedStep: 'btw_refine',
     });
     if (refineBtw.restart) return { restart: true };
+
+    // Deterministic pre-implement deploy gate (also covers maxRefineRounds=0 and already-locked resumes).
+    if (isDeployRequested()) {
+      const finalPlanText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : getPlanText();
+      refreshDeployReadiness(finalPlanText);
+      if (!deployReady) {
+        const deployErrors =
+          deployGateState?.errors?.length > 0
+            ? [...deployGateState.errors]
+            : ['Deploy Plan is not ready (plan.md ## Deploy Plan / deploy-plan.md)'];
+        state.deployNeedsHuman = {
+          kind: 'deploy_plan_blocked',
+          at: new Date().toISOString(),
+          errors: deployErrors.slice(0, 12),
+          planFile: deployGateState?.info?.planFileRel || deployGateState?.index?.planFileRel || null,
+          hint: '修复 .super-orch/runtime/plan.md 的 ## Deploy Plan 与 deploy-plan.md（或使用 --no-deploy）后运行 super-orch --resume',
+        };
+        state.status = 'needs_human';
+        state.currentStep = 'deploy';
+        saveState(cwd, state);
+        const message = `Deploy plan is not ready (${deployErrors[0] || 'validation failed'}); refusing to enter Stage 3 implement. Fix plan.md ## Deploy Plan / deploy-plan.md or run with --no-deploy, then \`super-orch --resume\`.`;
+        logger.warn(`[preflight] ${message}`);
+        const err = new Error(message);
+        err.needsHuman = true;
+        err.retryable = false;
+        err.deployHuman = true;
+        throw err;
+      }
+    }
 
   return { restart: false };
 }
