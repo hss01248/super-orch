@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_LIVE_FIXTURE_MAX_BYTES, validateLiveTestsDir } from './live-assets.mjs';
 import {
+  DEFAULT_INTROSPECT_REPO_URL,
+  readUserConfig,
+} from './introspect/paths.mjs';
+import {
   DEFAULT_LIVE_CASES_FILE,
   DEFAULT_RUNTIME_DIR,
   LEGACY_RUNTIME_DIR,
@@ -58,6 +62,11 @@ export const DEFAULT_CONFIG = {
   prdGate: 'auto',
   slug: null,
   verbose: false,
+  introspect: 'local',
+  introspectEffort: 'medium',
+  introspectTimeoutMs: 300_000,
+  introspectSync: false,
+  introspectRepoUrl: DEFAULT_INTROSPECT_REPO_URL,
 };
 
 export function readFlowConfig(cwd) {
@@ -92,6 +101,7 @@ function inferEffortFromModelSuffix(model) {
 
 export function resolveConfig(cwd, cliOverrides = {}) {
   const fileCfg = readFlowConfig(cwd);
+  const userCfg = readUserConfig();
   const explicitNeoModel =
     cliOverrides.neoModel !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'neoModel');
   const explicitNeoEffort =
@@ -111,6 +121,7 @@ export function resolveConfig(cwd, cliOverrides = {}) {
     typeof cliOverrides.liveCasesFileExplicit === 'boolean';
   const merged = {
     ...DEFAULT_CONFIG,
+    ...userCfg,
     ...fileCfg,
   };
 
@@ -251,7 +262,47 @@ export function resolveConfig(cwd, cliOverrides = {}) {
     merged.prdDir = DEFAULT_CONFIG.prdDir;
   }
 
+  merged.introspect = normalizeIntrospectMode(merged.introspect);
+  merged.introspectEffort = normalizeIntrospectEffort(merged.introspectEffort);
+  merged.introspectTimeoutMs = clampInt(
+    merged.introspectTimeoutMs,
+    100,
+    60 * 60 * 1000,
+    DEFAULT_CONFIG.introspectTimeoutMs,
+  );
+  merged.introspectSync = normalizeIntrospectSync(merged.introspectSync);
+  merged.introspectRepoUrl =
+    typeof merged.introspectRepoUrl === 'string' && merged.introspectRepoUrl.trim()
+      ? merged.introspectRepoUrl.trim().replace(/\/+$/, '')
+      : DEFAULT_CONFIG.introspectRepoUrl;
+
   return merged;
+}
+
+export function normalizeIntrospectMode(value) {
+  if (value === false) return 'off';
+  if (value === true) return 'auto';
+  const cleaned = String(value ?? '').trim().toLowerCase();
+  if (!cleaned) return DEFAULT_CONFIG.introspect;
+  if (cleaned === 'none' || cleaned === 'disabled' || cleaned === 'false' || cleaned === '0') return 'off';
+  if (['local', 'auto', 'always', 'off'].includes(cleaned)) return cleaned;
+  return DEFAULT_CONFIG.introspect;
+}
+
+function normalizeIntrospectEffort(value) {
+  const cleaned = normalizeEffort(value ?? '');
+  if (!cleaned) return DEFAULT_CONFIG.introspectEffort || 'medium';
+  return cleaned;
+}
+
+function normalizeIntrospectSync(value) {
+  if (value === true || value === false) return value;
+  if (typeof value === 'string') {
+    const cleaned = value.trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(cleaned)) return true;
+    if (['0', 'false', 'no', 'off', ''].includes(cleaned)) return false;
+  }
+  return Boolean(value);
 }
 
 function clampInt(value, min, max, fallback) {
@@ -403,6 +454,7 @@ export function resolveStageNeo(config, stageLabel = '') {
 export const DEFAULT_STAGE_CODER_EFFORT = {
   sync_prd: 'low',
   report: 'low',
+  introspect: 'medium',
   live_verify: 'high',
   fix_2: 'high',
   fix_3: 'high',

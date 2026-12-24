@@ -157,6 +157,12 @@ import { createReplanCoderHelpers } from './pipeline/runtime/replan-coder.mjs';
 import { createAuditFixHelpers } from './pipeline/stages/audit-fix-helpers.mjs';
 import { runInputGate } from './pipeline/stages/stage2b-input-gate.mjs';
 import { runStages3To6 } from './pipeline/stages/stage3-6-code.mjs';
+import {
+  isIntrospectDisabled,
+  prepareLayer2SnapshotIfTriggered,
+  runLayer1Introspection,
+} from './introspect/terminal.mjs';
+import { renderIntrospectDigest } from './introspect/analyze.mjs';
 
 export {
   hasRealLockedPlan,
@@ -696,6 +702,11 @@ export async function runPipeline({
       message: safeErrMessage,
       at: new Date().toISOString(),
     };
+    if (err.needsHuman) {
+      state.pausedAt = state.error.at;
+    } else if (state.status === 'circuit_broken' || state.status === 'failed') {
+      state.finishedAt = state.error.at;
+    }
     state.errorHistory = Array.isArray(state.errorHistory) ? state.errorHistory : [];
     state.errorHistory.push({
       status: state.status,
@@ -888,6 +899,59 @@ export async function runPipeline({
           : 'Fix the issue and run `super-orch --resume` to continue from this checkpoint.',
       );
     }
+    let introspectionDigest = null;
+    if (
+      (state.status === 'circuit_broken' || state.status === 'failed') &&
+      !isIntrospectDisabled(config, state)
+    ) {
+      try {
+        ensureRedactionValuesInitialized();
+        const layer1 = runLayer1Introspection({
+          cwd,
+          state,
+          config,
+          redactValues: currentRedactionValues,
+        });
+        if (!layer1.introspectWrite?.ok) {
+          try {
+            logger.warn(`[introspect] Failed to write introspect.json: ${layer1.introspectWrite?.error || 'unknown error'}`);
+          } catch {
+            // ignore logging failure
+          }
+        }
+        saveState(cwd, state);
+        let snapshot = null;
+        try {
+          snapshot = prepareLayer2SnapshotIfTriggered({
+            cwd,
+            state,
+            analysis: layer1.analysis,
+            config,
+            redactValues: currentRedactionValues,
+          });
+        } catch (snapshotErr) {
+          try {
+            logger.warn(`[introspect] Failed to stage Layer 2 snapshot (non-fatal): ${snapshotErr.message}`);
+          } catch {
+            // ignore logging failure
+          }
+        }
+        if (snapshot) {
+          err.introspectJobDir = snapshot.jobDir;
+          err.introspectSync = Boolean(config.introspectSync);
+        }
+        introspectionDigest = renderIntrospectDigest(layer1.analysis, {
+          jobId: snapshot?.jobId || null,
+          mode: config.introspect,
+        });
+      } catch (introspectErr) {
+        try {
+          logger.warn(`[introspect] Failure-path introspection failed (non-fatal): ${introspectErr.message}`);
+        } catch {
+          // ignore logging failure
+        }
+      }
+    }
     try {
       const partialStatsBlock = renderStatsTables(computeRunStats(state), {
         title: 'Super-Orch 执行统计（未完成）',
@@ -898,6 +962,14 @@ export async function runPipeline({
       }
     } catch {
       // stats rendering must never mask the original failure
+    }
+    if (introspectionDigest) {
+      try {
+        if (typeof logger.block === 'function') logger.block(`\n${introspectionDigest}`);
+        else logger.info(introspectionDigest);
+      } catch {
+        // digest rendering must never mask the original failure
+      }
     }
     if (stage7Human) {
       try {

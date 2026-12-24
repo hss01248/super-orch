@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "description": "Cross-provider deterministic dual-model AI coding orchestrator for Orca (frontier planner/auditor + fast coder)",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hss01248/super-orch.git"
+  },
   "keywords": [
     "ai-coding",
     "agentic-workflow",
@@ -19,7 +23,7 @@
     "super-orch": "./bin/super-orch.mjs"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --import ./test/helpers/test-env-setup.mjs --test test/*.test.mjs",
     "install-skill": "node scripts/install-skill.mjs"
   },
   "engines": {

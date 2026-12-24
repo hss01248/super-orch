@@ -50,6 +50,8 @@ export function parseArgs(argv) {
     prdGate: undefined,
     slug: undefined,
     verbose: undefined,
+    introspect: undefined,
+    introspectSync: undefined,
     title: 'Super-Orch',
   };
 
@@ -97,6 +99,10 @@ export function parseArgs(argv) {
     else if (arg === '--prd-gate') opts.prdGate = 'always';
     else if (arg === '--no-prd-gate') opts.prdGate = 'never';
     else if (arg === '--no-replan') opts.maxReplans = 0;
+    else if (arg === '--introspect' && argv[i + 1]) opts.introspect = argv[++i];
+    else if (arg.startsWith('--introspect=')) opts.introspect = arg.slice('--introspect='.length);
+    else if (arg === '--no-introspect') opts.introspect = 'off';
+    else if (arg === '--introspect-sync') opts.introspectSync = true;
     else if (arg === '--verbose' || arg === '-v') opts.verbose = true;
     else if (arg === '--task' && argv[i + 1]) opts.task = argv[++i];
     else if (arg === '--verify' && argv[i + 1]) opts.verify = argv[++i];
@@ -175,6 +181,8 @@ USAGE
   super-orch --stats                Aggregate per-model duration & token stats across archive/*/state.json
   super-orch btw <status|validate|submit|list|cancel> [--dir <path>] [--json]
                                     Lock-free mid-run /super-orch-btw mailbox management (never acquires run.lock)
+  super-orch retro [summary|status|run|backfill|proposals|config|export-issue] [options]
+                                    Lock-free Layer 1/2/3 introspection, proposal triage, export-issue & backfill (never acquires run.lock)
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
@@ -228,6 +236,9 @@ OPTIONS
   --no-archive                    Skip archiving artifacts under archive/
   --verbose, -v                   Print every individual read/edit/shell tool call without collapsing
   --no-standalone                 Connect opencode to background service instead of --standalone
+  --introspect <mode>             Self-introspection mode: local|auto|always|off (default: local from ~/.super-orch/config.json)
+  --no-introspect                 Disable introspection (same as --introspect off)
+  --introspect-sync               Run Layer 2 deep introspection synchronously after lock release (default: detached async)
   --title "<tab title>"           Orca managed terminal tab title when using --spawn
   -h, --help                      Show this help
 `.trim());

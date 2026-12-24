@@ -9,6 +9,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const skills = [
   { name: 'super-orch', src: path.join(repoRoot, 'skill', 'super-orch', 'SKILL.md') },
   { name: 'super-orch-btw', src: path.join(repoRoot, 'skill', 'super-orch-btw', 'SKILL.md') },
+  { name: 'super-orch-retro', src: path.join(repoRoot, 'skill', 'super-orch-retro', 'SKILL.md') },
 ];
 
 for (const skill of skills) {
@@ -18,7 +19,14 @@ for (const skill of skills) {
   }
 }
 
-const home = os.homedir();
+let argHome = null;
+for (let i = 2; i < process.argv.length; i += 1) {
+  const arg = process.argv[i];
+  if (arg === '--home' && process.argv[i + 1]) argHome = process.argv[++i];
+  else if (arg.startsWith('--home=')) argHome = arg.slice('--home='.length);
+}
+
+const home = path.resolve(argHome || process.env.SUPER_ORCH_SKILL_HOME || os.homedir());
 const skillRoots = [
   path.join(home, '.agents', 'skills'),
   path.join(home, '.gemini', 'config', 'skills'),

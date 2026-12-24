@@ -5,6 +5,19 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 
+// Fallback isolation for direct single-file runs that bypass the preload script.
+if (!process.env.SUPER_ORCH_HOME) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'super-orch-home-test-'));
+  process.env.SUPER_ORCH_HOME = dir;
+  process.on('exit', () => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best-effort temp cleanup on exit
+    }
+  });
+}
+
 import { diffConfigs, mergeResumeConfig, pickSavedConfig, resolveConfig } from '../../src/config.mjs';
 import {
   buildLiveStageAssetEnv,

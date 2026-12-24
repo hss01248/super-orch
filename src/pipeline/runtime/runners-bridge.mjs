@@ -22,6 +22,7 @@ import {
   writeBtwResult,
 } from '../../btw.mjs';
 import {
+  classifyError,
   createTypedError,
   isInvalidSessionError,
   withSmartRetry,
@@ -49,6 +50,17 @@ export function localizePromptPaths(prompt, cwd) {
     out = out.replaceAll(DEFAULT_LIVE_TESTS_DIR, liveTestsInfo.relPath);
   }
   return out;
+}
+
+function resolveErrorCategory(err) {
+  if (!err || typeof err !== 'object') return 'unknown';
+  const direct = err.errorCategory || err.category || err.errorKind || err.kind;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  try {
+    return classifyError(err).category || 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 export function createRunnerBridge(ctx) {
@@ -233,6 +245,8 @@ export function createRunnerBridge(ctx) {
             stage: stageLabel,
             runner: 'agy',
             model: stageNeoModel,
+            effort: stageNeoEffort ?? config.neoEffort ?? null,
+            sessionReused: false,
             kind: 'model',
             attempt,
             durationSec,
@@ -240,6 +254,7 @@ export function createRunnerBridge(ctx) {
             requestCount: res?.requestCount ?? null,
             toolCount: res?.toolCount ?? null,
             ok: true,
+            errorCategory: null,
           });
           if (logger) logger.ok(formatCallSummary(recorded));
           return res;
@@ -249,6 +264,8 @@ export function createRunnerBridge(ctx) {
             stage: stageLabel,
             runner: 'agy',
             model: stageNeoModel,
+            effort: stageNeoEffort ?? config.neoEffort ?? null,
+            sessionReused: false,
             kind: 'model',
             attempt,
             durationSec: (Date.now() - attemptStartedAt) / 1000,
@@ -257,6 +274,7 @@ export function createRunnerBridge(ctx) {
             toolCount: err?.toolCount ?? null,
             ok: false,
             error: err?.message,
+            errorCategory: resolveErrorCategory(err),
           });
           throw err;
         }
@@ -353,13 +371,15 @@ export function createRunnerBridge(ctx) {
         }
 
         const attemptStartedAt = Date.now();
+        const attemptEffort = resolveStageCoderEffort(config, stageLabel);
+        const attemptSessionReused = Boolean(attemptSessionId);
         try {
           const localizedAttemptPrompt = localizePromptPaths(attemptPrompt, cwd);
           const res = await opencode({
             cwd,
             prompt: localizedAttemptPrompt,
             model: config.coderModel,
-            effort: resolveStageCoderEffort(config, stageLabel),
+            effort: attemptEffort,
             sessionId: attemptSessionId,
             standalone: config.standalone,
             title: attempt > 0 ? `${title} [retry #${attempt}]` : title,
@@ -385,6 +405,8 @@ export function createRunnerBridge(ctx) {
             stage: stageLabel,
             runner: 'opencode',
             model: config.coderModel,
+            effort: attemptEffort,
+            sessionReused: attemptSessionReused,
             kind: 'model',
             attempt,
             durationSec,
@@ -392,6 +414,7 @@ export function createRunnerBridge(ctx) {
             requestCount: res?.requestCount ?? null,
             toolCount: res?.toolCount ?? null,
             ok: true,
+            errorCategory: null,
           });
           if (logger) logger.ok(formatCallSummary(recorded));
           return res;
@@ -401,6 +424,8 @@ export function createRunnerBridge(ctx) {
             stage: stageLabel,
             runner: 'opencode',
             model: config.coderModel,
+            effort: attemptEffort,
+            sessionReused: attemptSessionReused,
             kind: 'model',
             attempt,
             durationSec: (Date.now() - attemptStartedAt) / 1000,
@@ -409,6 +434,7 @@ export function createRunnerBridge(ctx) {
             toolCount: err?.toolCount ?? null,
             ok: false,
             error: redactCallText(err?.message),
+            errorCategory: resolveErrorCategory(err),
           });
           if (attemptSessionId && isInvalidSessionError(err)) {
             // Saved/resumed session no longer exists (e.g. stale ctx.state from another run): drop it and

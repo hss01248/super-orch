@@ -545,6 +545,8 @@ Orca Mobile 推荐通知配置（仅在启用上述 opt-in 时相关）：**启�
 | `--live-fixture-max-bytes <n>` | `1048576` | 单个生成 fixture 体积上限（1024..52428800），超出则分流 `local_big` 或显式可写外部根 |
 | `--keep-wip` | `false` | 保留临时 `super-orch-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
+| `--introspect <mode>` / `--no-introspect` | `local`（用户级配置） | 自省模式：`local`（默认，仅 Layer 1 0ms/0 token）/ `auto`（强信号触发 Layer 2）/ `always` / `off` |
+| `--introspect-sync` | `false` | 终态释放 `run.lock` 后同步等待 Layer 2 深度自省完成（默认 detached 异步） |
 
 ---
 
@@ -584,3 +586,34 @@ super-orch/
 - **隔离 `.super-orch/runtime/` 避免 `git add` 冲突**：自动写入仓库 `.git/info/exclude`，打 WIP checkpoint 时显式排除 `.super-orch/runtime/` 与自定义非 `.super-orch/runtime/` cases 文件（`git reset -q HEAD -- .ai <casesRelPath>`，且 fingerprint/status/hasWorkingChanges 均支持 `extraExcludes` pathspec），收尾默认 `git reset --soft`，且在 `ROLLBACK_AND_REPLAN` 时使用 `git clean -fd -e .ai`（绝不传 `-x`），确保 `.super-orch/runtime/` 过程文件、归档与 `.super-orch/runtime/live-inputs.local.env` 永不误删/误归档。
 - **双超时 + 进程树清理 + 会话续接**：用 `idleTimeoutMs`（默认 5m）抓真卡死、用 `stepTimeoutMs`（默认 45m）防误杀大任务；超时时及收到 `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK` 时在 Windows 用 `taskkill /pid <pid> /T /F` 彻底清子进程树（verify 命令超时同样清理整棵进程树）；首条 NDJSON 即落盘 `sessionID`，瞬态中断或超时后最多自动重试 2 次并优先续聊原会话（连续静默卡死第 2 次切换全新会话脱困；保存的会话失效/过期时自动降级全新会话重试），认证/额度/参数类不可重试错误立刻 Fail-Fast。
 - **并发锁与中断落盘**：每个 Worktree 的运行持有 `.super-orch/runtime/run.lock`（PID + 模式），活动进程存活时拒绝第二个 Super-Orch 并发写入；异常/硬退出残留的死 PID 锁会被下次启动自动接管。收到终止信号时先把 `state.status = "paused"` 与 `errorHistory` 原子落盘再退出，之后可直接 `--resume`。
+
+---
+
+## 九、三层工作流自省与持续改进（Introspect & Retro）
+
+Super-Orch 在每次运行终态（`completed` / `circuit_broken` / `failed`）自动执行项目无关的三层自省闭环，所有自省产物严格保存在 `.super-orch/runtime/introspect.json` 与用户级 `~/.super-orch/`，**永不进入业务源码、Git 提交、`report.md` 或 `docs/dev-reports/` 正式报告**；`needs_human` / `paused` 仅记录 `pausedAt` 与人工等待耗时，不触发自省。
+
+### Layer 1：0ms / 0 Token 确定性自省（默认启用）
+
+- 终态自动汇总时间、Token、质量/护栏指标（含 `runId`、`workflowVersion`/`workflowCommit`、每次调用的 `effort`/`sessionReused`/`errorCategory` 与 `humanWaitSec`），计算 0–100 `healthScore`，检测时间/Token/质量异常标签（`wall_vs_active_gap`、`verify_bottleneck`、`thinking_bloat`、`cache_miss_heavy`、`tool_chatter`、`audit_slow_converge`、`plan_escape`、`guard_violation`、`live_verify_churn`、`steering_rework` 等）。
+- 写入 `.super-orch/runtime/introspect.json`（并随运行归档进 `archive/*/introspect.json`），在 `.super-orch/runtime/summary.md` 追加 `## Workflow Introspection` 小节，终端在统计表后打印 3–5 行自省速览；同时向用户级台账 `~/.super-orch/telemetry/runs.jsonl` 追加脱敏记录（按 `runId` + `deltaCycle` 幂等去重）。
+- 默认模式 `introspect: "local"`：**零额外模型调用、零联网、零后台进程**，保证开源用户零惊喜与零额外成本。
+
+### Layer 2：物理隔离异步 AI 深度自省（opt-in）
+
+- 通过用户级 `~/.super-orch/config.json` 或 CLI `--introspect auto|always|local|off` 启用：`auto` 仅在工作流出现强信号（非成功终态、动态重规划、审计进入第二轮及以上或首轮存在阻塞项/未复审告警、真实验收修复或分诊、源码/受保护文件护栏触发、瞬态重试损耗、无效令牌浪费占比 ≥20%、或同时命中两项及以上中度耗时/令牌异常）时触发；`always` 始终触发。
+- 终态收尾时同步生成隔离快照到 `~/.super-orch/introspect/jobs/<runId>/`（仅含脱敏 `bundle.json` 与 `artifacts/` 摘要：剥离 fenced code block、unified diff hunk、代码型反引号片段、本地绝对路径、非白名单业务文件路径与密钥；单文件 ≤8KB、总快照 ≤60KB；`job.json` 仅作本地控制元数据，不注入模型 prompt）。
+- 主流程在 `finally` 中**先释放 `run.lock` 与资源锁**，之后再以 `detached: true, windowsHide: true, stdio: 'ignore'` 后台拉起 `super-orch retro _worker --job <jobDir>`（或 `--introspect-sync` 同步等待）；worker 以 `cwd = jobDir` 运行 `opencode`（`effort: medium`，5 分钟超时），只读取当前隔离目录，诊断 workflow 层面根因与改进提案，输出至 `~/.super-orch/introspect/reports/<YYYY-MM-DD>-<slug>-<runId>.{md,json}`，按归一化 `fingerprint` 去重合并进 `~/.super-orch/proposals/proposals.json`，并尽量回写 `introspect-ai.md` 到运行归档目录。失败/超时静默记录 `job.json: failed` 与 `error.log`，绝不影响主流程退出码。
+
+### Layer 3：`super-orch retro` 无锁 CLI、匿名 Issue 导出与 `/super-orch-retro` 技能
+
+- 用户级配置文件 `~/.super-orch/config.json`（支持 `SUPER_ORCH_HOME` 覆盖根目录）可配置 `introspect`（`local|auto|always|off`，默认 `local`）、`introspectEffort`（默认 `medium`）、`introspectTimeoutMs`（默认 `300000`）、`introspectRepoUrl`（默认 `https://github.com/hss01248/super-orch`）；优先级 `CLI > 项目 flow.json > ~/.super-orch/config.json > 默认值`，`--resume` 继续沿用运行快照。例如启用 Layer 2：`super-orch retro config set introspect auto`（或单次 `--introspect auto` / `--introspect always`）。
+- `super-orch retro` 全部子命令**无锁（绝不获取 `run.lock`）**，可随时与正在运行的管线并行：
+  - `super-orch retro [summary] [--last 7d] [--since <date>] [--repo <name>] [--all-repos] [--by-version] [--all] [--json]`：跨仓库/跨版本聚合健康分、异常 Top、失败率、Token 与提案看板（默认聚焦当前仓库；`--all-repos` 跨仓库；默认隐藏 `dismissed` 提案，`--all` 或 `--status dismissed` 显式显示）。
+  - `super-orch retro status [--all] [--json]`：本机台账、Layer 2 job 状态、报告数量与提案状态总览。
+  - `super-orch retro run [<runId>] [--dir <path>] [--layer 1|2] [--sync] [--force] [--json]`：重算历史/当前运行的 Layer 1 并幂等更新台账；`--layer 2` 显式绕过默认 `local` 生成隔离快照并触发深度自省（`--force` 覆盖既有完成报告；`--sync` 同步等待，否则异步 detached）。
+  - `super-orch retro backfill [--dir <path>] [--json]`：扫描 `.super-orch/runtime/archive/*/state.json` 与旧版 `.ai/archive/*/state.json` 幂等补齐历史台账（缺失 `runId` 合成 `legacy-<archiveName>`）。
+  - `super-orch retro proposals list|show|set ...`：查看/筛选提案，并将状态更新为 `open|accepted|dismissed|implemented`（`list` 默认隐藏 `dismissed`）。
+  - `super-orch retro config [list|get <key>|set <key> <value>|unset <key>]`：读写用户级 `~/.super-orch/config.json`（仅允许白名单键）。
+  - `super-orch retro export-issue <proposal-id|run-id> [--out <file>] [--json]`：生成严格全局匿名化 GitHub Issue Markdown 与预填 `issues/new` URL，全局清除仓库名、slug、归档路径、本地/家目录绝对路径、用户名、非 `super-orch` URL、密钥及一切未命中 `super-orch` 自身显式模块白名单的路径（业务路径统一替换为 `[redacted-path]` 或 `workflow/general`），URL 超长时自动安全截断 query body，并提醒人工审阅后手动提交（绝不自动创建 Issue）。
+- 全局技能 `skill/super-orch-retro/SKILL.md`（`npm run install-skill` 与 `super-orch`/`super-orch-btw` 一并安装到 `~/.agents/skills/`、`~/.gemini/config/skills/`）：`/super-orch-retro` 引导 Neo 使用 `super-orch retro summary --by-version --json` 与 `proposals list --json` 做跨仓库/跨版本复盘，通过交互式卡片逐条 triage P0/P1/P2 提案、更新提案状态，并把采纳的改进写入目标仓库 `.super-orch/runtime/plan.md`（**写入计划即停止**，不自动实施）。
