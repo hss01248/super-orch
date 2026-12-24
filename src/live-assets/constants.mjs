@@ -169,7 +169,17 @@ export function isExcludedSecretValue(value) {
   if (/^\$|^%[A-Za-z_][A-Za-z0-9_]*%$|^<[^>]+>$/.test(v)) return true;
   if (/\$\{?[A-Za-z_][A-Za-z0-9_]*/.test(v)) return true;
   if (/^(?:env|environment|process\.env|os\.environ)[:./]/i.test(v)) return true;
-  if (/^(?:your|example|sample|placeholder|redacted|token|tokens|credential|credentials|auth|authorization|header|secret|password|xxx+|\*+)/i.test(v)) {
+  if (/^(?:your|example|sample|placeholder|redacted|dummy|fake|test|change[_-]?me)(?:[_\-:\s.]|$)/i.test(v)) {
+    return true;
+  }
+  if (
+    /^(?:token|tokens|credential|credentials|auth|authorization|header|secret|password)(?:[_-]?(?:xxx+|placeholder|redacted|example|sample|here|dummy|fake))?$/i.test(
+      v,
+    )
+  ) {
+    return true;
+  }
+  if (/^(?:xxx+|\*+)$/i.test(v)) {
     return true;
   }
   // Bare UPPER_SNAKE env variable names (e.g. DB_PASSWORD) are key references, not literals.

@@ -65,7 +65,8 @@ async function main() {
   }
   if (argv[0] === 'retro') {
     const { handleRetroCli } = await import('../src/cli/retro-cli.mjs');
-    await handleRetroCli(argv.slice(1), cwd);
+    const retroRes = await handleRetroCli(argv.slice(1), cwd);
+    if (retroRes && retroRes.ok === false) process.exitCode = 1;
     return;
   }
   const opts = parseArgs(argv);
@@ -372,6 +373,14 @@ async function main() {
     if (!rollbackState) {
       throw new Error(`No ${getRuntimeRelPath(cwd, 'state.json')} found to rollback.`);
     }
+    const rollbackDeployable =
+      ['passed', 'failed', 'rolled_back'].includes(String(rollbackState.deployStatus || '')) ||
+      rollbackState.deployNeedsHuman?.kind === 'deploy_failed';
+    if (!rollbackDeployable) {
+      throw new Error(
+        `Refusing to roll back: no deployable state found (deployStatus=${rollbackState.deployStatus || 'none'}). Rollback requires a previous passed/failed deployment.`,
+      );
+    }
     const rollbackConfig = rollbackState.config
       ? mergeResumeConfig(cwd, rollbackState.config, cliOverrides)
       : resolveConfig(cwd, cliOverrides);
@@ -386,12 +395,15 @@ async function main() {
         logger,
       });
       const savedState = loadState(cwd) || rollbackState;
-      savedState.deployCommit = result.commit || savedState.deployCommit || null;
+      // Keep the original deployed commit immutable for audit; record rollback HEAD separately.
+      savedState.deployCommit = savedState.deployCommit || result.commit || null;
       savedState.deployRollbackRef =
         result.rollbackRef || result.commit || savedState.deployRollbackRef || null;
+      savedState.deployRollbackCommit = result.commit || savedState.deployRollbackRef || null;
       savedState.deployTarget =
         result.target || savedState.deployTarget || result.planInfo?.metadata?.environment || null;
       savedState.deployGateApproved = false;
+      savedState.deployGateApprovalFingerprint = null;
       const planText = fs.existsSync(getRuntimePath(cwd, 'plan.md'))
         ? fs.readFileSync(getRuntimePath(cwd, 'plan.md'), 'utf8')
         : '';
@@ -548,6 +560,8 @@ async function main() {
         const at = new Date().toISOString();
         st.status = 'paused';
         st.pausedAt = at;
+        st.deployGateApproved = false;
+        st.deployGateApprovalFingerprint = null;
         st.error = {
           step: st.currentStep,
           message: `Interrupted by ${signal} — run \`super-orch --resume\` to continue.`,

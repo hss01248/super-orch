@@ -444,7 +444,8 @@ export async function runFinalize(ctx) {
             `Committed final changes to current worktree: ${String(commitRes.commit || '').slice(0, 8)} (${commitRes.filesCount} file(s))`,
           );
         } else {
-          state.finalCommit = null;
+          // Preserve the current HEAD when there is nothing new to commit (e.g. manual commit before --resume).
+          state.finalCommit = commitRes.commit || state.finalCommit || null;
           delete state.finalCommitError;
           recordStepResult(state, 'commit', {
             skipped: true,
@@ -467,6 +468,48 @@ export async function runFinalize(ctx) {
 
     const deployOut = await runStage8Deploy(ctx);
     if (deployOut?.restart) return { restart: true };
+
+    // Deploy result is appended to the formal report after the code commit; commit that tracked change
+    // so a successful/rolled-back deploy does not leave the worktree dirty.
+    if (
+      config.autoCommit !== false &&
+      ['passed', 'rolled_back'].includes(state.deployStatus) &&
+      git.isGitRepo(cwd) &&
+      typeof git.createFinalCommit === 'function' &&
+      typeof git.getStatusShort === 'function'
+    ) {
+      try {
+        const postDeployStatus = String(
+          git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() }) || '',
+        ).trim();
+        if (postDeployStatus) {
+          const commitExcludes =
+            typeof getCasesExtraExcludes === 'function'
+              ? getCasesExtraExcludes(getPlanText())
+              : getLocalLiveExcludes();
+          const deployDocRes = git.createFinalCommit(
+            cwd,
+            `docs(${slug}): record deploy result`,
+            {
+              body: [
+                `Deploy: ${state.deployStatus}`,
+                state.deployCommit ? `Deploy Commit: ${state.deployCommit}` : null,
+                state.deployRollbackRef ? `Rollback Ref: ${state.deployRollbackRef}` : null,
+              ].filter(Boolean).join('\n'),
+              extraExcludes: commitExcludes,
+            },
+          );
+          if (deployDocRes.committed) {
+            state.deployResultCommit = deployDocRes.commit;
+            logger.ok(
+              `Committed deploy result docs: ${String(deployDocRes.commit || '').slice(0, 8)} (${deployDocRes.filesCount} file(s))`,
+            );
+          }
+        }
+      } catch (deployDocErr) {
+        logger.warn(`[finalize] Failed to commit deploy result docs: ${deployDocErr?.message || deployDocErr}`);
+      }
+    }
 
     state.status = 'completed';
     state.currentStep = null;

@@ -404,7 +404,10 @@ test('deploy plan: index parsing, path safety, placeholders, extended credential
     const assignWarnings = detectDeploySecretWarnings('api_key = "AbCdEf123456"', 'Plan');
     assert.ok(assignWarnings.some((w) => /secret assignment/i.test(w)));
     assert.ok(detectDeploySecretWarnings('token: super-token-value-123', 'Plan').length > 0);
+    assert.ok(detectDeploySecretWarnings('password=password123!', 'Plan').length > 0);
+    assert.ok(detectDeploySecretWarnings('TOKEN: token_9f8a7b6c5d4e3f2a', 'Plan').length > 0);
     assert.ok(detectDeploySecretWarnings('secret: <your-secret-here>', 'Plan').length === 0);
+    assert.ok(detectDeploySecretWarnings('password: your_password_here', 'Plan').length === 0);
     assert.ok(detectDeploySecretWarnings('api_key: ${API_KEY}', 'Plan').length === 0);
     assert.ok(detectDeploySecretWarnings('密钥: 明文密钥值', 'Plan').length > 0);
     assert.ok(
@@ -632,6 +635,33 @@ test('deploy engine: health-check contract, deterministic execution, rollback, d
     assert.equal(fs.existsSync(path.join(dir, 'ai-deploy-ran.txt')), true);
     assert.match(fs.readFileSync(aiOnly.reportPath, 'utf8'), /passed/);
 
+    // AI Check parsing is fail-closed for ambiguous/negative text and non-passing objects.
+    fs.rmSync(path.join(dir, 'ai-deploy-ran.txt'), { force: true });
+    const aiFailText = await runDeployEngine({
+      cwd: dir,
+      config,
+      onAiCheck: async () => 'Health check not passed: HTTP 500',
+    });
+    assert.equal(aiFailText.status, 'failed');
+    assert.equal(aiFailText.failedStage, 'ai_check');
+    fs.rmSync(path.join(dir, 'ai-deploy-ran.txt'), { force: true });
+    const aiFailObject = await runDeployEngine({
+      cwd: dir,
+      config,
+      onAiCheck: async () => ({ summary: '未通过' }),
+    });
+    assert.equal(aiFailObject.status, 'failed');
+    assert.equal(aiFailObject.failedStage, 'ai_check');
+    fs.rmSync(path.join(dir, 'ai-deploy-ran.txt'), { force: true });
+    const aiFailStatus = await runDeployEngine({
+      cwd: dir,
+      config,
+      onAiCheck: async () => ({ status: 'unhealthy' }),
+    });
+    assert.equal(aiFailStatus.status, 'failed');
+    assert.equal(aiFailStatus.failedStage, 'ai_check');
+    fs.rmSync(path.join(dir, 'ai-deploy-ran.txt'), { force: true });
+
     // Deterministic health failure: output redacted, exit code captured, no auto rollback.
     fs.rmSync(path.join(dir, 'ai-deploy-ran.txt'), { force: true });
     writeDeployPlan(
@@ -805,6 +835,9 @@ test('pipeline: deploy_plan_blocked hard gate blocks Stage 3 and reports Orca no
     const state = loadState(dir);
     assert.equal(state.status, 'needs_human');
     assert.equal(state.deployNeedsHuman?.kind, 'deploy_plan_blocked');
+    assert.equal(state.deployStatus, 'needs_human');
+    assert.equal(state.deploySummary?.status, 'blocked');
+    assert.equal(state.deploySummary?.kind, 'deploy_plan_blocked');
     assert.ok(!state.completedSteps.includes('implement'));
     const last = orca.calls.at(-1);
     assert.equal(last.unread, true);
@@ -849,6 +882,7 @@ test('pipeline: gated deploy preview pause and single-use --resume approval rese
     assert.equal(state.deployStatus, 'needs_human');
     assert.equal(state.deployNeedsHuman?.kind, 'deploy_gate');
     assert.equal(state.deployGateApproved, false);
+    assert.ok(state.deployNeedsHuman?.approvalFingerprint, 'gate pause must record approval fingerprint');
     assert.equal(state.deployNeedsHuman?.riskLevel, 'low');
     assert.ok(state.deployNeedsHuman?.branch);
     assert.match(String(state.deployNeedsHuman?.summary || ''), /target=staging/);
@@ -1169,6 +1203,15 @@ test('stage8 readonly deploy callback guard refuses source modification and rest
     assert.equal(diagnosePrompts, 1, 'must never auto-retry diagnose');
     assert.equal(metrics.sourceGuardTriggered, 1);
     assert.match(fs.readFileSync(path.join(dir, 'app.js'), 'utf8'), /mimic diagnose tamper/);
+    assert.equal(state.deployStatus, 'failed');
+    assert.equal(state.deployNeedsHuman?.kind, 'deploy_failed');
+    assert.equal(state.deployNeedsHuman?.phase, 'post_deploy');
+    assert.ok(state.deployNeedsHuman?.reportPath && fs.existsSync(state.deployNeedsHuman.reportPath));
+    await assert.rejects(
+      () => runStage8Deploy(ctx),
+      /already ran commands|refusing to auto-retry deploy/i,
+    );
+    assert.equal(diagnosePrompts, 1, 'post-deploy failure must not re-run deploy or diagnose on resume');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1234,7 +1277,9 @@ test('cli --rollback: run.lock protection, rollback execution, state/report/summ
     const after = loadState(dir);
     assert.equal(after.deployStatus, 'rolled_back');
     assert.equal(after.deployNeedsHuman, null);
-    assert.equal(after.deployRollbackRef, after.deployCommit || 'b'.repeat(40));
+    assert.equal(after.deployCommit, 'b'.repeat(40), 'original deployCommit must remain immutable for audit');
+    assert.ok(after.deployRollbackRef && after.deployRollbackRef.length === 40);
+    assert.ok(after.deployRollbackCommit && after.deployRollbackCommit.length === 40);
     assert.match(fs.readFileSync(path.join(runtimeDir(dir), 'report.md'), 'utf8'), /已回滚/);
     assert.equal(
       (fs.readFileSync(path.join(runtimeDir(dir), 'report.md'), 'utf8').match(new RegExp(DEPLOY_SECTION_MARKER, 'g')) || []).length,
@@ -1863,6 +1908,193 @@ test('cli --status exposes full deploy fields', () => {
     assert.equal(json.deployNeedsHuman.kind, 'deploy_failed');
     assert.equal(json.deploySummary.status, 'failed');
     assert.equal(json.deployCancelledByBtw, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deploy engine: gated approval is bound to the commit/plan fingerprint', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    ensureRuntime(dir);
+    writeRuntimePlan(dir, makePlanText({ deployEnabled: true }));
+    writeDeployPlan(
+      dir,
+      makeDeployPlanText({
+        gate: 'gated',
+        deployCommands: ['node -e "console.log(\'gated-fp-ok\')"'],
+        healthCommands: ['node -e "console.log(\'health-ok\')"'],
+      }),
+    );
+    const config = resolveConfig(dir, { deploy: true });
+    const first = await runDeployEngine({ cwd: dir, config });
+    assert.equal(first.status, 'gate');
+    assert.ok(first.approvalFingerprint, 'gate result must include approval fingerprint');
+    const stale = await runDeployEngine({
+      cwd: dir,
+      config,
+      approved: true,
+      approvedFingerprint: 'stale-approval-token',
+    });
+    assert.equal(stale.status, 'gate', 'mismatched approval token must re-gate');
+    assert.equal(stale.ok, false);
+    const valid = await runDeployEngine({
+      cwd: dir,
+      config,
+      approved: true,
+      approvedFingerprint: first.approvalFingerprint,
+    });
+    assert.equal(valid.status, 'passed', JSON.stringify(valid.errors));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeStage8Ctx(dir, config, state, git) {
+  return {
+    cwd: dir,
+    config,
+    state,
+    logger: createLogger(dir, { silent: true }),
+    git,
+    isDone: (stepName) => state.completedSteps.includes(stepName),
+    drainBtwQueue: async () => ({ restart: false }),
+    getCurrentRedactionValues: () => [],
+    ensureRedactionValuesInitialized: () => {},
+    ensureReviewMetrics: () => ({ sourceGuardTriggered: 0, protectedAiRestoredCount: 0 }),
+    getLocalLiveExcludes: () => [],
+    getVerifyInfo: () => ({ source: 'none', commands: [] }),
+  };
+}
+
+test('stage8: skipped deploy can be executed on resume and --no-deploy overrides a passed deploy', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    ensureRuntime(dir);
+    writeRuntimePlan(dir, makePlanText({ deployEnabled: true }));
+    writeDeployPlan(
+      dir,
+      makeDeployPlanText({
+        gate: 'auto',
+        deployCommands: ['node -e "require(\'fs\').writeFileSync(\'resumed-deploy.txt\',\'1\')"'],
+        healthCommands: ['node -e "console.log(\'health-ok\')"'],
+      }),
+    );
+    const git = createGitGuard();
+    const config = resolveConfig(dir, { deploy: true, prd: false, report: false, archive: false });
+    const state = createInitialState(config, { task: 'resume-deploy', mode: 'from-plan', baseCommit: null, startedDirty: false });
+    state.deployEnabled = true;
+    state.deployStatus = 'skipped';
+    state.deployCommit = null;
+    state.completedSteps = ['deploy'];
+    state.steps = { deploy: { skipped: true, reason: 'deploy_disabled' } };
+    state.currentStep = 'deploy';
+    const resumed = await runStage8Deploy(makeStage8Ctx(dir, config, state, git));
+    assert.equal(resumed.status, 'passed', JSON.stringify(resumed));
+    assert.equal(state.deployStatus, 'passed');
+    assert.equal(fs.readFileSync(path.join(dir, 'resumed-deploy.txt'), 'utf8'), '1');
+
+    const overrideConfig = resolveConfig(dir, { deploy: false, prd: false, report: false, archive: false });
+    const passedState = createInitialState(overrideConfig, { task: 'deploy-off', mode: 'from-plan', baseCommit: null, startedDirty: false });
+    passedState.deployEnabled = true;
+    passedState.deployStatus = 'passed';
+    passedState.deployCommit = 'a'.repeat(40);
+    passedState.completedSteps = ['deploy'];
+    passedState.steps = { deploy: { status: 'passed' } };
+    fs.writeFileSync(path.join(runtimeDir(dir), 'deploy-preview.md'), '# stale preview\n', 'utf8');
+    fs.writeFileSync(path.join(runtimeDir(dir), 'deploy-report.md'), '# stale report\n', 'utf8');
+    const skipped = await runStage8Deploy(makeStage8Ctx(dir, overrideConfig, passedState, git));
+    assert.equal(skipped.status, 'skipped');
+    assert.equal(skipped.reason, 'deploy_disabled');
+    assert.equal(passedState.deployStatus, 'skipped');
+    assert.equal(passedState.deployCommit, null);
+    assert.equal(fs.existsSync(path.join(runtimeDir(dir), 'deploy-preview.md')), false);
+    assert.equal(fs.existsSync(path.join(runtimeDir(dir), 'deploy-report.md')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cli --rollback refuses runs that never deployed', () => {
+  const dir = makeTempGitRepo();
+  try {
+    ensureRuntime(dir);
+    writeRuntimePlan(dir, makePlanText({ deployEnabled: true }));
+    writeDeployPlan(
+      dir,
+      makeDeployPlanText({
+        gate: 'auto',
+        rollbackCommands: ['node -e "require(\'fs\').writeFileSync(\'should-not-rollback.txt\',\'1\')"'],
+      }),
+    );
+    const state = createInitialState(resolveConfig(dir, { deploy: true }), {
+      task: 'never-deployed',
+      mode: 'from-plan',
+      baseCommit: null,
+      startedDirty: false,
+    });
+    state.status = 'paused';
+    state.deployStatus = null;
+    saveState(dir, state);
+    const res = spawnSync(process.execPath, [binPath, '--rollback'], { cwd: dir, encoding: 'utf8' });
+    assert.notEqual(res.status, 0);
+    assert.match(`${res.stdout}\n${res.stderr}`, /Refusing to roll back/i);
+    assert.equal(fs.existsSync(path.join(dir, 'should-not-rollback.txt')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: autoCommit + deploy commits deploy result docs and leaves a clean worktree', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    ensureRuntime(dir);
+    writeRuntimePlan(dir, makePlanText({ deployEnabled: true }));
+    writeDeployPlan(
+      dir,
+      makeDeployPlanText({
+        gate: 'auto',
+        deployCommands: ['node -e "console.log(\'deploy-ok\')"'],
+        healthCommands: ['node -e "console.log(\'health-ok\')"'],
+      }),
+    );
+    const config = resolveConfig(dir, {
+      deploy: true,
+      maxRefineRounds: 0,
+      prd: false,
+      report: true,
+      reportDir: 'docs/dev-reports',
+      archive: true,
+      slug: 'deploy-autocommit',
+    });
+    const { deps, git } = makeFakePipelineDeps(dir, {
+      opencode: async (opts) => {
+        if (opts.title === 'Super-Orch implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const deployedFeature = () => 7;\n', 'utf8');
+          return { sessionId: 'ses_impl', text: 'implemented', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title === 'Super-Orch report') {
+          const reportPath = path.join(runtimeDir(dir), 'report.md');
+          fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+          fs.writeFileSync(reportPath, '# 开发报告\n\n## 1. 背景与目标\nDeploy autocommit\n', 'utf8');
+          return { sessionId: 'ses_report', text: 'written', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        return { sessionId: 'ses_other', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+    });
+    const res = await runPipeline({ cwd: dir, config, mode: 'from-plan', deps });
+    const state = res.state;
+    assert.equal(state.status, 'completed');
+    assert.equal(state.deployStatus, 'passed');
+    assert.ok(state.finalCommit);
+    assert.ok(state.deployResultCommit, 'deploy result docs must be committed after deploy');
+    assert.equal(git.getStatusShort(dir), '', 'worktree must be clean after deploy result commit');
+    const formalAbs = path.isAbsolute(state.formalReportPath)
+      ? state.formalReportPath
+      : path.join(dir, state.formalReportPath);
+    assert.match(fs.readFileSync(formalAbs, 'utf8'), new RegExp(DEPLOY_SECTION_MARKER));
+    const subject = execFileSync('git', ['log', '-1', '--pretty=%s'], { cwd: dir, encoding: 'utf8' }).trim();
+    assert.equal(subject, 'docs(deploy-autocommit): record deploy result');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

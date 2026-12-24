@@ -399,9 +399,11 @@ export async function runSingleCommand(
       });
     };
 
+    const MAX_CAPTURE_CHARS = 64 * 1024;
     const append = (chunk) => {
       const s = chunk.toString('utf8');
       output += s;
+      if (output.length > MAX_CAPTURE_CHARS) output = output.slice(-MAX_CAPTURE_CHARS);
       if (logger && !quietSuccessLog) logger.raw(s);
     };
 

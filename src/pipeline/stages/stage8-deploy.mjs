@@ -245,25 +245,15 @@ export async function runStage8Deploy(ctx) {
   const btw = await drainDeploySafetyPoint(ctx);
   if (btw.restart) return { restart: true };
 
-  const terminalStatuses = new Set(['skipped', 'passed', 'rolled_back']);
-  if (
-    typeof isDone === 'function' &&
-    isDone('deploy') &&
-    terminalStatuses.has(state.deployStatus) &&
-    !state.deployNeedsHuman
-  ) {
-    return { restart: false, status: state.deployStatus, skippedExisting: true };
-  }
-
   const deployRequested = config?.deploy === true;
   const cancelled = state.deployCancelledByBtw === true;
-  state.deployEnabled = deployRequested && !cancelled;
 
-  if (cancelled || !deployRequested) {
-    const reason = cancelled ? 'cancelled_by_btw' : 'deploy_disabled';
+  const enterSkipped = (reason) => {
+    state.deployEnabled = false;
     state.deployStatus = 'skipped';
     state.deployNeedsHuman = null;
     state.deployGateApproved = false;
+    state.deployGateApprovalFingerprint = null;
     state.deployCommit = null;
     state.deployRollbackRef = null;
     state.deployTarget = state.deployTarget || null;
@@ -273,27 +263,60 @@ export async function runStage8Deploy(ctx) {
       at: new Date().toISOString(),
     };
     state.currentStep = 'deploy';
+    for (const artifact of ['deploy-preview.md', 'deploy-report.md']) {
+      try {
+        const target = getRuntimePath(cwd, artifact);
+        if (fs.existsSync(target) && fs.statSync(target).isFile()) fs.unlinkSync(target);
+      } catch {
+        // best-effort stale deploy artifact cleanup
+      }
+    }
     recordStepResult(state, 'deploy', { skipped: true, reason });
     persistDeployTerminalState(ctx, { syncReport: true, onlyIfMarkerExists: true });
     if (logger && typeof logger.info === 'function') {
       logger.info(`[deploy] Skipped (${reason}).`);
     }
     return { restart: false, status: 'skipped', reason };
-  }
+  };
 
-  if (state.deployNeedsHuman && state.deployNeedsHuman.phase === 'rollback') {
+  // Cancellation / --no-deploy override always wins, even over a prior terminal deploy state.
+  if (cancelled || !deployRequested) {
+    if (!cancelled && isDone('deploy') && state.deployStatus === 'skipped' && !state.deployNeedsHuman) {
+      return { restart: false, status: 'skipped', skippedExisting: true };
+    }
+    return enterSkipped(cancelled ? 'cancelled_by_btw' : 'deploy_disabled');
+  }
+  state.deployEnabled = true;
+
+  // A deploy command may already have run before an AI Check/Diagnose error; never auto-retry it.
+  if (
+    state.deployNeedsHuman &&
+    (state.deployNeedsHuman.phase === 'rollback' || state.deployNeedsHuman.phase === 'post_deploy')
+  ) {
     state.deployStatus = 'failed';
     state.status = 'needs_human';
     state.currentStep = 'deploy';
     saveState(cwd, state);
     const message =
-      'Previous deploy rollback failed; refusing to re-run deploy on resume. Fix the issue and run `super-orch --rollback`.';
+      state.deployNeedsHuman.phase === 'rollback'
+        ? 'Previous deploy rollback failed; refusing to re-run deploy on resume. Fix the issue and run `super-orch --rollback`.'
+        : 'Previous deploy execution already ran commands and then failed during AI Check/Diagnose; refusing to auto-retry deploy on resume. Inspect deploy-report.md and run `super-orch --rollback` or start a new run.';
     if (logger && typeof logger.err === 'function') logger.err(`[deploy] ${message}`);
     const err = new Error(message);
     err.needsHuman = true;
     err.retryable = false;
     err.deployHuman = true;
     throw err;
+  }
+
+  const terminalStatuses = new Set(['passed', 'rolled_back']);
+  if (
+    typeof isDone === 'function' &&
+    isDone('deploy') &&
+    terminalStatuses.has(state.deployStatus) &&
+    !state.deployNeedsHuman
+  ) {
+    return { restart: false, status: state.deployStatus, skippedExisting: true };
   }
 
   const redactValues = currentRedactionValues(ctx);
@@ -338,6 +361,7 @@ export async function runStage8Deploy(ctx) {
       cwd,
       config,
       approved: state.deployGateApproved === true,
+      approvedFingerprint: state.deployGateApprovalFingerprint || null,
       git,
       logger,
       redactValues,
@@ -347,10 +371,64 @@ export async function runStage8Deploy(ctx) {
     });
   } catch (err) {
     state.deployGateApproved = false;
-    saveState(cwd, state);
+    state.deployGateApprovalFingerprint = null;
+    const failedResult = err && typeof err === 'object' ? err.deployResult : null;
+    if (failedResult && typeof failedResult === 'object') {
+      const errors = Array.isArray(failedResult.errors) ? failedResult.errors.filter(Boolean) : [String(err?.message || err)];
+      const failedStage = failedResult.failedStage || 'ai_check';
+      state.deployStatus = 'failed';
+      state.deployNeedsHuman = {
+        kind: 'deploy_failed',
+        phase: 'post_deploy',
+        failedStage,
+        failedCommand: failedResult.failedCommand || null,
+        exitCode: failedResult.exitCode ?? null,
+        timedOut: Boolean(failedResult.timedOut),
+        errors,
+        diagnose: failedResult.diagnose || null,
+        previewPath: failedResult.previewPath || null,
+        reportPath: failedResult.reportPath || null,
+        at: new Date().toISOString(),
+        hint: '部署命令可能已执行，但 AI Check/Diagnose 失败；不会自动重试部署。请查看 deploy-report.md，然后运行 super-orch --rollback 或重新开始运行',
+      };
+      state.deploySummary = {
+        status: 'failed',
+        failedStage,
+        failedCommand: failedResult.failedCommand || null,
+        exitCode: failedResult.exitCode ?? null,
+        target: state.deployTarget || null,
+        commit: state.deployCommit || null,
+        error: errors[0] || 'deploy failed',
+        at: new Date().toISOString(),
+      };
+      state.currentStep = 'deploy';
+      state.status = 'needs_human';
+      recordStepResult(state, 'deploy', {
+        status: 'failed',
+        target: state.deployTarget || null,
+        commit: state.deployCommit || null,
+        failedStage,
+        failedCommand: failedResult.failedCommand || null,
+        exitCode: failedResult.exitCode ?? null,
+        reportPath: failedResult.reportPath || null,
+      });
+      try {
+        persistDeployTerminalState(ctx, {
+          syncReport: true,
+          planFileRel: failedResult.planInfo?.planFileRel || state.deployPlanFile || null,
+          includeFormalReport: false,
+          extraRedactValues: currentRedactionValues(ctx),
+        });
+      } catch {
+        saveState(cwd, state);
+      }
+    } else {
+      saveState(cwd, state);
+    }
     throw err;
   }
   state.deployGateApproved = false;
+  state.deployGateApprovalFingerprint = null;
 
   const planInfo = result.planInfo || null;
   const target = result.target || planInfo?.metadata?.environment || state.deployTarget || null;
@@ -392,6 +470,7 @@ export async function runStage8Deploy(ctx) {
       summary: gateDetails.summary,
       previewPath: result.previewPath || null,
       reportPath: result.reportPath || null,
+      approvalFingerprint: result.approvalFingerprint || null,
       at: new Date().toISOString(),
       hint: '审查 deploy-preview.md 后运行 super-orch --resume 单次放行本次部署；部署默认不自动执行',
     };

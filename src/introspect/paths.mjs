@@ -13,7 +13,8 @@ export const USER_CONFIG_WHITELIST = Object.freeze([
 ]);
 
 const INTROSPECT_MODES = Object.freeze(['local', 'auto', 'always', 'off']);
-const INTROSPECT_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+const INTROSPECT_EFFORTS = Object.freeze(['low', 'high', 'max']);
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 export const DEFAULT_INTROSPECT_REPO_URL = 'https://github.com/hss01248/super-orch';
 
@@ -49,22 +50,63 @@ export function getProposalsPath(opts = {}) {
   return path.join(resolveSuperOrchHome(opts), 'proposals', 'proposals.json');
 }
 
+function sleepSync(ms) {
+  const duration = Math.max(0, Math.trunc(ms));
+  if (duration <= 0) return;
+  try {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(view, 0, 0, duration);
+  } catch {
+    const end = Date.now() + duration;
+    while (Date.now() < end) {
+      // busy-wait fallback when Atomics.wait is unavailable
+    }
+  }
+}
+
 export function atomicWriteFile(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tmpPath, content, 'utf8');
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore temp cleanup failure
+      fs.renameSync(tmpPath, filePath);
+      return filePath;
+    } catch (err) {
+      lastErr = err;
+      if (!RENAME_RETRY_CODES.has(err?.code)) break;
+      sleepSync(10 * (attempt + 1));
     }
-    throw err;
   }
-  return filePath;
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore temp cleanup failure
+  }
+  throw lastErr;
+}
+
+/**
+ * Convert an untrusted runId / job label into a single safe path segment.
+ * Preserves ordinary IDs unchanged while rejecting '.'/'..', separators,
+ * Windows reserved names, control chars and trailing dots/spaces.
+ */
+export function sanitizeJobId(raw, fallback = 'legacy-job') {
+  let id = String(raw ?? '').trim();
+  id = id.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  id = id.replace(/^\.+/, '_').replace(/[. ]+$/g, '_');
+  if (!id) id = String(fallback || 'legacy-job');
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id)) id = `_${id}`;
+  if (id.length > 120) id = id.slice(0, 120);
+  return id;
+}
+
+export function buildIntrospectJobId(runId, deltaCycle = 0) {
+  const base = sanitizeJobId(runId, `legacy-${Date.now()}`);
+  const cycle = Number(deltaCycle || 0);
+  return Number.isFinite(cycle) && cycle > 0 ? `${base}__d${Math.trunc(cycle)}` : base;
 }
 
 export function atomicWriteJson(filePath, value) {
@@ -118,20 +160,48 @@ function filterUserConfig(raw) {
   return out;
 }
 
-export function readUserConfig(opts = {}) {
+function readUserConfigStrict(opts = {}) {
   const filePath = getUserConfigPath(opts);
+  if (!fs.existsSync(filePath)) return {};
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  if (!raw.trim()) return {};
+  return filterUserConfig(JSON.parse(raw));
+}
+
+export function readUserConfig(opts = {}) {
   try {
-    if (!fs.existsSync(filePath)) return {};
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    if (!raw.trim()) return {};
-    const parsed = JSON.parse(raw);
-    return filterUserConfig(parsed);
+    return readUserConfigStrict(opts);
   } catch {
     return {};
   }
 }
 
+function readUserConfigForUpdate(opts = {}) {
+  const filePath = getUserConfigPath(opts);
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    return readUserConfigStrict(opts);
+  } catch (err) {
+    try {
+      fs.copyFileSync(
+        filePath,
+        `${filePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}.bak`,
+      );
+    } catch {
+      // best-effort backup; never silently overwrite a corrupt config
+    }
+    throw new Error(
+      `User config is not valid JSON and will not be overwritten (${filePath}): ${err?.message || err}`,
+    );
+  }
+}
+
+function assertExistingConfigWritable(opts = {}) {
+  readUserConfigForUpdate(opts);
+}
+
 export function writeUserConfig(config, opts = {}) {
+  assertExistingConfigWritable(opts);
   const filtered = filterUserConfig(config);
   for (const key of Object.keys(filtered)) {
     filtered[key] = validateUserConfigValue(key, filtered[key]);
@@ -147,7 +217,7 @@ export function setUserConfigValue(key, value, opts = {}) {
       `Unknown user config key "${key}". Allowed: ${USER_CONFIG_WHITELIST.join(', ')}`,
     );
   }
-  const current = readUserConfig(opts);
+  const current = readUserConfigForUpdate(opts);
   current[key] = validateUserConfigValue(key, value);
   return writeUserConfig(current, opts);
 }
@@ -158,7 +228,7 @@ export function unsetUserConfigValue(key, opts = {}) {
       `Unknown user config key "${key}". Allowed: ${USER_CONFIG_WHITELIST.join(', ')}`,
     );
   }
-  const current = readUserConfig(opts);
+  const current = readUserConfigForUpdate(opts);
   delete current[key];
   return writeUserConfig(current, opts);
 }

@@ -624,8 +624,20 @@ export async function runStage2RefineMain(ctx) {
           planFile: deployGateState?.info?.planFileRel || deployGateState?.index?.planFileRel || null,
           hint: '修复 .super-orch/runtime/plan.md 的 ## Deploy Plan 与 deploy-plan.md（或使用 --no-deploy）后运行 super-orch --resume',
         };
+        state.deployStatus = 'needs_human';
+        state.deploySummary = {
+          status: 'blocked',
+          kind: 'deploy_plan_blocked',
+          errors: deployErrors.slice(0, 6),
+          at: new Date().toISOString(),
+        };
         state.status = 'needs_human';
         state.currentStep = 'deploy';
+        recordStepResult(state, 'deploy', {
+          skipped: true,
+          reason: 'deploy_plan_blocked',
+          errors: deployErrors.slice(0, 3),
+        });
         saveState(cwd, state);
         const message = `Deploy plan is not ready (${deployErrors[0] || 'validation failed'}); refusing to enter Stage 3 implement. Fix plan.md ## Deploy Plan / deploy-plan.md or run with --no-deploy, then \`super-orch --resume\`.`;
         logger.warn(`[preflight] ${message}`);

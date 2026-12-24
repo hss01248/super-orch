@@ -187,19 +187,14 @@ export function runDeployPreflight({
   let statusShort = '';
   if (isGit) {
     try {
-      dirty =
-        typeof git.hasWorkingChanges === 'function'
-          ? Boolean(git.hasWorkingChanges(resolvedCwd, { extraExcludes }))
-          : false;
+      if (typeof git.getStatusShort === 'function') {
+        statusShort = String(git.getStatusShort(resolvedCwd, { extraExcludes }) || '').trim();
+        dirty = statusShort.length > 0;
+      } else if (typeof git.hasWorkingChanges === 'function') {
+        dirty = Boolean(git.hasWorkingChanges(resolvedCwd, { extraExcludes }));
+      }
     } catch {
       dirty = false;
-    }
-    if (dirty && typeof git.getStatusShort === 'function') {
-      try {
-        statusShort = String(git.getStatusShort(resolvedCwd, { extraExcludes }) || '').trim();
-      } catch {
-        statusShort = '';
-      }
     }
   }
 

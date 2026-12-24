@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -169,44 +170,80 @@ function makeFailureResult({
   };
 }
 
+const AI_CHECK_NEGATIVE_RE =
+  /(?:^|\b)(?:fail|failed|failure|error|errored|unhealthy|blocked|invalid|not\s+(?:ok|pass(?:ed)?|healthy|ready|successful)|不通过|未通过|失败|异常|错误|有问题)(?:\b|$)/i;
+const AI_CHECK_POSITIVE_RE =
+  /^\s*(?:ok|pass|passed|success|successful|healthy|通过|正常)(?:[\s.!！:：,;；-].*)?$/i;
+
 function normalizeAiCheckOutput(raw, redactValues = []) {
   if (raw === true) return { ok: true, summary: 'AI Check passed', issues: [] };
   if (raw === false) return { ok: false, summary: 'AI Check failed', issues: [] };
   if (typeof raw === 'string') {
     const text = redactSecretValues(raw, redactValues);
     const parsed = extractJsonObject(text);
-    if (parsed && typeof parsed.ok === 'boolean') {
-      return {
-        ok: parsed.ok,
-        summary: redactSecretValues(String(parsed.summary || ''), redactValues),
-        issues: Array.isArray(parsed.issues) ? parsed.issues.map((i) => redactSecretValues(String(i), redactValues)) : [],
-      };
+    if (parsed && typeof parsed === 'object') {
+      const normalized = normalizeAiCheckOutput(parsed, redactValues);
+      if (normalized.explicit) return normalized;
     }
-    const failed = /(?:^|\b)(?:fail|failed|failure|not ok|不通过|失败)(?:\b|$)/i.test(text);
+    const trimmed = text.trim();
+    const failed = AI_CHECK_NEGATIVE_RE.test(trimmed) || !AI_CHECK_POSITIVE_RE.test(trimmed);
     return {
-      ok: !failed && text.trim().length > 0,
-      summary: text.trim().slice(0, 800),
-      issues: failed ? [text.trim().slice(0, 800)] : [],
+      ok: !failed && trimmed.length > 0,
+      summary: trimmed.slice(0, 800),
+      issues: failed && trimmed ? [trimmed.slice(0, 800)] : [],
     };
   }
   if (raw && typeof raw === 'object') {
     let ok = raw.ok;
-    if (typeof ok !== 'boolean') {
-      if (typeof raw.passed === 'boolean') ok = raw.passed;
-      else if (typeof raw.success === 'boolean') ok = raw.success;
-      else if (typeof raw.status === 'string') ok = /^(?:ok|pass|passed|success)$/i.test(raw.status.trim());
-    }
-    if (typeof ok !== 'boolean') {
-      const summaryText = String(raw.summary || raw.text || '');
-      ok = Boolean(summaryText.trim()) && !/(?:^|\b)(?:fail|failed|失败|不通过)/i.test(summaryText);
+    let explicit = typeof ok === 'boolean';
+    if (!explicit && typeof raw.passed === 'boolean') {
+      ok = raw.passed;
+      explicit = true;
+    } else if (!explicit && typeof raw.success === 'boolean') {
+      ok = raw.success;
+      explicit = true;
+    } else if (!explicit && typeof raw.status === 'string') {
+      const status = raw.status.trim();
+      if (/^(?:ok|pass|passed|success|successful|healthy|通过|正常)$/i.test(status)) {
+        ok = true;
+        explicit = true;
+      } else if (/^(?:fail|failed|failure|error|unhealthy|blocked|失败|不通过|未通过|异常|错误)$/i.test(status)) {
+        ok = false;
+        explicit = true;
+      }
     }
     const summary = redactSecretValues(String(raw.summary || raw.text || ''), redactValues);
     const issues = Array.isArray(raw.issues)
       ? raw.issues.map((item) => redactSecretValues(String(item), redactValues))
       : [];
-    return { ok, summary, issues };
+    if (!explicit) {
+      const summaryText = String(raw.summary || raw.text || '').trim();
+      ok =
+        Boolean(summaryText) &&
+        !AI_CHECK_NEGATIVE_RE.test(summaryText) &&
+        AI_CHECK_POSITIVE_RE.test(summaryText);
+    }
+    return { ok, summary, issues, explicit };
   }
-  return { ok: false, summary: 'AI Check returned no result', issues: [] };
+  return { ok: false, summary: 'AI Check returned no result', issues: [], explicit: false };
+}
+
+function computeDeployApprovalFingerprint({ commit, target, gate, planInfo }) {
+  const payload = {
+    commit: commit || null,
+    target: target || null,
+    gate: gate || null,
+    planFileRel: planInfo?.planFileRel || null,
+    deployCommands: planInfo?.deployCommands || [],
+    healthCommands: planInfo?.healthCommands || [],
+    rollbackCommands: planInfo?.rollbackCommands || [],
+    envRequirements: planInfo?.envRequirements || [],
+    aiCheck: planInfo?.aiCheck || null,
+    aiDiagnose: planInfo?.aiDiagnose === true,
+    requireCleanTree: planInfo?.effectiveRequireCleanTree !== false,
+    metadata: planInfo?.metadata || {},
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
 function extractJsonObject(text) {
@@ -317,6 +354,7 @@ export async function runDeployEngine({
   extraEnv = null,
   redactValues = [],
   approved = false,
+  approvedFingerprint = null,
   git: gitInput = null,
   logger = null,
   onAiCheck = null,
@@ -466,8 +504,17 @@ export async function runDeployEngine({
   }
 
   const previewPath = recordPreview(commit, branch, mergedRedact);
+  const approvalFingerprint = computeDeployApprovalFingerprint({
+    commit,
+    target: baseTarget,
+    gate: info.effectiveGate,
+    planInfo: info,
+  });
+  const approvalValid =
+    approved === true &&
+    (!approvedFingerprint || String(approvedFingerprint) === approvalFingerprint);
 
-  if (info.effectiveGate === 'gated' && !approved) {
+  if (info.effectiveGate === 'gated' && !approvalValid) {
     const gateResult = {
       ok: false,
       status: 'gate',
@@ -486,6 +533,7 @@ export async function runDeployEngine({
       diagnose: null,
       previewPath,
       reportPath: null,
+      approvalFingerprint,
       redactValues: mergedRedact,
     };
     recordReport(gateResult, { commit, branch, redact: mergedRedact });
@@ -524,14 +572,25 @@ export async function runDeployEngine({
       previewPath,
       redactValues: mergedRedact,
     });
-    failed.diagnose = await maybeDiagnose({
-      cwd: resolvedCwd,
-      planInfo: info,
-      config,
-      resultContext: failed,
-      onDiagnose,
-      redactValues: mergedRedact,
-    });
+    try {
+      failed.diagnose = await maybeDiagnose({
+        cwd: resolvedCwd,
+        planInfo: info,
+        config,
+        resultContext: failed,
+        onDiagnose,
+        redactValues: mergedRedact,
+      });
+    } catch (err) {
+      failed.errors = [...failed.errors, `Diagnose failed: ${err?.message || err}`];
+      recordReport(failed, { commit, branch, redact: mergedRedact });
+      try {
+        err.deployResult = failed;
+      } catch {
+        // ignore read-only error attachment failure
+      }
+      throw err;
+    }
     recordReport(failed, { commit, branch, redact: mergedRedact });
     if (logger && typeof logger.err === 'function') {
       logger.err(`[deploy] ${failed.errors[failed.errors.length - 1]}`);
@@ -562,14 +621,25 @@ export async function runDeployEngine({
       previewPath,
       redactValues: mergedRedact,
     });
-    failed.diagnose = await maybeDiagnose({
-      cwd: resolvedCwd,
-      planInfo: info,
-      config,
-      resultContext: failed,
-      onDiagnose,
-      redactValues: mergedRedact,
-    });
+    try {
+      failed.diagnose = await maybeDiagnose({
+        cwd: resolvedCwd,
+        planInfo: info,
+        config,
+        resultContext: failed,
+        onDiagnose,
+        redactValues: mergedRedact,
+      });
+    } catch (err) {
+      failed.errors = [...failed.errors, `Diagnose failed: ${err?.message || err}`];
+      recordReport(failed, { commit, branch, redact: mergedRedact });
+      try {
+        err.deployResult = failed;
+      } catch {
+        // ignore read-only error attachment failure
+      }
+      throw err;
+    }
     recordReport(failed, { commit, branch, redact: mergedRedact });
     if (logger && typeof logger.err === 'function') {
       logger.err(`[deploy] ${failed.errors[failed.errors.length - 1]}`);
@@ -596,7 +666,35 @@ export async function runDeployEngine({
           });
           aiCheckResult = normalizeAiCheckOutput(raw, mergedRedact);
         } catch (err) {
-          if (err?.errorKind === 'non_retryable' || err?.retryable === false) throw err;
+          if (err?.errorKind === 'non_retryable' || err?.retryable === false) {
+            const failed = makeFailureResult({
+              status: 'failed',
+              errors: [`AI Check failed: ${err?.message || String(err)}`],
+              planInfo: info,
+              commit,
+              branch,
+              target: baseTarget,
+              failedStage: 'ai_check',
+              failedCommand: 'AI Check',
+              exitCode: 1,
+              deploySteps: deployRun.results,
+              healthSteps: healthRun.results,
+              aiCheckResult: {
+                ok: false,
+                summary: redactSecretValues(err?.message || String(err), mergedRedact),
+                issues: [redactSecretValues(err?.message || String(err), mergedRedact)],
+              },
+              previewPath,
+              redactValues: mergedRedact,
+            });
+            recordReport(failed, { commit, branch, redact: mergedRedact });
+            try {
+              err.deployResult = failed;
+            } catch {
+              // ignore read-only error attachment failure
+            }
+            throw err;
+          }
           aiCheckResult = {
             ok: false,
             summary: redactSecretValues(err?.message || String(err), mergedRedact),
@@ -622,14 +720,25 @@ export async function runDeployEngine({
             previewPath,
             redactValues: mergedRedact,
           });
-          failed.diagnose = await maybeDiagnose({
-            cwd: resolvedCwd,
-            planInfo: info,
-            config,
-            resultContext: failed,
-            onDiagnose,
-            redactValues: mergedRedact,
-          });
+          try {
+            failed.diagnose = await maybeDiagnose({
+              cwd: resolvedCwd,
+              planInfo: info,
+              config,
+              resultContext: failed,
+              onDiagnose,
+              redactValues: mergedRedact,
+            });
+          } catch (err) {
+            failed.errors = [...failed.errors, `Diagnose failed: ${err?.message || err}`];
+            recordReport(failed, { commit, branch, redact: mergedRedact });
+            try {
+              err.deployResult = failed;
+            } catch {
+              // ignore read-only error attachment failure
+            }
+            throw err;
+          }
           recordReport(failed, { commit, branch, redact: mergedRedact });
           return failed;
         }
@@ -702,13 +811,11 @@ export async function runDeployRollback({
   if (info.exists && info.rollbackCommands.length === 0) {
     errors.push('Deploy plan has no ## 5. Rollback Commands to execute');
   }
-  if (errors.length === 0) {
-    const declaredErrors = (info.errors || []).filter((err) =>
-      /Invalid Deploy Plan File|Deploy plan file not found|Invalid deploy plan file|plaintext|credential|placeholder|Unsupported|unsupported language|unclosed fenced/i.test(
-        String(err),
-      ),
-    );
-    errors.push(...declaredErrors);
+  if (!index?.enabled) {
+    errors.push('Deploy plan is not enabled in plan.md ## Deploy Plan (Enabled: true required)');
+  }
+  if (errors.length === 0 && Array.isArray(info.errors) && info.errors.length > 0) {
+    errors.push(...info.errors);
   }
 
   const redactBase = Array.isArray(redactValues) ? [...redactValues] : [];

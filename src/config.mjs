@@ -71,7 +71,7 @@ export const DEFAULT_CONFIG = {
   slug: null,
   verbose: false,
   introspect: 'local',
-  introspectEffort: 'medium',
+  introspectEffort: 'high',
   introspectTimeoutMs: 300_000,
   introspectSync: false,
   introspectRepoUrl: DEFAULT_INTROSPECT_REPO_URL,
@@ -327,10 +327,12 @@ export function normalizeIntrospectMode(value) {
   return DEFAULT_CONFIG.introspect;
 }
 
-function normalizeIntrospectEffort(value) {
+export function normalizeIntrospectEffort(value) {
   const cleaned = normalizeEffort(value ?? '');
-  if (!cleaned) return DEFAULT_CONFIG.introspectEffort || 'medium';
-  return cleaned;
+  if (!cleaned) return DEFAULT_CONFIG.introspectEffort || 'high';
+  // DeepSeek only supports low/high/max variants; map legacy/unsupported inputs to safe high.
+  if (cleaned === 'low' || cleaned === 'high' || cleaned === 'max') return cleaned;
+  return 'high';
 }
 
 function normalizeIntrospectSync(value) {
@@ -502,7 +504,7 @@ export function resolveStageNeo(config, stageLabel = '') {
 export const DEFAULT_STAGE_CODER_EFFORT = {
   sync_prd: 'low',
   report: 'low',
-  introspect: 'medium',
+  introspect: 'high',
   live_verify: 'high',
   fix_2: 'high',
   fix_3: 'high',

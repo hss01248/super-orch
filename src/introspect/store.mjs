@@ -84,6 +84,13 @@ function stableStringify(value) {
 
 function recordContentFingerprint(record) {
   const { recordedAt, ...rest } = record || {};
+  // wallTimeSec/humanWaitSec change across --resume/--force even when the workflow
+  // outcome is identical; exclude them so the same runId+deltaCycle stays idempotent.
+  if (rest.metrics && typeof rest.metrics === 'object') {
+    rest.metrics = { ...rest.metrics };
+    delete rest.metrics.wallTimeSec;
+    delete rest.metrics.humanWaitSec;
+  }
   return stableStringify(rest);
 }
 
@@ -240,6 +247,37 @@ export function readProposals(opts = {}) {
   return [];
 }
 
+function backupCorruptProposals(proposalsPath) {
+  try {
+    fs.copyFileSync(
+      proposalsPath,
+      `${proposalsPath}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}.bak`,
+    );
+  } catch {
+    // best-effort backup; never silently overwrite corrupt proposals
+  }
+}
+
+function readProposalsStrict(opts = {}) {
+  const proposalsPath = opts.proposalsPath || getProposalsPath(opts);
+  if (!fs.existsSync(proposalsPath)) return [];
+  const raw = fs.readFileSync(proposalsPath, 'utf8').replace(/^\uFEFF/, '');
+  if (!raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((p) => p && typeof p === 'object');
+    if (parsed && Array.isArray(parsed.proposals)) {
+      return parsed.proposals.filter((p) => p && typeof p === 'object');
+    }
+    return [];
+  } catch (err) {
+    backupCorruptProposals(proposalsPath);
+    throw new Error(
+      `Proposals file is not valid JSON and will not be overwritten (${proposalsPath}): ${err?.message || err}`,
+    );
+  }
+}
+
 function writeProposals(proposals, opts = {}) {
   const proposalsPath = opts.proposalsPath || getProposalsPath(opts);
   const payload = {
@@ -302,7 +340,7 @@ export function upsertProposals(items, opts = {}) {
 
 function upsertProposalsUnlocked(items, opts = {}) {
   const incoming = Array.isArray(items) ? items : items ? [items] : [];
-  const existing = readProposals(opts);
+  const existing = readProposalsStrict(opts);
   const byFingerprint = new Map();
   for (const proposal of existing) {
     const fp = normalizeProposalFingerprint(proposal.fingerprint, proposal);
@@ -352,7 +390,10 @@ function upsertProposalsUnlocked(items, opts = {}) {
         suggestedChange:
           normalizeString(raw.suggestedChange ?? raw.suggested_change) || current.suggestedChange || '',
         evidence,
-        occurrences: Math.max(1, Number(current.occurrences || 1)) + 1,
+        // A repeated analysis of the same runId is idempotent: do not inflate occurrences.
+        occurrences:
+          Math.max(1, Number(current.occurrences || 1)) +
+          (runIdList.length === 0 || runIdList.some((id) => !(current.runIds || []).includes(id)) ? 1 : 0),
         runIds: mergedRunIds,
         status: nextStatus,
         updatedAt: now,
@@ -421,7 +462,7 @@ export function updateProposalStatus(id, status, opts = {}) {
 }
 
 function updateProposalStatusUnlocked(id, status, opts = {}) {
-  const proposals = readProposals(opts);
+  const proposals = readProposalsStrict(opts);
   const target = normalizeString(id);
   const index = proposals.findIndex(
     (p) =>
@@ -461,6 +502,7 @@ export function backfillArchives(targetDir = process.cwd(), opts = {}) {
   let appended = 0;
   let skipped = 0;
   const records = [];
+  const toAppend = [];
 
   for (const archiveRoot of archiveRoots) {
     if (!fs.existsSync(archiveRoot)) continue;
@@ -479,6 +521,11 @@ export function backfillArchives(targetDir = process.cwd(), opts = {}) {
       const statePath = path.join(archiveAbs, 'state.json');
       if (!fs.existsSync(statePath)) continue;
       scanned += 1;
+      const archiveAbsResolved = normalizeArchiveRef(archiveAbs);
+      if (seenArchivePaths.has(archiveAbsResolved)) {
+        skipped += 1;
+        continue;
+      }
       let state = null;
       try {
         const raw = fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, '');
@@ -495,8 +542,7 @@ export function backfillArchives(targetDir = process.cwd(), opts = {}) {
         state.runId && String(state.runId).trim()
           ? String(state.runId).trim()
           : `legacy-${archiveName}`;
-      const archiveAbsResolved = normalizeArchiveRef(archiveAbs);
-      if (seenRunIds.has(runId) || seenArchivePaths.has(archiveAbsResolved)) {
+      if (seenRunIds.has(runId)) {
         skipped += 1;
         continue;
       }
@@ -516,16 +562,26 @@ export function backfillArchives(targetDir = process.cwd(), opts = {}) {
         archivePath: archiveAbs,
         slug: normalizedState.slug || archiveName,
       });
-      const appendedRes = appendTelemetryRecord(record, opts);
+      const nextRecord = {
+        ...record,
+        recordedAt: record?.recordedAt || new Date().toISOString(),
+      };
+      toAppend.push(nextRecord);
       seenRunIds.add(runId);
       seenArchivePaths.add(archiveAbsResolved);
-      if (appendedRes.appended) {
-        appended += 1;
-        records.push(record);
-      } else {
-        skipped += 1;
-      }
+      appended += 1;
+      records.push(nextRecord);
     }
+  }
+
+  if (toAppend.length > 0) {
+    const ledgerPath = opts.ledgerPath || getTelemetryLedgerPath(opts);
+    fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+    fs.appendFileSync(
+      ledgerPath,
+      `${toAppend.map((record) => JSON.stringify(record)).join('\n')}\n`,
+      'utf8',
+    );
   }
 
   return {

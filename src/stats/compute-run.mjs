@@ -285,6 +285,7 @@ export function computeRunStats(state = {}) {
     }
   }
 
+  const livePromote = summarizeLivePromoteState(state);
   return {
     calls,
     modelCalls,
@@ -293,8 +294,8 @@ export function computeRunStats(state = {}) {
     modelRows,
     verify: verifySummary,
     liveVerify,
-    livePromote: summarizeLivePromoteState(state),
-    livePromoteSummary: summarizeLivePromoteState(state),
+    livePromote,
+    livePromoteSummary: livePromote,
     totals: {
       callCount: calls.length,
       modelCallCount: modelCalls.length,

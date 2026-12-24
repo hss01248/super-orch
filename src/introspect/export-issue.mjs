@@ -19,10 +19,15 @@ const EXPORT_SECRET_PATTERNS = [
   [/\bAKIA[0-9A-Z]{16}\b/g, '[redacted-secret]'],
   [/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, '[redacted-secret]'],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g, '[redacted-secret]'],
+  [/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[redacted-secret]'],
+  [/\bglpat-[A-Za-z0-9_-]{16,}\b/g, '[redacted-secret]'],
+  [/\bhf_[A-Za-z0-9]{20,}\b/g, '[redacted-secret]'],
+  [/\bnpm_[A-Za-z0-9]{20,}\b/g, '[redacted-secret]'],
+  [/\bpypi-[A-Za-z0-9_-]{16,}\b/g, '[redacted-secret]'],
   [/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1[redacted-secret]'],
   [/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1[redacted-secret]@'],
   [
-    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|密码|口令)\s*([:=：])\s*["']?[^\s"',;]{4,}/gi,
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*["']?)[^\s"',;]{4,}/gi,
     '$1$2[redacted-secret]',
   ],
 ];

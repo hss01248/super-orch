@@ -383,14 +383,22 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
   if (effectiveActionFinal === 'delta_implement' || effectiveActionFinal === 'rollback_and_redo') {
     state.finalizeSoftResetDone = false;
   }
-  if (clearedSet.has('deploy')) {
+  const clearDeployStateAndArtifacts = () => {
     state.deployStatus = null;
     state.deployCommit = null;
     state.deployRollbackRef = null;
     state.deploySummary = null;
     state.deployNeedsHuman = null;
     state.deployGateApproved = false;
+    state.deployGateApprovalFingerprint = null;
     state.deployPlanFile = null;
+    if (Array.isArray(state.completedSteps)) {
+      const deployIdx = state.completedSteps.indexOf('deploy');
+      if (deployIdx >= 0) state.completedSteps.splice(deployIdx, 1);
+    }
+    if (state.steps && Object.prototype.hasOwnProperty.call(state.steps, 'deploy')) {
+      delete state.steps.deploy;
+    }
     for (const artifact of ['deploy-preview.md', 'deploy-report.md']) {
       try {
         const target = getRuntimePath(cwd, artifact);
@@ -399,12 +407,14 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
         // best-effort stale deploy artifact cleanup
       }
     }
+  };
+  if (clearedSet.has('deploy')) {
+    clearDeployStateAndArtifacts();
   }
   if (cancelDeployRequested) {
+    clearDeployStateAndArtifacts();
     state.deployCancelledByBtw = true;
     state.deployEnabled = false;
-    state.deployNeedsHuman = null;
-    state.deployGateApproved = false;
   }
   const auditAffected =
     effectiveActionFinal === 'delta_implement' ||

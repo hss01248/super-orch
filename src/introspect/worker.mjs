@@ -8,15 +8,18 @@ import { getRuntimeDir } from '../paths.mjs';
 import {
   atomicWriteFile,
   atomicWriteJson,
+  buildIntrospectJobId,
   getIntrospectJobsDir,
   getIntrospectReportsDir,
   resolveSuperOrchHome,
+  sanitizeJobId,
 } from './paths.mjs';
 import {
   analyzeRunIntrospection,
 } from './analyze.mjs';
 import { upsertProposals } from './store.mjs';
 import { runOpencode } from '../runners/opencode.mjs';
+import { normalizeIntrospectEffort } from '../config.mjs';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MAX_ARTIFACT_BYTES = 8 * 1024;
@@ -59,10 +62,15 @@ const GENERIC_SECRET_PATTERNS = [
   [/\bAKIA[0-9A-Z]{16}\b/g, '[redacted-secret]'],
   [/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, '[redacted-secret]'],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g, '[redacted-secret]'],
+  [/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[redacted-secret]'],
+  [/\bglpat-[A-Za-z0-9_-]{16,}\b/g, '[redacted-secret]'],
+  [/\bhf_[A-Za-z0-9]{20,}\b/g, '[redacted-secret]'],
+  [/\bnpm_[A-Za-z0-9]{20,}\b/g, '[redacted-secret]'],
+  [/\bpypi-[A-Za-z0-9_-]{16,}\b/g, '[redacted-secret]'],
   [/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1[redacted-secret]'],
   [/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1[redacted-secret]@'],
   [
-    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|密码|口令)\s*([:=：])\s*["']?[^\s"',;]{4,}/gi,
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*["']?)[^\s"',;]{4,}/gi,
     '$1$2[redacted-secret]',
   ],
 ];
@@ -495,7 +503,8 @@ export function prepareIntrospectJobSnapshot({
 } = {}) {
   const resolvedHome = resolveSuperOrchHome({ homeDir });
   const runId = String(state.runId || '').trim() || `legacy-${Date.now()}`;
-  const safeRunId = runId.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  const deltaCycle = Number(state.deltaCycle || 0);
+  const safeRunId = buildIntrospectJobId(runId, deltaCycle);
   const slug = state.slug || 'task';
   const effectiveRepoName =
     typeof repoName === 'string' && repoName.trim()
@@ -512,7 +521,11 @@ export function prepareIntrospectJobSnapshot({
         ? String(state.archiveDir)
         : path.resolve(cwd, String(state.archiveDir))
       : null);
-  const jobDir = path.join(getIntrospectJobsDir({ homeDir: resolvedHome }), safeRunId);
+  const jobsDirResolved = path.resolve(getIntrospectJobsDir({ homeDir: resolvedHome }));
+  const jobDir = path.resolve(jobsDirResolved, safeRunId);
+  if (path.dirname(jobDir) !== jobsDirResolved || !safeRunId || safeRunId === '.' || safeRunId === '..') {
+    throw new Error(`Unsafe introspection job id: "${runId}"`);
+  }
   const artifactsDir = path.join(jobDir, 'artifacts');
   try {
     if (fs.existsSync(jobDir)) fs.rmSync(jobDir, { recursive: true, force: true });
@@ -526,13 +539,14 @@ export function prepareIntrospectJobSnapshot({
   const job = {
     version: 1,
     runId,
+    deltaCycle: Number.isFinite(deltaCycle) ? Math.trunc(deltaCycle) : 0,
     jobId: safeRunId,
     slug,
     repoName: effectiveRepoName,
     archiveAbsPath: effectiveArchiveAbsPath ? path.resolve(effectiveArchiveAbsPath) : null,
     coderModel:
       config?.coderModel || state?.config?.coderModel || 'opencode-go/deepseek-v4.1-flash',
-    effort: config?.introspectEffort || 'medium',
+    effort: normalizeIntrospectEffort(config?.introspectEffort),
     timeoutMs:
       Number.isFinite(Number(config?.introspectTimeoutMs)) && Number(config.introspectTimeoutMs) > 0
         ? Math.trunc(Number(config.introspectTimeoutMs))
@@ -667,7 +681,29 @@ export function spawnIntrospectWorker(jobDir, { binPath, homeDir } = {}) {
     stdio: 'ignore',
   });
   // Never let a detached worker launch failure surface as an uncaught 'error' event in the main CLI.
-  if (child && typeof child.on === 'function') child.on('error', () => {});
+  if (child && typeof child.on === 'function') {
+    child.on('error', (err) => {
+      try {
+        const jobPath = path.join(absJobDir, 'job.json');
+        if (fs.existsSync(jobPath)) {
+          const current = JSON.parse(fs.readFileSync(jobPath, 'utf8').replace(/^\uFEFF/, ''));
+          atomicWriteJson(jobPath, {
+            ...current,
+            status: 'failed',
+            finishedAt: new Date().toISOString(),
+            error: `Failed to spawn introspect worker: ${err?.message || err}`,
+          });
+        }
+        fs.appendFileSync(
+          path.join(absJobDir, 'error.log'),
+          `[${new Date().toISOString()}] spawn failed: ${err?.message || err}\n`,
+          'utf8',
+        );
+      } catch {
+        // best-effort worker spawn failure recording
+      }
+    });
+  }
   child.unref();
   return child;
 }
@@ -872,7 +908,7 @@ function buildReportMarkdown({ job, diagnosis, rawText, parsedOk, generatedAt })
     `- **Run ID**: \`${job.runId || job.jobId || 'n/a'}\``,
     `- **Slug**: \`${job.slug || 'n/a'}\``,
     `- **Generated At**: ${generatedAt}`,
-    `- **Model**: \`${job.coderModel || 'n/a'}\` (effort=\`${job.effort || 'medium'}\`)`,
+    `- **Model**: \`${job.coderModel || 'n/a'}\` (effort=\`${job.effort || 'high'}\`)`,
     `- **Structured JSON Parsed**: ${parsedOk ? 'yes' : 'no'}`,
     '',
   ];
@@ -945,6 +981,7 @@ export async function runIntrospectJob(jobDir, { opencodeRunner, homeDir } = {})
     const rawJob = fs.readFileSync(jobPath, 'utf8').replace(/^\uFEFF/, '');
     job = JSON.parse(rawJob);
     if (!job || typeof job !== 'object') throw new Error('Invalid job.json');
+    writeJobUpdate({ status: 'running', pid: process.pid, startedAt: new Date().toISOString() });
     const runner = typeof opencodeRunner === 'function' ? opencodeRunner : runOpencode;
     const timeoutMs =
       Number.isFinite(Number(job.timeoutMs)) && Number(job.timeoutMs) > 0
@@ -956,7 +993,7 @@ export async function runIntrospectJob(jobDir, { opencodeRunner, homeDir } = {})
         cwd: absJobDir,
         prompt,
         model: job.coderModel || 'opencode-go/deepseek-v4.1-flash',
-        effort: job.effort || 'medium',
+        effort: job.effort || 'high',
         standalone: job.standalone !== false,
         title: `Super-Orch introspect ${job.runId || path.basename(absJobDir)}`,
         timeoutMs,
@@ -998,7 +1035,7 @@ export async function runIntrospectJob(jobDir, { opencodeRunner, homeDir } = {})
     const markdown = `${sanitizeArtifactForIntrospect(markdownRaw, sanitizeOpts).trimEnd()}\n`;
     const reportsDir = getIntrospectReportsDir({ homeDir });
     fs.mkdirSync(reportsDir, { recursive: true });
-    const fileStem = `${formatLocalDate(new Date())}-${safeSlugForFile(job.slug)}-${safeSlugForFile(job.runId || path.basename(absJobDir))}`;
+    const fileStem = `${formatLocalDate(new Date())}-${safeSlugForFile(job.slug)}-${safeSlugForFile(job.jobId || job.runId || path.basename(absJobDir))}`;
     const reportPath = path.join(reportsDir, `${fileStem}.md`);
     const reportJsonPath = path.join(reportsDir, `${fileStem}.json`);
     atomicWriteFile(reportPath, markdown);
@@ -1010,7 +1047,7 @@ export async function runIntrospectJob(jobDir, { opencodeRunner, homeDir } = {})
       repoName: sanitizeArtifactForIntrospect(job.repoName || '', sanitizeOpts),
       generatedAt,
       model: job.coderModel || null,
-      effort: job.effort || 'medium',
+      effort: job.effort || 'high',
       parseOk: parsedRes.parseOk,
       summary: diagnosis.summary || '',
       rootCauses: diagnosis.rootCauses || [],

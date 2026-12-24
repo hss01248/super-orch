@@ -271,7 +271,7 @@ test('user config whitelist, atomic writes, workflow build info, and config prec
   process.env.SUPER_ORCH_HOME = home;
   try {
     assert.equal(DEFAULT_CONFIG.introspect, 'local');
-    assert.equal(DEFAULT_STAGE_CODER_EFFORT.introspect, 'medium');
+    assert.equal(DEFAULT_STAGE_CODER_EFFORT.introspect, 'high');
     const defaultCfg = resolveConfig(dir);
     assert.equal(defaultCfg.introspect, 'local');
 
@@ -869,13 +869,16 @@ test('Layer 2 snapshot bundles sanitized metadata/artifacts with strict size cap
       redactValues: [secret],
       homeDir: home,
     });
-    assert.equal(snapshot.jobDir, path.join(getIntrospectJobsDir({ homeDir: home }), state.runId));
+    assert.equal(
+      snapshot.jobDir,
+      path.join(getIntrospectJobsDir({ homeDir: home }), `${state.runId}__d${state.deltaCycle}`),
+    );
     const job = JSON.parse(fs.readFileSync(path.join(snapshot.jobDir, 'job.json'), 'utf8'));
     assert.equal(job.status, 'pending');
     assert.equal(job.runId, state.runId);
     assert.equal(job.slug, slug);
     assert.equal(job.repoName, path.basename(cwd));
-    assert.equal(job.effort, 'medium');
+    assert.equal(job.effort, 'high');
     assert.equal(job.timeoutMs, 300_000);
     assert.equal(job.standalone, true);
     assert.ok(job.archiveAbsPath && job.archiveAbsPath.endsWith(path.join('archive', 'run')));
@@ -1004,7 +1007,7 @@ test('runIntrospectJob success parses JSON, sanitizes reports, copies archive, a
     assert.equal(result.ok, true, result.error);
     assert.equal(result.status, 'done');
     assert.equal(captured.cwd, fixture.snapshot.jobDir);
-    assert.equal(captured.effort, 'medium');
+    assert.equal(captured.effort, 'high');
     assert.equal(captured.timeoutMs, 300_000);
     assert.equal(captured.standalone, true);
     assert.equal(captured.model, fixture.state.config.coderModel);
@@ -1018,7 +1021,7 @@ test('runIntrospectJob success parses JSON, sanitizes reports, copies archive, a
     assert.ok(job.finishedAt);
     assert.ok(fs.existsSync(result.reportPath));
     assert.ok(fs.existsSync(result.reportJsonPath));
-    assert.match(path.basename(result.reportPath), /^\d{4}-\d{2}-\d{2}-secret-feature-slug-20260101-020304-abc123\.md$/);
+    assert.match(path.basename(result.reportPath), /^\d{4}-\d{2}-\d{2}-secret-feature-slug-20260101-020304-abc123__d1\.md$/);
     const reportMd = fs.readFileSync(result.reportPath, 'utf8');
     const reportJsonText = fs.readFileSync(result.reportJsonPath, 'utf8');
     const reportJson = JSON.parse(reportJsonText);
@@ -2327,4 +2330,195 @@ test('parseIntrospectModelOutput accepts fenced/camelCase JSON fail-safely', () 
   const bad = parseIntrospectModelOutput('just prose without json');
   assert.equal(bad.parseOk, false);
   assert.equal(bad.diagnosis, null);
+});
+
+test('introspect defaults: effort high, legacy medium normalized, unsupported user values rejected', () => {
+  assert.equal(DEFAULT_CONFIG.introspectEffort, 'high');
+  assert.equal(DEFAULT_STAGE_CODER_EFFORT.introspect, 'high');
+  const dir = makeTempDir('super-orch-effort-');
+  const home = makeTempDir('super-orch-effort-home-');
+  const prevHome = process.env.SUPER_ORCH_HOME;
+  try {
+    assert.equal(resolveConfig(dir).introspectEffort, 'high');
+    assert.equal(resolveConfig(dir, { introspectEffort: 'medium' }).introspectEffort, 'high');
+    assert.equal(resolveConfig(dir, { introspectEffort: 'low' }).introspectEffort, 'low');
+    process.env.SUPER_ORCH_HOME = home;
+    assert.throws(() => setUserConfigValue('introspectEffort', 'medium'), /Invalid introspectEffort/);
+    assert.equal(setUserConfigValue('introspectEffort', 'max').introspectEffort, 'max');
+  } finally {
+    process.env.SUPER_ORCH_HOME = prevHome;
+    safeRemoveDir(dir);
+    safeRemoveDir(home);
+  }
+});
+
+test('introspection job ids are path-safe, deltaCycle-scoped, and JSON/quoted secrets are redacted', () => {
+  const home = makeTempDir('super-orch-home-safe-id-');
+  const { dir: cwd, runtimeDir } = makeWorkspaceWithRuntime('safe-id-repo-');
+  try {
+    const jobsDir = getIntrospectJobsDir({ homeDir: home });
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const sibling = path.join(jobsDir, 'keep-me.txt');
+    fs.writeFileSync(sibling, 'keep', 'utf8');
+    const state = makeRichFailedState({ runId: '..', slug: 'dots' });
+    const snapshot = prepareIntrospectJobSnapshot({
+      cwd,
+      state,
+      archiveAbsPath: null,
+      config: { ...state.config, introspectEffort: 'medium' },
+      homeDir: home,
+    });
+    assert.equal(path.dirname(path.resolve(snapshot.jobDir)), path.resolve(jobsDir));
+    assert.equal(fs.existsSync(sibling), true, 'sibling files must not be deleted');
+    const job = JSON.parse(fs.readFileSync(path.join(snapshot.jobDir, 'job.json'), 'utf8'));
+    assert.equal(job.effort, 'high');
+    assert.equal(path.dirname(path.resolve(snapshot.jobDir)), path.resolve(jobsDir));
+
+    const stateX = { ...state, runId: 'run-x', deltaCycle: 0 };
+    const s0 = prepareIntrospectJobSnapshot({
+      cwd,
+      state: stateX,
+      archiveAbsPath: null,
+      config: state.config,
+      homeDir: home,
+    });
+    const s1 = prepareIntrospectJobSnapshot({
+      cwd,
+      state: { ...stateX, deltaCycle: 1 },
+      archiveAbsPath: null,
+      config: state.config,
+      homeDir: home,
+    });
+    assert.notEqual(s0.jobDir, s1.jobDir);
+
+    fs.writeFileSync(
+      path.join(runtimeDir, 'self-review.md'),
+      '{"password": "jsonsecret12345", "api_key":"abc12345"} AIzaSyA1234567890abcdefghijklmno\n',
+      'utf8',
+    );
+    const snap2 = prepareIntrospectJobSnapshot({
+      cwd,
+      state: { ...state, runId: 'redact-run', deltaCycle: 0 },
+      archiveAbsPath: null,
+      config: state.config,
+      redactValues: ['jsonsecret12345'],
+      homeDir: home,
+    });
+    const artifact = fs.readFileSync(path.join(snap2.artifactsDir, 'self-review.md'), 'utf8');
+    assert.equal(artifact.includes('jsonsecret12345'), false);
+    assert.equal(artifact.includes('abc12345'), false);
+    assert.equal(artifact.includes('AIzaSy'), false);
+    assert.match(artifact, /\[redacted-secret\]/);
+  } finally {
+    safeRemoveDir(home);
+    safeRemoveDir(cwd);
+  }
+});
+
+test('telemetry ledger ignores volatile wait metrics and proposal occurrences are idempotent per runId', () => {
+  const home = makeTempDir('super-orch-home-idem-');
+  try {
+    const base = {
+      runId: 'run-idem',
+      deltaCycle: 0,
+      status: 'completed',
+      repoName: 'repo-a',
+      healthScore: 88,
+      metrics: { wallTimeSec: 10, humanWaitSec: 0, totalTokens: 20 },
+      anomalies: [],
+    };
+    const first = appendTelemetryRecord(base, { homeDir: home });
+    assert.equal(first.appended, true);
+    const resumed = appendTelemetryRecord(
+      { ...base, metrics: { wallTimeSec: 99, humanWaitSec: 12, totalTokens: 20 } },
+      { homeDir: home },
+    );
+    assert.equal(resumed.appended, false);
+    assert.equal(resumed.duplicate, true);
+    const changed = appendTelemetryRecord({ ...base, healthScore: 80 }, { homeDir: home });
+    assert.equal(changed.appended, true);
+
+    const firstUpsert = upsertProposals(
+      [{ fingerprint: 'idem-fp', title: 'Idem', priority: 'P1', confidence: 'high' }],
+      { homeDir: home, runId: 'run-a' },
+    );
+    assert.equal(firstUpsert.addedCount, 1);
+    const repeat = upsertProposals(
+      [{ fingerprint: 'idem-fp', title: 'Idem again' }],
+      { homeDir: home, runId: 'run-a' },
+    );
+    assert.equal(repeat.updatedCount, 1);
+    assert.equal(
+      repeat.proposals.find((p) => p.fingerprint === 'idem-fp').occurrences,
+      1,
+      'same runId rerun must not inflate occurrences',
+    );
+    const otherRun = upsertProposals(
+      [{ fingerprint: 'idem-fp', title: 'Idem from another run' }],
+      { homeDir: home, runId: 'run-b' },
+    );
+    assert.equal(
+      otherRun.proposals.find((p) => p.fingerprint === 'idem-fp').occurrences,
+      2,
+    );
+  } finally {
+    safeRemoveDir(home);
+  }
+});
+
+test('corrupt user config and proposals are backed up and never overwritten', () => {
+  const home = makeTempDir('super-orch-home-corrupt-');
+  const prevHome = process.env.SUPER_ORCH_HOME;
+  try {
+    process.env.SUPER_ORCH_HOME = home;
+    const configPath = path.join(home, 'config.json');
+    const badConfig = '{"introspect": "auto", ';
+    fs.writeFileSync(configPath, badConfig, 'utf8');
+    assert.throws(() => setUserConfigValue('introspect', 'off'), /not valid JSON/);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), badConfig);
+    assert.ok(
+      fs.readdirSync(home).some((name) => name.startsWith('config.json.corrupt-')),
+      'corrupt config must be backed up',
+    );
+
+    const proposalsDir = path.join(home, 'proposals');
+    fs.mkdirSync(proposalsDir, { recursive: true });
+    const proposalsPath = path.join(proposalsDir, 'proposals.json');
+    const badProposals = '{"version": 1, "proposals": [';
+    fs.writeFileSync(proposalsPath, badProposals, 'utf8');
+    assert.throws(
+      () => upsertProposals([{ fingerprint: 'fp-x', title: 'X' }], { homeDir: home }),
+      /not valid JSON/,
+    );
+    assert.equal(fs.readFileSync(proposalsPath, 'utf8'), badProposals);
+    assert.ok(
+      fs.readdirSync(proposalsDir).some((name) => name.startsWith('proposals.json.corrupt-')),
+      'corrupt proposals must be backed up',
+    );
+  } finally {
+    process.env.SUPER_ORCH_HOME = prevHome;
+    safeRemoveDir(home);
+  }
+});
+
+test('retro run --layer 1 does not overwrite state.json while run.lock is active', async () => {
+  const home = makeTempDir('super-orch-home-lockrun-');
+  const { dir: cwd, runtimeDir } = makeWorkspaceWithRuntime('retro-lock-repo-');
+  try {
+    const state = makeRichFailedState({ runId: 'lock-run-1', status: 'running' });
+    const statePath = path.join(runtimeDir, 'state.json');
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+    fs.writeFileSync(
+      path.join(runtimeDir, 'run.lock'),
+      `${JSON.stringify({ pid: process.pid, mode: 'pipeline', startedAt: new Date().toISOString() })}\n`,
+      'utf8',
+    );
+    const before = fs.readFileSync(statePath, 'utf8');
+    const res = await handleRetroCli(['run', '--layer', '1', '--json'], cwd, { homeDir: home });
+    assert.equal(res.layer, 1);
+    assert.equal(fs.readFileSync(statePath, 'utf8'), before, 'active run state.json must not be overwritten');
+  } finally {
+    safeRemoveDir(home);
+    safeRemoveDir(cwd);
+  }
 });

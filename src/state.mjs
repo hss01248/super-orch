@@ -38,7 +38,11 @@ export function ensureAiDir(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {})
  * via git rev-parse --git-common-dir) so workflow artifacts and local-only test
  * profiles/paths/fixtures never pollute `git status` or the tracked `.gitignore`.
  */
+const gitExcludeEnsured = new Set();
+
 export function ensureGitInfoExclude(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
+  const cacheKey = `${path.resolve(cwd || process.cwd())}\0${liveTestsDir}`;
+  if (gitExcludeEnsured.has(cacheKey)) return;
   try {
     const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd,
@@ -58,9 +62,13 @@ export function ensureGitInfoExclude(cwd, { liveTestsDir = DEFAULT_LIVE_TESTS_DI
         toAppend.push(entry);
       }
     }
-    if (toAppend.length === 0) return;
+    if (toAppend.length === 0) {
+      gitExcludeEnsured.add(cacheKey);
+      return;
+    }
     const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
     fs.appendFileSync(excludePath, `${prefix}${toAppend.join('\n')}\n`, 'utf8');
+    gitExcludeEnsured.add(cacheKey);
   } catch {
     // Not a git repo or git unavailable; ignore safely.
   }
@@ -191,6 +199,7 @@ export function createInitialState(
     deployCommit: null,
     deployRollbackRef: null,
     deployGateApproved: false,
+    deployGateApprovalFingerprint: null,
     deployNeedsHuman: null,
     deploySummary: null,
     deployCancelledByBtw: false,
@@ -271,7 +280,28 @@ export function saveState(cwd, state) {
   const statePath = getStatePath(cwd);
   const tmpPath = `${statePath}.tmp.${process.pid}`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, statePath);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, statePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(err?.code)) break;
+      try {
+        const view = new Int32Array(new SharedArrayBuffer(4));
+        Atomics.wait(view, 0, 0, 10 * (attempt + 1));
+      } catch {
+        // best-effort backoff
+      }
+    }
+  }
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore temp cleanup
+  }
+  throw lastErr;
 }
 
 export function recordStepResult(state, stepName, info = {}) {

@@ -255,6 +255,10 @@ export function initializePipelineState(ctx) {
         ? state.deployRollbackRef
         : null;
     state.deployGateApproved = Boolean(state.deployGateApproved);
+    state.deployGateApprovalFingerprint =
+      typeof state.deployGateApprovalFingerprint === 'string' && state.deployGateApprovalFingerprint.trim()
+        ? state.deployGateApprovalFingerprint.trim()
+        : null;
     state.deployNeedsHuman =
       state.deployNeedsHuman && typeof state.deployNeedsHuman === 'object'
         ? state.deployNeedsHuman
@@ -274,6 +278,10 @@ export function initializePipelineState(ctx) {
     if (deployPause && typeof deployPause === 'object') {
       if (deployPause.kind === 'deploy_gate') {
         state.deployGateApproved = true;
+        state.deployGateApprovalFingerprint =
+          typeof deployPause.approvalFingerprint === 'string' && deployPause.approvalFingerprint.trim()
+            ? deployPause.approvalFingerprint.trim()
+            : null;
         state.deployNeedsHuman = null;
         logger.info(
           '[resume] Deploy gate approved once for this resume; the deployment preview will execute and the approval flag resets afterward.',
@@ -284,11 +292,14 @@ export function initializePipelineState(ctx) {
         )
       ) {
         state.deployGateApproved = false;
-        if (deployPause.kind === 'deploy_failed' && deployPause.phase === 'rollback') {
-          // A failed explicit rollback must never fall back to re-running deploy commands on --resume.
+        state.deployGateApprovalFingerprint = null;
+        if (deployPause.kind === 'deploy_failed' && (deployPause.phase === 'rollback' || deployPause.phase === 'post_deploy')) {
+          // Failed rollback / post-deploy AI error must never fall back to re-running deploy commands on --resume.
           state.deployNeedsHuman = deployPause;
           logger.info(
-            '[resume] Previous deploy rollback failed; resume will not re-run deploy. Fix the issue and run `super-orch --rollback`.',
+            deployPause.phase === 'rollback'
+              ? '[resume] Previous deploy rollback failed; resume will not re-run deploy. Fix the issue and run `super-orch --rollback`.'
+              : '[resume] Previous deploy execution already ran commands before an AI Check/Diagnose error; resume will not re-run deploy. Inspect deploy-report.md and run `super-orch --rollback` or start a new run.',
           );
         } else {
           state.deployNeedsHuman = null;
@@ -297,6 +308,14 @@ export function initializePipelineState(ctx) {
           if (state.steps && Object.prototype.hasOwnProperty.call(state.steps, 'deploy')) {
             delete state.steps.deploy;
           }
+          // Human fixes made during a deploy pause must be eligible for finalize auto-commit again.
+          const commitIdx = state.completedSteps.indexOf('commit');
+          if (commitIdx >= 0) state.completedSteps.splice(commitIdx, 1);
+          if (state.steps && Object.prototype.hasOwnProperty.call(state.steps, 'commit')) {
+            delete state.steps.commit;
+          }
+          state.finalCommit = null;
+          delete state.finalCommitError;
           if (deployPause.kind === 'deploy_plan_blocked' || deployPause.kind === 'deploy_dirty_tree' || deployPause.kind === 'deploy_env_blocked' || deployPause.kind === 'deploy_branch_mismatch') {
             logger.info(`[resume] Re-checking deploy preflight after ${deployPause.kind}...`);
           } else {
@@ -304,6 +323,21 @@ export function initializePipelineState(ctx) {
           }
         }
       }
+    }
+
+    // A previously skipped deploy must be re-runnable when --resume explicitly enables deploy.
+    if (
+      config?.deploy === true &&
+      !state.deployCancelledByBtw &&
+      state.deployStatus === 'skipped' &&
+      !state.deployNeedsHuman
+    ) {
+      const deployIdx = state.completedSteps.indexOf('deploy');
+      if (deployIdx >= 0) state.completedSteps.splice(deployIdx, 1);
+      if (state.steps && Object.prototype.hasOwnProperty.call(state.steps, 'deploy')) {
+        delete state.steps.deploy;
+      }
+      state.deployStatus = null;
     }
 
     const lvPause = state.liveVerifyNeedsHuman;
