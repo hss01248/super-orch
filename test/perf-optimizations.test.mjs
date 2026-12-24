@@ -84,9 +84,9 @@ test('resolveStageCoderEffort applies default tiering, respects explicit overrid
     assert.equal(resolveStageCoderEffort(def, 'fix_1'), 'high');
     assert.equal(resolveStageCoderEffort(def, 'live_fix_r1'), 'high');
     assert.equal(resolveStageCoderEffort(def, 'self_review'), 'high');
-    assert.equal(resolveStageCoderEffort(def, 'live_verify_r1'), 'medium');
-    assert.equal(resolveStageCoderEffort(def, 'fix_2'), 'medium');
-    assert.equal(resolveStageCoderEffort(def, 'fix_3_verify_fix_1'), 'medium');
+    assert.equal(resolveStageCoderEffort(def, 'live_verify_r1'), 'high');
+    assert.equal(resolveStageCoderEffort(def, 'fix_2'), 'high');
+    assert.equal(resolveStageCoderEffort(def, 'fix_3_verify_fix_1'), 'high');
     assert.equal(resolveStageCoderEffort(def, 'sync_prd'), 'low');
     assert.equal(resolveStageCoderEffort(def, 'report'), 'low');
 
@@ -349,7 +349,7 @@ test('pipeline reuses self.diff on unchanged self_review, reuses fix & sync_prd 
     assert.equal(byTitle['Super-Orch implement'].effort, 'max');
     assert.equal(byTitle['Super-Orch self-review (fresh)'].effort, 'high');
     assert.equal(byTitle['Super-Orch fix-1'].effort, 'high');
-    assert.equal(byTitle['Super-Orch fix-2 (final)'].effort, 'medium');
+    assert.equal(byTitle['Super-Orch fix-2 (final)'].effort, 'high');
     assert.equal(byTitle['Super-Orch fix-2 (final)'].sessionId, 'sess-fix1');
     assert.equal(byTitle['Super-Orch sync-prd'].effort, 'low');
     assert.equal(byTitle['Super-Orch report'].effort, 'low');
