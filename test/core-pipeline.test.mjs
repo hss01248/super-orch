@@ -1690,6 +1690,7 @@ test('extractAgyStreamStats counts completed agent_response turns and tool execu
     hasStreamEvents: true,
     requestCount: 2,
     toolCount: 2,
+    usage: null,
   });
 
   const plainJson = JSON.stringify({ status: 'SUCCESS', response: 'ok' });
@@ -1697,6 +1698,7 @@ test('extractAgyStreamStats counts completed agent_response turns and tool execu
     hasStreamEvents: false,
     requestCount: null,
     toolCount: null,
+    usage: null,
   });
 });
 

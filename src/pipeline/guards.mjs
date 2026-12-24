@@ -73,7 +73,7 @@ export function collectDirectorySnapshot(full, excludeDirs = []) {
         } catch {
           content = null;
         }
-        items.push({ rel, full: child, existed: true, content });
+        items.push({ rel, full: child, exists: true, content });
       }
     }
   };

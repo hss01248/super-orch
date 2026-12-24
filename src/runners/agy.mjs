@@ -62,6 +62,11 @@ export function extractAgyStreamStats(stdout) {
   let hasStreamEvents = false;
   let requestCount = 0;
   let toolCount = 0;
+  let hasUsage = false;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let thinkingTokens = 0;
+  let cacheReadTokens = 0;
 
   for (const rawLine of String(stdout || '').split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -79,6 +84,14 @@ export function extractAgyStreamStats(stdout) {
       const step = evt.step_update;
       if (step.step_type === 'agent_response' && step.state === 'DONE') {
         requestCount += 1;
+        const u = step.usage;
+        if (u && typeof u === 'object') {
+          hasUsage = true;
+          inputTokens += Number(u.input_tokens || 0);
+          outputTokens += Number(u.output_tokens || 0);
+          thinkingTokens += Number(u.thinking_tokens || u.reasoning_tokens || 0);
+          cacheReadTokens += Number(u.cache_read_tokens || 0);
+        }
       } else if (step.step_type === 'tool' && (step.state === 'DONE' || step.state === 'ERROR')) {
         toolCount += 1;
       }
@@ -89,6 +102,15 @@ export function extractAgyStreamStats(stdout) {
     hasStreamEvents,
     requestCount: hasStreamEvents ? requestCount : null,
     toolCount: hasStreamEvents ? toolCount : null,
+    usage: hasUsage
+      ? {
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          thinking_tokens: thinkingTokens,
+          cache_read_tokens: cacheReadTokens,
+          total_tokens: inputTokens + outputTokens,
+        }
+      : null,
   };
 }
 
@@ -204,6 +226,7 @@ export async function runAgyPrint({
   const attachCounts = (err) => {
     err.requestCount = streamStats.requestCount;
     err.toolCount = streamStats.toolCount;
+    err.usage = streamStats.usage || null;
     return err;
   };
   if (idleTimedOut) {

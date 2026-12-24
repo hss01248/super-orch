@@ -29,6 +29,26 @@ import {
   appendCall,
   formatCallSummary,
 } from '../../stats.mjs';
+import {
+  DEFAULT_LIVE_TESTS_DIR,
+  DEFAULT_RUNTIME_DIR,
+  resolveDefaultLiveTestsDirInfo,
+  resolveRuntimeDirInfo,
+} from '../../paths.mjs';
+
+export function localizePromptPaths(prompt, cwd) {
+  if (typeof prompt !== 'string' || !prompt) return prompt;
+  let out = prompt;
+  const runtimeInfo = resolveRuntimeDirInfo(cwd);
+  if (runtimeInfo.legacy && runtimeInfo.relPath !== DEFAULT_RUNTIME_DIR) {
+    out = out.replaceAll(DEFAULT_RUNTIME_DIR, runtimeInfo.relPath);
+  }
+  const liveTestsInfo = resolveDefaultLiveTestsDirInfo(cwd);
+  if (liveTestsInfo.legacy && liveTestsInfo.relPath !== DEFAULT_LIVE_TESTS_DIR) {
+    out = out.replaceAll(DEFAULT_LIVE_TESTS_DIR, liveTestsInfo.relPath);
+  }
+  return out;
+}
 
 export function createRunnerBridge(ctx) {
   const {
@@ -190,9 +210,10 @@ export function createRunnerBridge(ctx) {
       fn: async ({ attempt }) => {
         const attemptStartedAt = Date.now();
         try {
+          const localizedPrompt = localizePromptPaths(prompt, cwd);
           const res = await agy({
             cwd,
-            prompt,
+            prompt: localizedPrompt,
             model: config.neoModel,
             effort: config.neoEffort ?? null,
             schemaName,
@@ -229,7 +250,7 @@ export function createRunnerBridge(ctx) {
             kind: 'model',
             attempt,
             durationSec: (Date.now() - attemptStartedAt) / 1000,
-            usage: null,
+            usage: err?.usage || null,
             requestCount: err?.requestCount ?? null,
             toolCount: err?.toolCount ?? null,
             ok: false,
@@ -331,9 +352,10 @@ export function createRunnerBridge(ctx) {
 
         const attemptStartedAt = Date.now();
         try {
+          const localizedAttemptPrompt = localizePromptPaths(attemptPrompt, cwd);
           const res = await opencode({
             cwd,
-            prompt: attemptPrompt,
+            prompt: localizedAttemptPrompt,
             model: config.coderModel,
             effort: resolveStageCoderEffort(config, stageLabel),
             sessionId: attemptSessionId,
@@ -380,7 +402,7 @@ export function createRunnerBridge(ctx) {
             kind: 'model',
             attempt,
             durationSec: (Date.now() - attemptStartedAt) / 1000,
-            usage: null,
+            usage: err?.usage || null,
             requestCount: err?.requestCount ?? null,
             toolCount: err?.toolCount ?? null,
             ok: false,

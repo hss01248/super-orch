@@ -217,7 +217,7 @@ export function renderStatsMarkdown(stats, { includeSteps = true } = {}) {
       ? ` ｜ **模型请求轮次**：${formatExactCount(stats.totals.requestCount)} ｜ **工具调用次数**：${formatExactCount(stats.totals.toolCount)}`
       : '';
   lines.push(
-    `- **模型调用次数**：${stats.totals.modelCallCount} ｜ **本地校验次数**：${stats.verify.callCount}${reqToolSuffix} ｜ **Token 合计（新输入）**：${formatExactNumber(totalUsage.input_tokens)} ｜ **缓存命中**：${formatExactNumber(totalUsage.cache_read_tokens)} ｜ **输出**：${formatExactNumber(totalUsage.output_tokens)}（含思考 ${formatExactNumber(totalUsage.thinking_tokens)}）`,
+    `- **模型调用次数**：${stats.totals.modelCallCount} ｜ **本地校验次数**：${stats.verify.callCount}${reqToolSuffix} ｜ **Token 合计（新输入）**：${formatExactNumber(totalUsage.input_tokens)} ｜ **缓存命中**：${formatExactNumber(totalUsage.cache_read_tokens)} ｜ **输出**：${formatExactNumber(totalUsage.output_tokens)} ｜ **思考**：${formatExactNumber(totalUsage.thinking_tokens)}`,
   );
   if (stats.liveVerify && stats.liveVerify.callCount > 0) {
     const lvUsage = stats.liveVerify.usage;
@@ -227,7 +227,7 @@ export function renderStatsMarkdown(stats, { includeSteps = true } = {}) {
         ? ` ｜ **请求/工具**：${formatExactCount(stats.liveVerify.requestCount)} / ${formatExactCount(stats.liveVerify.toolCount)}`
         : '';
     lines.push(
-      `- **阶段 7 Live Verify 小计**：调用 ${stats.liveVerify.callCount} 次（模型 ${stats.liveVerify.modelCallCount} / 本地校验 ${stats.liveVerify.verifyCallCount}）${lvReqToolSuffix} ｜ **耗时**：${formatDuration(stats.liveVerify.durationSec)} ｜ **输入(新)**：${formatExactNumber(lvUsage.input_tokens)} ｜ **缓存命中**：${formatExactNumber(lvUsage.cache_read_tokens)} ｜ **输出**：${formatExactNumber(lvUsage.output_tokens)}（含思考 ${formatExactNumber(lvUsage.thinking_tokens)}）`,
+      `- **阶段 7 Live Verify 小计**：调用 ${stats.liveVerify.callCount} 次（模型 ${stats.liveVerify.modelCallCount} / 本地校验 ${stats.liveVerify.verifyCallCount}）${lvReqToolSuffix} ｜ **耗时**：${formatDuration(stats.liveVerify.durationSec)} ｜ **输入(新)**：${formatExactNumber(lvUsage.input_tokens)} ｜ **缓存命中**：${formatExactNumber(lvUsage.cache_read_tokens)} ｜ **输出**：${formatExactNumber(lvUsage.output_tokens)} ｜ **思考**：${formatExactNumber(lvUsage.thinking_tokens)}`,
     );
   }
   if (stats.livePromote && stats.livePromote.ran) {

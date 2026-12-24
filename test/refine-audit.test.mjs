@@ -1814,7 +1814,7 @@ test('pipeline: fix_1 replan forces audit_2 and maxAuditRounds=3 + strictAudit g
       },
       agy: async (opts) => {
         if (opts.schemaName === 'replan-decision-1') {
-          sawReview1InReplan = opts.prompt.includes('.super-orch/runtime/review-1.md');
+          sawReview1InReplan = opts.prompt.includes('.ai/review-1.md');
           return {
             text: 'patch',
             structuredOutput: { decision: 'PATCH_PLAN', root_cause: 'conflict', scope_changed: false, handoff_note: 'fix cleanly' },

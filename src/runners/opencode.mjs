@@ -482,10 +482,12 @@ export async function runOpencode({
           err.requestCount = parsed.requestCount;
           err.toolCount = parsed.toolCount;
           err.retryCount = parsed.retryCount;
+          err.usage = parsed.usage || null;
         } else {
           err.requestCount = null;
           err.toolCount = null;
           err.retryCount = null;
+          err.usage = null;
         }
         return err;
       };

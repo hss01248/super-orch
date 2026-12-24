@@ -201,14 +201,91 @@ export function resolveVerifyCommands({ cwd, config, planText = '' }) {
   return { source: 'none', commands: [] };
 }
 
+/**
+ * Rewrite unquoted top-level POSIX `&&` chains into Windows PowerShell 5.1 compatible
+ * sequential statements that stop on the first failing native command or cmdlet.
+ * Leaves commands without top-level `&&` untouched.
+ */
+export function rewritePosixAndForPowerShell(command) {
+  const src = String(command ?? '');
+  if (!src.includes('&&')) return src;
+
+  const segments = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (inSingle) {
+      if (ch === "'") {
+        if (src[i + 1] === "'") {
+          i += 1;
+        } else {
+          inSingle = false;
+        }
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '`') {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === '(') {
+      parenDepth += 1;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === '{') {
+      braceDepth += 1;
+    } else if (ch === '}' && braceDepth > 0) {
+      braceDepth -= 1;
+    } else if (
+      ch === '&' &&
+      src[i + 1] === '&' &&
+      parenDepth === 0 &&
+      braceDepth === 0
+    ) {
+      segments.push(src.slice(start, i).trim());
+      i += 1;
+      start = i + 1;
+    }
+  }
+
+  if (segments.length === 0) return src;
+  segments.push(src.slice(start).trim());
+  if (segments.some((seg) => !seg)) return src;
+
+  return segments
+    .map((seg, idx) => {
+      const guarded = `$global:LASTEXITCODE = 0; ${seg}`;
+      if (idx === segments.length - 1) return guarded;
+      return `${guarded}; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 }) }`;
+    })
+    .join('; ');
+}
+
 export async function runSingleCommand(
   cwd,
   command,
   { timeoutMs = 5 * 60 * 1000, logger = null, closeGraceMs = 1500 } = {},
 ) {
   const isWin = process.platform === 'win32';
+  const execCommand = isWin ? rewritePosixAndForPowerShell(command) : command;
+  if (isWin && execCommand !== command && logger) {
+    logger.info('[verify] Rewrote POSIX && chain for Windows PowerShell 5.1 compatibility.');
+  }
   const shellBin = isWin ? 'powershell.exe' : '/bin/sh';
-  const shellArgs = isWin ? ['-NoProfile', '-Command', command] : ['-lc', command];
+  const shellArgs = isWin ? ['-NoProfile', '-Command', execCommand] : ['-lc', command];
 
   const startedAt = Date.now();
   return new Promise((resolve) => {

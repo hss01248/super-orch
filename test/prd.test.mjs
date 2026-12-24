@@ -823,7 +823,7 @@ test('pipeline: --task generates PRD, pauses at prd_gate, resumes from human-edi
     assert.equal(harness.agyCalls.filter((c) => /pure-business Product Requirements Document/.test(c.prompt || '')).length, 1);
     const planPromptCall = harness.agyCalls.find((c) => /confirmed product documentation/.test(c.prompt || ''));
     assert.ok(planPromptCall, 'resumed plan step should call neoPlanFromPrd');
-    assert.equal(planPromptCall.prompt.includes('`.super-orch/runtime/prd.md`'), true);
+    assert.equal(planPromptCall.prompt.includes('`.ai/prd.md`'), true);
 
     const finalPrd = fs.readFileSync(path.join(dir, '.ai', 'prd.md'), 'utf8');
     assert.ok(finalPrd.includes('人工确认补充'));
@@ -831,8 +831,8 @@ test('pipeline: --task generates PRD, pauses at prd_gate, resumes from human-edi
     assert.equal(fs.readFileSync(path.join(dir, '.ai', 'prd-initial.md'), 'utf8'), initialPrd);
     assert.equal(fs.existsSync(path.join(dir, '.ai', 'prd-sync.diff')), false);
     const syncPromptCall = harness.opencodeCalls.find((c) => c.title === 'Super-Orch sync-prd');
-    assert.ok(syncPromptCall.prompt.includes('.super-orch/runtime/prd-sync.diff'));
-    assert.ok(syncPromptCall.prompt.includes('.super-orch/runtime/prd.md'));
+    assert.ok(syncPromptCall.prompt.includes('.ai/prd-sync.diff'));
+    assert.ok(syncPromptCall.prompt.includes('.ai/prd.md'));
 
     assert.ok(state.publishedPrd);
     assert.equal(state.publishedPrd.inPlace, false);
@@ -1047,14 +1047,14 @@ test('pipeline: PRD protection in refine-ask/coder stages, refine-answer update 
     assert.ok(res1.state.reviewMetrics.protectedAiRestoredCount >= 2);
     assert.ok((res1.state.steps.implement.protectedAiRestored || []).includes('prd.md'));
     const refineAskPrompt = h1.opencodeCalls.find((c) => c.title.startsWith('Super-Orch refine-ask')).prompt;
-    assert.match(refineAskPrompt, /\.super-orch\/runtime\/prd\.md/);
+    assert.match(refineAskPrompt, /\.ai\/prd\.md/);
     assert.match(refineAskPrompt, /READ-ONLY/);
     const selfReviewPrompt = h1.opencodeCalls.find((c) => c.title.startsWith('Super-Orch self-review')).prompt;
     assert.match(selfReviewPrompt, /Requirement compliance audit/);
-    assert.match(selfReviewPrompt, /\.super-orch\/runtime\/prd\.md/);
+    assert.match(selfReviewPrompt, /\.ai\/prd\.md/);
     const auditPrompt = h1.agyCalls.find((c) => c.schemaName === 'audit-1-verdict').prompt;
     assert.match(auditPrompt, /Requirement compliance audit/);
-    assert.match(auditPrompt, /\.super-orch\/runtime\/prd\.md/);
+    assert.match(auditPrompt, /\.ai\/prd\.md/);
     const reportPrompt = h1.opencodeCalls.find((c) => c.title === 'Super-Orch report').prompt;
     assert.match(reportPrompt, /published PRD link/);
     const summary1 = fs.readFileSync(path.join(dir1, '.ai', 'summary.md'), 'utf8');

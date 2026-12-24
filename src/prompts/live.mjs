@@ -13,6 +13,7 @@ export const LIVE_PROMPTS = {
     casesFile = null,
     adbSerial = null,
     androidPackage = null,
+    workspaceDir = null,
     prdEnabled = false,
     steeringNotes = [],
     activeSteering = null,
@@ -36,6 +37,11 @@ export const LIVE_PROMPTS = {
           : pendingNote || 'Run the full ## Live Verification Plan case set across every Affected Surface.';
     return [
       `Execute Stage 7 real-environment Live Verify (attempt ${attempt}${phase === 'final_verify' ? ', final confirmation after post-live fixes' : ''}).`,
+      ...(workspaceDir
+        ? [
+            `Current workspace root (BUILD AND INSTALL FROM HERE; NEVER read/build/install artifacts from another checkout or main repo path): \`${workspaceDir}\`.`,
+          ]
+        : []),
       `Read \`.super-orch/runtime/plan.md\` (especially \`## Live Verification Plan\`, \`Test Cases File\`, \`## Affected Surfaces\`, \`## Surface Exemptions\`, \`## Target & Preconditions\`, \`## Test Data Scope & Forbidden Actions\`, \`## Base Suite\`, \`Selected Suites\` and \`Suite Exemptions\`) AND the independent cases file ${casesNote} (its \`## Required Human Inputs\` and \`## Test Cases\` with \`Surface:\`/\`Driver:\`/\`Account:\`/\`Fixtures:\`/\`DataMode:\`/\`Promote:\`/\`Tier:\` metadata) and inspect repo source/logs as needed.`,
       ...(prdEnabled
         ? [

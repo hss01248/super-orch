@@ -175,6 +175,7 @@ export async function runStage7VerifyPhase(ctx, s7) {
               casesFile: liveCasesRelForPrompt,
               adbSerial: planInfo.adbSerial || null,
               androidPackage: planInfo.androidPackage || null,
+              workspaceDir: cwd,
               prdEnabled: state.prdEnabled,
               steeringNotes: state.steeringNotes,
               activeSteering: state.activeSteering,
