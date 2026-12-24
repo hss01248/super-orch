@@ -74,6 +74,15 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
     : [];
   const deltaText = typeof bundle.deltaText === 'string' ? bundle.deltaText : '';
   const originalChangeType = bundle.changeType || bundle.manifest?.changeType || 'note_only';
+  const cancelDeployRequested =
+    bundle.cancelDeploy === true ||
+    bundle.manifest?.cancelDeploy === true ||
+    [
+      ...steeringNotes,
+      ...(Array.isArray(bundle.manifest?.steeringNotes)
+        ? bundle.manifest.steeringNotes.map((note) => String(note || '').trim()).filter(Boolean)
+        : []),
+    ].some((note) => /^\s*(?:\[cancel-deploy\]|cancel_deploy\b|取消部署)/i.test(note));
   const routing = computeBtwRoutingPlan({
     cwd,
     state,
@@ -368,6 +377,35 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
     state.checkpoints.cp0 = patchTestsFreshCp;
   }
   if (clearedSet.has('archive')) state.archiveDir = null;
+  if (clearedSet.has('report') || clearedSet.has('publish')) {
+    state.finalizeSoftResetDone = false;
+  }
+  if (effectiveActionFinal === 'delta_implement' || effectiveActionFinal === 'rollback_and_redo') {
+    state.finalizeSoftResetDone = false;
+  }
+  if (clearedSet.has('deploy')) {
+    state.deployStatus = null;
+    state.deployCommit = null;
+    state.deployRollbackRef = null;
+    state.deploySummary = null;
+    state.deployNeedsHuman = null;
+    state.deployGateApproved = false;
+    state.deployPlanFile = null;
+    for (const artifact of ['deploy-preview.md', 'deploy-report.md']) {
+      try {
+        const target = getRuntimePath(cwd, artifact);
+        if (fs.existsSync(target) && fs.statSync(target).isFile()) fs.unlinkSync(target);
+      } catch {
+        // best-effort stale deploy artifact cleanup
+      }
+    }
+  }
+  if (cancelDeployRequested) {
+    state.deployCancelledByBtw = true;
+    state.deployEnabled = false;
+    state.deployNeedsHuman = null;
+    state.deployGateApproved = false;
+  }
   const auditAffected =
     effectiveActionFinal === 'delta_implement' ||
     effectiveActionFinal === 'rollback_and_redo' ||
@@ -560,6 +598,7 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
     deltaFile,
     incrementalImplement: activeSteering.incrementalImplement,
     degradedFromRollback,
+    cancelDeploy: cancelDeployRequested,
     warnings,
     restart,
     routing,

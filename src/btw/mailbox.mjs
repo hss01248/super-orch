@@ -361,6 +361,7 @@ function mergeDrainedBundles(cwd, entries) {
     }
   }
   let needRefine = false;
+  let cancelDeploy = false;
   const steeringNotes = [];
   const summaries = [];
   let rollbackTarget = null;
@@ -375,6 +376,7 @@ function mergeDrainedBundles(cwd, entries) {
     if (!createdAt && manifest.createdAt) createdAt = manifest.createdAt;
     if (manifest.source) source = manifest.source;
     if (manifest.needRefine === true) needRefine = true;
+    if (manifest.cancelDeploy === true) cancelDeploy = true;
     if (typeof manifest.summary === 'string' && manifest.summary.trim()) summaries.push(manifest.summary.trim());
     if (Array.isArray(manifest.steeringNotes)) {
       for (const note of manifest.steeringNotes) {
@@ -425,6 +427,7 @@ function mergeDrainedBundles(cwd, entries) {
     summary,
     changeType,
     needRefine,
+    cancelDeploy: Boolean(cancelDeploy),
     ...(rollbackTarget ? { rollbackTarget } : {}),
     files: {
       ...(fileContents.plan ? { plan: fileContents.plan.relPath } : {}),
@@ -448,6 +451,7 @@ function mergeDrainedBundles(cwd, entries) {
     summary,
     changeType,
     needRefine,
+    cancelDeploy,
     rollbackTarget,
     steeringNotes,
     casesRelPath,

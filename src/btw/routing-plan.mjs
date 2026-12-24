@@ -93,6 +93,7 @@ export const DOWNSTREAM_FROM_SELF_REVIEW = [
   'publish_prd',
   'publish',
   'archive',
+  'deploy',
 ];
 
 export const DOWNSTREAM_FROM_IMPLEMENT = [
@@ -115,6 +116,7 @@ export const DOWNSTREAM_FROM_IMPLEMENT = [
   'publish_prd',
   'publish',
   'archive',
+  'deploy',
 ];
 
 export const DOWNSTREAM_FROM_LIVE_VERIFY = [
@@ -129,6 +131,7 @@ export const DOWNSTREAM_FROM_LIVE_VERIFY = [
   'publish_prd',
   'publish',
   'archive',
+  'deploy',
 ];
 
 export function inputKeySet(info) {

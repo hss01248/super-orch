@@ -5,6 +5,7 @@ import { formatLocalTime } from '../state.mjs';
 import { redactSecretValues } from '../live-verify.mjs';
 import { computeRunStats, renderStatsMarkdown } from '../stats.mjs';
 import { renderIntrospectSummaryMarkdown } from '../introspect/analyze.mjs';
+import { inspectDeployPlanIndex } from '../deploy/plan.mjs';
 
 
 export function formatSec(sec) {
@@ -63,6 +64,68 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
         ? 'not_required'
         : 'n/a';
   const prdSummaryText = `enabled=${Boolean(state.prdEnabled)}, source=${state.prdSourcePath || 'none'}, gate=${prdGateStatus} (${state.config?.prdGate || 'auto'}), published=${state.publishedPrd?.displayPath || 'none'}`;
+  const deployStatus = state.deployStatus || (state.deployEnabled ? 'pending' : 'skipped');
+  const deployStatusLabel = (() => {
+    switch (deployStatus) {
+      case 'skipped':
+        return '未部署（跳过）';
+      case 'passed':
+        return '部署通过';
+      case 'rolled_back':
+        return '已回滚';
+      case 'failed':
+        return '部署失败待处理';
+      case 'needs_human':
+        return '部署待处理';
+      default:
+        return String(deployStatus);
+    }
+  })();
+  const deploySummaryText =
+    state.deploySummary && typeof state.deploySummary === 'object'
+      ? Object.entries(state.deploySummary)
+          .filter(([, value]) => value !== null && value !== undefined && value !== '' && !Array.isArray(value))
+          .map(([key, value]) => `${key}=${value}`)
+          .join(', ') || deployStatus
+      : typeof state.deploySummary === 'string' && state.deploySummary.trim()
+        ? state.deploySummary.trim()
+        : deployStatus;
+  const deployNeedsText =
+    state.deployNeedsHuman && typeof state.deployNeedsHuman === 'object'
+      ? [
+          state.deployNeedsHuman.kind || 'pending',
+          Array.isArray(state.deployNeedsHuman.errors) && state.deployNeedsHuman.errors.length > 0
+            ? `errors=${state.deployNeedsHuman.errors.slice(0, 3).join('; ')}`
+            : null,
+          Array.isArray(state.deployNeedsHuman.missingEnvKeys) &&
+          state.deployNeedsHuman.missingEnvKeys.length > 0
+            ? `missingEnvKeys=${state.deployNeedsHuman.missingEnvKeys.join(', ')}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join('; ')
+      : 'none';
+  let deployPlanRel = state.deployPlanFile || null;
+  if (!deployPlanRel) {
+    try {
+      const summaryPlanText = fs.existsSync(getRuntimePath(cwd, 'plan.md'))
+        ? fs.readFileSync(getRuntimePath(cwd, 'plan.md'), 'utf8')
+        : '';
+      const summaryDeployIndex = inspectDeployPlanIndex(summaryPlanText, {
+        cwd,
+        config: state.config || null,
+      });
+      deployPlanRel = summaryDeployIndex.planFileRel || null;
+    } catch {
+      deployPlanRel = null;
+    }
+  }
+  const deployPlanAbs = deployPlanRel
+    ? path.isAbsolute(String(deployPlanRel))
+      ? String(deployPlanRel)
+      : path.resolve(cwd, String(deployPlanRel))
+    : getRuntimePath(cwd, 'deploy-plan.md');
+  const hasDeployPlanArtifact = fs.existsSync(deployPlanAbs);
   const lines = [
     '# Super-Orch Run Summary',
     '',
@@ -105,6 +168,7 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
             state.refineUnresolvedWarning.lockedPlanReady === false ? 'Locked Plan incomplete' : null,
             state.refineUnresolvedWarning.verifyReady === false ? 'Verify Commands missing/placeholder' : null,
             state.refineUnresolvedWarning.liveVerifyReady === false ? 'Live Verification Plan not ready' : null,
+            state.refineUnresolvedWarning.deployReady === false ? 'Deploy Plan not ready' : null,
             state.refineUnresolvedWarning.needsHuman ? 'needs human input' : null,
           ]
             .filter(Boolean)
@@ -112,6 +176,7 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
         : 'none'
     }`,
     `- **PRD**: ${prdSummaryText}`,
+    `- **Deploy**: enabled=${Boolean(state.deployEnabled)}, status=${deployStatus} (${deployStatusLabel}), target=${state.deployTarget || 'n/a'}, commit=${state.deployCommit ? String(state.deployCommit).slice(0, 12) : 'none'}, rollbackRef=${state.deployRollbackRef ? String(state.deployRollbackRef).slice(0, 12) : 'none'}, gateApproved=${Boolean(state.deployGateApproved)}, cancelledByBtw=${Boolean(state.deployCancelledByBtw)}, needsHuman=${deployNeedsText}, summary=${deploySummaryText}`,
     `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
     `- **Live Verify Status**: ${state.liveVerifyStatus || 'n/a'}${state.liveVerifyMetrics ? ` (attempts=${state.liveVerifyMetrics.attemptCount ?? 0}, passedCases=${state.liveVerifyMetrics.passedCaseCount ?? 0}, failedCases=${state.liveVerifyMetrics.failedCaseCount ?? 0}, pendingCases=${state.liveVerifyMetrics.pendingCaseCount ?? 0}, fixRounds=${state.liveVerifyMetrics.totalFixRoundsRun ?? 0}, triage=${state.liveVerifyMetrics.triageCount ?? 0}, liveFixMadeChanges=${Boolean(state.liveVerifyMetrics.liveFixMadeChanges)}, postLiveAudit=${state.liveVerifyMetrics.postLiveAuditVerdict || (state.liveVerifyMetrics.postLiveAuditRan ? 'ran' : 'n/a')}, fixPostLive=${Boolean(state.liveVerifyMetrics.fixPostLiveRan)}, fallbackToDeskdive=${Boolean(state.liveVerifyMetrics.fallbackToDeskdive)})` : ''}`,
     `- **Live Verify Drivers**: ${Array.isArray(state.liveVerifyMetrics?.driversUsed) && state.liveVerifyMetrics.driversUsed.length > 0 ? state.liveVerifyMetrics.driversUsed.join(', ') : (state.liveVerifyProgress?.driversUsed?.length ? state.liveVerifyProgress.driversUsed.join(', ') : 'n/a')}`,
@@ -189,6 +254,16 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
       if (info.changed === true) extra.push('changed');
       if (info.changed === false && !info.skippedReason) extra.push('unchanged');
       if (info.status) extra.push(`status=${info.status}`);
+      if (name === 'deploy') {
+        if (info.target) extra.push(`target=${info.target}`);
+        if (info.commit) extra.push(`commit=${String(info.commit).slice(0, 8)}`);
+        if (info.reason) extra.push(`reason=${info.reason}`);
+        if (info.commandCount != null) extra.push(`commands=${info.commandCount}`);
+        if (info.healthCount != null) extra.push(`healthChecks=${info.healthCount}`);
+        if (info.failedStage) extra.push(`failedStage=${info.failedStage}`);
+        if (info.exitCode != null) extra.push(`exitCode=${info.exitCode}`);
+        if (info.rolledBack) extra.push('rolledBack');
+      }
       if (info.lastStatus && !info.status) extra.push(`status=${info.lastStatus}`);
       if (Array.isArray(info.driversUsed) && info.driversUsed.length > 0) {
         extra.push(`drivers=${info.driversUsed.join('+')}`);
@@ -236,6 +311,15 @@ export function writeSummaryFile(cwd, state, { verifyInfo, gitStat, redactValues
     '',
     '## Key Artifacts',
     `- Plan: \`${getRuntimeRelPath(cwd, 'plan.md')}\``,
+    ...(hasDeployPlanArtifact || state.deployPlanFile
+      ? [`- Deploy Plan: \`${deployPlanRel || getRuntimeRelPath(cwd, 'deploy-plan.md')}\``]
+      : []),
+    ...(fs.existsSync(getRuntimePath(cwd, 'deploy-preview.md'))
+      ? [`- Deploy Preview: \`${getRuntimeRelPath(cwd, 'deploy-preview.md')}\``]
+      : []),
+    ...(fs.existsSync(getRuntimePath(cwd, 'deploy-report.md'))
+      ? [`- Deploy Report: \`${getRuntimeRelPath(cwd, 'deploy-report.md')}\``]
+      : []),
     ...(fs.existsSync(getRuntimePath(cwd, 'prd.md')) ? [`- Product Documentation (PRD): \`${getRuntimeRelPath(cwd, 'prd.md')}\``] : []),
     ...(state.publishedPrd?.displayPath
       ? [`- Published Product Documentation: \`${state.publishedPrd.displayPath}\``]

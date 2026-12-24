@@ -37,6 +37,12 @@ export const PLAN_TEMPLATE = `# Super-Orch Task Plan
      NEVER write plaintext passwords, Bearer tokens (sk-.../ghp_...), API keys, or private key blocks; reference env var names / Profile names only. -->
 none
 
+## Deploy Plan
+<!-- Optional single-task deployment switch. Leave \`none\` unless the user explicitly chose to deploy in Stage A.
+     To enable: write \`- **Enabled**: true\` and optional \`- **Deploy Plan File**: .super-orch/runtime/deploy-plan.md\`
+     (repo-relative custom path allowed; never point at *.local.env / profiles.local.env / paths.local.json). -->
+none
+
 ## Open Questions (Q&A)
 <!-- DeepSeek appends concrete engineering questions here; Neo marks each [RESOLVED] -->
 
@@ -45,6 +51,46 @@ none
 
 ## Replan Log
 <!-- Populated automatically if Neo revises the plan after an implementation blocker -->
+`;
+
+export const DEPLOY_PLAN_TEMPLATE = `# Deploy Plan
+
+- **Environment**: staging
+- **Gate**: gated
+- **RequireCleanTree**: true
+- **BranchConstraint**: none
+- **RiskLevel**: medium
+- **AiDiagnose**: false
+
+## 1. Targets & Preconditions
+<!-- Declare required env keys only by name (never values):
+- env: DEPLOY_ENV_NAME (required, plain) — target environment description
+- env: DEPLOY_TOKEN (required, secret) — secret token injected from local env, never committed -->
+
+## 2. Release & Data Changes
+<!-- Describe release artifacts, migrations, data changes, and ordering constraints. -->
+
+## 3. Deploy Commands
+<!-- One fenced block per deterministic deploy step (sh/bash/powershell/pwsh); executed in order. -->
+\`\`\`sh
+# e.g. npm run deploy:staging
+\`\`\`
+
+## 4. Health Check / Smoke
+<!-- Deterministic fenced health/smoke commands executed in order. Optional AI Check line may be added only with AiDiagnose enabled and a readonly callback. -->
+\`\`\`sh
+# e.g. curl -fsS "$DEPLOY_HEALTH_URL"
+\`\`\`
+<!-- AI Check: verify the deployed version endpoint reports the expected commit and key flows respond -->
+
+## 5. Rollback Commands
+<!-- Deterministic fenced rollback commands used only by explicit --rollback / report preview (never auto-run). -->
+\`\`\`sh
+# e.g. npm run rollback:staging
+\`\`\`
+
+## 6. Post-Deploy Notes
+<!-- Monitoring links, manual follow-ups, or known limitations. -->
 `;
 
 export const LIVE_CASES_TEMPLATE = `# Live Verification Cases

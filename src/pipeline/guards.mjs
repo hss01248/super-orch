@@ -7,9 +7,101 @@ import {
   inspectLiveCasesFile,
   inspectLiveVerificationPlan,
 } from '../live-verify.mjs';
+import {
+  inspectDeployPlanIndex,
+  validateDeployPlanRelPath,
+} from '../deploy/plan.mjs';
 import { stripFencedCodeBlocks } from './audit-utils.mjs';
 
 export const PROTECTED_CODER_AI_FILES = ['plan.md', 'review-1.md', 'review-2.md', 'review-3.md'];
+
+export function getDeployPlanProtectionEntries(
+  cwd,
+  { planText = null, config = null } = {},
+) {
+  const resolvedCwd = path.resolve(cwd || process.cwd());
+  const entries = [];
+  const seen = new Set();
+  const addEntry = (absPath, relHint = null) => {
+    if (!absPath) return;
+    const full = path.isAbsolute(String(absPath))
+      ? path.resolve(String(absPath))
+      : path.resolve(resolvedCwd, String(absPath));
+    const key = full.toLowerCase();
+    if (seen.has(key)) return;
+    const rel = path.relative(resolvedCwd, full);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+    seen.add(key);
+    entries.push({
+      name: relHint || rel.replace(/\\/g, '/'),
+      full,
+    });
+  };
+
+  let state = null;
+  try {
+    const statePath = getRuntimePath(resolvedCwd, 'state.json');
+    if (fs.existsSync(statePath) && fs.statSync(statePath).isFile()) {
+      state = JSON.parse(fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, ''));
+    }
+  } catch {
+    state = null;
+  }
+
+  const planPath = getRuntimePath(resolvedCwd, 'plan.md');
+  let sourcePlanText = planText;
+  if (sourcePlanText === null || sourcePlanText === undefined) {
+    try {
+      sourcePlanText = fs.existsSync(planPath) && fs.statSync(planPath).isFile()
+        ? fs.readFileSync(planPath, 'utf8')
+        : '';
+    } catch {
+      sourcePlanText = '';
+    }
+  }
+  const index = inspectDeployPlanIndex(sourcePlanText, { cwd: resolvedCwd, config });
+  const deployRequested =
+    config?.deploy === true ||
+    state?.deployEnabled === true ||
+    state?.config?.deploy === true;
+
+  const declaredPaths = [];
+  if (index.declaredPlanFile && index.planFileAbs && index.planFileRel) {
+    declaredPaths.push({ rel: index.planFileRel, abs: index.planFileAbs });
+  }
+  const stateCandidates = [
+    state?.deployPlanFile,
+    state?.deployPlan?.planFile,
+    state?.config?.deployPlanFile,
+  ];
+  for (const raw of stateCandidates) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const checked = validateDeployPlanRelPath(resolvedCwd, raw);
+    if (checked.valid) {
+      declaredPaths.push({ rel: checked.relPath, abs: checked.absPath });
+    }
+  }
+
+  for (const candidate of declaredPaths) {
+    if (fs.existsSync(candidate.abs) || deployRequested) {
+      addEntry(candidate.abs, candidate.rel);
+    }
+  }
+
+  const defaultPaths = [
+    path.resolve(resolvedCwd, '.super-orch', 'runtime', 'deploy-plan.md'),
+    path.resolve(resolvedCwd, '.ai', 'deploy-plan.md'),
+    getRuntimePath(resolvedCwd, 'deploy-plan.md'),
+  ];
+  for (const abs of defaultPaths) {
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) addEntry(abs);
+    } catch {
+      // ignore unreadable default deploy plan path
+    }
+  }
+  return entries;
+}
 
 export function resolveProtectedSnapshotEntry(cwd, entry) {
   if (entry && typeof entry === 'object') {
@@ -134,6 +226,9 @@ export function snapshotProtectedAiFiles(cwd, extraFiles = []) {
         excludeDirs: resolved.excludeDirs || [],
       });
     }
+  }
+  for (const deployEntry of getDeployPlanProtectionEntries(cwd, {})) {
+    add(deployEntry.name, deployEntry.full);
   }
   return entries;
 }

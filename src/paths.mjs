@@ -16,6 +16,8 @@ export const DEFAULT_PRD_INITIAL_FILE = `${DEFAULT_RUNTIME_DIR}/prd-initial.md`;
 export const LEGACY_PRD_INITIAL_FILE = `${LEGACY_RUNTIME_DIR}/prd-initial.md`;
 export const DEFAULT_LIVE_INPUTS_FILE = `${DEFAULT_RUNTIME_DIR}/live-inputs.local.env`;
 export const DEFAULT_FLOW_CONFIG_FILE = `${DEFAULT_RUNTIME_DIR}/flow.json`;
+export const DEFAULT_DEPLOY_PLAN_FILE = `${DEFAULT_RUNTIME_DIR}/deploy-plan.md`;
+export const LEGACY_DEPLOY_PLAN_FILE = `${LEGACY_RUNTIME_DIR}/deploy-plan.md`;
 
 function toPosix(value) {
   return String(value ?? '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');

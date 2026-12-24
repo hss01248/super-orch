@@ -309,6 +309,30 @@ super-orch --from-plan --live-cases-file docs/e2e/cases.md --live-human-wait-tim
 super-orch --from-plan --no-live-promote
 ```
 
+### 单任务部署（默认关闭，独立 `deploy-plan.md`）
+
+- **默认关闭**：`deploy: false`（`flow.json` 可配）；CLI 未传 `--deploy` 时保持关闭，不阻塞非 TTY/`--spawn` 流程。即使 `plan.md` 写了 `## Deploy Plan` 的 `Enabled: true`，未开启配置也只输出非阻塞提示并跳过部署（`deployStatus=skipped`）；`--no-deploy` 优先级最高，可覆盖 `flow.json` 与 `--resume` 保存的 `deploy: true`。
+- **独立部署计划**：启用时由 Stage A 产出 `.super-orch/runtime/deploy-plan.md`（或用 `## Deploy Plan` 的 `Deploy Plan File` 指定仓库内自定义路径，禁止 `..` 逃逸/绝对路径/`*.local.env`/`profiles.local.env`/`paths.local.json`），`plan.md` 仅保留 `## Deploy Plan` 索引（`Enabled: true` + 可选 `Deploy Plan File`）。`deploy-plan.md` 含元数据 `Environment`、`Gate`、`RequireCleanTree`、`BranchConstraint`、`RiskLevel`、`AiDiagnose` 与 6 个标准节：`## 1. Targets & Preconditions`、`## 2. Release & Data Changes`、`## 3. Deploy Commands`、`## 4. Health Check / Smoke`、`## 5. Rollback Commands`、`## 6. Post-Deploy Notes`。
+- **健康检查合同**：`## 4. Health Check / Smoke` 至少 1 条确定性 fenced 命令；仅声明 `AI Check:` 时必须同时 `AiDiagnose: true`（或 `deployAiDiagnose: true`）且运行时提供只读 `onAiCheck` 回调，否则 fail-closed 阻断。确定性命令全部通过后才在开启时调用只读 `onAiCheck`；失败可选只读 `onDiagnose`，绝不自动改代码重发或自动回滚。
+- **安全硬锁**：`Environment` 匹配 `prod/production/prd` 或 `RiskLevel: high` 时强制 `Gate: gated` + `RequireCleanTree: true`，计划或 CLI 写 `auto`/`false` 直接记错阻断；占位符和明文凭据（URI 内嵌凭据、`api_key`/`token`/`secret` 赋值、`AKIA...`/`gh*_`/`glpat-`/`xox*` 等）fail-closed；`deploy-plan.md`（默认/自定义合法路径）在全部 Coder/Fix/Live/Report 快照中自动纳入防篡改保护。
+- **执行与暂停恢复**：Stage 2 未就绪以 `deploy_plan_blocked` 阻断进入 Stage 3；Stage 8 依次检查 `deploy_dirty_tree`（工作区脏）/ `deploy_env_blocked`（缺分层 env 键）/ `deploy_branch_mismatch`（分支不匹配）、`deploy_gate`（`gated` 时生成脱敏 `deploy-preview.md` 并暂停）、确定性执行部署命令与健康检查。失败暂停 `deploy_failed`（状态 `needs_human`，报告 `.super-orch/runtime/deploy-report.md`，Orca `🙋 [部署失败待处理]` + unread + BEL）；`--resume` 对 gate 单次放行并自动复位 `deployGateApproved`，对脏工作区/缺 env/失败重新校验或重试（`finalizeSoftResetDone` 守卫确保人工 `git commit` 后 `--resume` 不会被 `softResetToBase` 回退，且部署 commit 实时取当前 HEAD）。
+- **显式回滚**：`super-orch --rollback` 在 `run.lock` 保护下校验 `## 5. Rollback Commands` 非空且无明文凭据后顺序执行，写入脱敏 `deploy-report.md`，更新 `state.json`（`deployStatus=rolled_back` 或失败 `failed`）、正式报告末尾 `<!-- super-orch-deploy-section -->` 小节、`summary.md` 与已存在归档，并输出「已回滚」或失败处理提示。
+- **已有流程兼容**：`summary.md` 输出 Deploy 状态/目标/commit/回滚参考与产物；归档纳入 `deploy-plan.md`/`deploy-preview.md`/`deploy-report.md` 且严格排除本地私密 env；`/super-orch-btw` 支持 `manifest.cancelDeploy: true` 或 `[cancel-deploy]`/`cancel_deploy`/`取消部署` 确定性取消部署，并在下游清理时重置部署状态与过期产物。
+
+```powershell
+# 启用单任务部署并启动（Stage A 已确认部署并生成 deploy-plan.md）
+super-orch --from-plan --spawn --deploy
+
+# 显式关闭部署（覆盖 flow.json 或 --resume 保存的 deploy: true）
+super-orch --resume --no-deploy
+
+# 调整部署门控/计划路径/每步超时（默认 gated / .super-orch/runtime/deploy-plan.md / 900s）
+super-orch --from-plan --deploy --deploy-gate auto --deploy-plan docs/deploy-plan.md --deploy-timeout 1200
+
+# 独立显式回滚（遵循 run.lock；执行 ## 5. Rollback Commands 并更新报告/摘要/归档）
+super-orch --rollback
+```
+
 ### 中途掌舵 `/super-orch-btw` 与增量二期
 
 在任务启动后的**同一 Orca 对话窗口**随时输入 `/super-orch-btw <问题或调整>`（Skill 名 `super-orch-btw`，避免与原生 `/btw` 冲突），或使用底层无锁 CLI：
@@ -329,7 +353,7 @@ super-orch btw cancel <id> [--json]
 ```
 
 - **L0 纯问答**：`/super-orch-btw 现在到哪一步了/为什么失败` 直接基于 `btw status`/状态文件答复，不创建变更包、不打断、不改路线。
-- **四类变更包**（`.super-orch/runtime/btw/staging/` 草稿 → `validate` → `submit`）：`note_only`（追加 Steering Notes/Log 注入后续步骤，不回退）、`patch_tests`（更新校验命令或 Live Cases；修改 Verify Commands 时保留 implement 但强制重跑新校验，仅改 cases/Live Plan 按需重跑 input_gate / live_verify）、`delta_implement`（默认跳过 refine 直接增量实施，`needRefine: true` 时补跑 1 轮只读 `btw_refine`；保留一期成果并合并利用审计待修项 `merged-review.md`）、`rollback_and_redo`（回滚到指定 checkpoint 重做；`startedDirty` 时禁止回滚 `base` 并安全降级为 `delta_implement`）。
+- **四类变更包**（`.super-orch/runtime/btw/staging/` 草稿 → `validate` → `submit`）：`note_only`（追加 Steering Notes/Log 注入后续步骤，不回退；`manifest.cancelDeploy: true` 或 `steeringNotes` 以 `[cancel-deploy]`/`cancel_deploy`/`取消部署` 开头可在部署前安全点确定性取消部署）、`patch_tests`（更新校验命令或 Live Cases；修改 Verify Commands 时保留 implement 但强制重跑新校验，仅改 cases/Live Plan 按需重跑 input_gate / live_verify）、`delta_implement`（默认跳过 refine 直接增量实施，`needRefine: true` 时补跑 1 轮只读 `btw_refine`；保留一期成果并合并利用审计待修项 `merged-review.md`）、`rollback_and_redo`（回滚到指定 checkpoint 重做；`startedDirty` 时禁止回滚 `base` 并安全降级为 `delta_implement`）。
 - **连续追发链式叠加**：`btw status --json` 的 `effectiveBaselinePaths` 指向最后一条携带该文件的排队包内路径；后台在安全点按 FIFO 一次性合并（文件取最新、delta/steeringNotes 按序拼接、changeType 取最高优先级、needRefine 取逻辑或）并原子应用，不消耗 `replanCount`，单独累计 `steeringCount` 与 `steeringHistory`，`--status` 输出 `steeringCount`/`deltaCycle`/`pendingBtwCount`/`steeringHistory`。
 - **二次确认护栏**：`rollback_and_redo` 投递前必须经交互式提问卡片明确确认；后台非运行态（暂停/等待人工/熔断/已完成）投递成功后必须弹窗选择 `立即拉起后台继续执行（推荐）` 或 `仅排队暂不拉起`，确认后才运行 `super-orch --resume --spawn`，不静默拉起。
 - **已完成任务增量二期**：`completed` 且未提交状态检测到待消费 inbox 时，`--resume` 免 `--force` 唤醒并递增 `deltaCycle`、保留一期 `baseCommit`/`publishedPrd`/`formalReportPath`/`calls[]`；增量实施、审计与验收后原位更新同一份已发布 PRD 与正式开发报告（不生成 `-2.md` 重复副本），同时生成新的过程快照归档（保留一期归档），`summary.md` 与 Orca 侧边栏同步呈现 Steering 消费摘要。

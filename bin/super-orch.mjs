@@ -19,6 +19,13 @@ import { runOpencode } from '../src/runners/opencode.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
 import {
+  refreshDeployArchiveCopies,
+  runDeployRollback,
+  syncDeploySectionToFiles,
+} from '../src/deploy.mjs';
+import { writeSummaryFile } from '../src/pipeline/summary.mjs';
+import { resolveVerifyCommands } from '../src/verify.mjs';
+import {
   evaluateLiveCoverage,
   inspectLiveVerificationPlan,
   releaseAllActiveResourceLocks,
@@ -260,6 +267,15 @@ async function main() {
           prdGateApproved: Boolean(state.prdGateApproved),
           publishedPrd: state.publishedPrd || null,
           inputGateNeedsHuman: statusInputGate,
+          deployEnabled: Boolean(state.deployEnabled),
+          deployStatus: state.deployStatus || null,
+          deployTarget: state.deployTarget || null,
+          deployCommit: state.deployCommit || null,
+          deployRollbackRef: state.deployRollbackRef || null,
+          deployGateApproved: Boolean(state.deployGateApproved),
+          deployNeedsHuman: state.deployNeedsHuman || null,
+          deploySummary: state.deploySummary || null,
+          deployCancelledByBtw: Boolean(state.deployCancelledByBtw),
           runtimeDir: getRuntimeRelPath(cwd),
           inputsFile: getRuntimeRelPath(cwd, 'live-inputs.local.env'),
           auditNeedsHuman: state.auditNeedsHuman || null,
@@ -335,6 +351,10 @@ async function main() {
     prd: opts.prd,
     prdDir: opts.prdDir,
     prdGate: opts.prdGate,
+    deploy: opts.deploy,
+    deployGate: opts.deployGate,
+    deployPlanFile: opts.deployPlan,
+    deployTimeoutMs: opts.deployTimeoutMs,
     slug: opts.slug,
     verbose: opts.verbose,
     introspect: opts.introspect,
@@ -342,6 +362,121 @@ async function main() {
   };
   if (cliOverrides.verify !== undefined && cliOverrides.noVerify === undefined) {
     cliOverrides.noVerify = false;
+  }
+
+  if (opts.rollback) {
+    if (opts.spawn) {
+      throw new Error('--rollback cannot be combined with --spawn.');
+    }
+    const rollbackState = loadState(cwd);
+    if (!rollbackState) {
+      throw new Error(`No ${getRuntimeRelPath(cwd, 'state.json')} found to rollback.`);
+    }
+    const rollbackConfig = rollbackState.config
+      ? mergeResumeConfig(cwd, rollbackState.config, cliOverrides)
+      : resolveConfig(cwd, cliOverrides);
+    acquireRunLock(cwd, { mode: 'rollback', liveTestsDir: rollbackConfig.liveTestsDir });
+    try {
+      const logger = createLogger(cwd, { liveTestsDir: rollbackConfig.liveTestsDir });
+      const git = createGitGuard();
+      const result = await runDeployRollback({
+        cwd,
+        config: rollbackConfig,
+        git,
+        logger,
+      });
+      const savedState = loadState(cwd) || rollbackState;
+      savedState.deployCommit = result.commit || savedState.deployCommit || null;
+      savedState.deployRollbackRef =
+        result.rollbackRef || result.commit || savedState.deployRollbackRef || null;
+      savedState.deployTarget =
+        result.target || savedState.deployTarget || result.planInfo?.metadata?.environment || null;
+      savedState.deployGateApproved = false;
+      const planText = fs.existsSync(getRuntimePath(cwd, 'plan.md'))
+        ? fs.readFileSync(getRuntimePath(cwd, 'plan.md'), 'utf8')
+        : '';
+      const refreshRollbackArtifacts = () => {
+        if (result.planInfo?.planFileRel) savedState.deployPlanFile = result.planInfo.planFileRel;
+        syncDeploySectionToFiles(cwd, savedState, { logger });
+        const verifyInfo = resolveVerifyCommands({ cwd, config: rollbackConfig, planText });
+        let gitStat = '';
+        try {
+          if (git.isGitRepo(cwd) && typeof git.getStatusShort === 'function') {
+            gitStat = git.getStatusShort(cwd, {
+              extraExcludes: [`${rollbackConfig.liveTestsDir || '.super-orch/live-tests'}/local`],
+            });
+          }
+        } catch {
+          gitStat = '';
+        }
+        writeSummaryFile(cwd, savedState, {
+          verifyInfo,
+          gitStat,
+          redactValues: Array.isArray(result.redactValues) ? result.redactValues : [],
+        });
+        refreshDeployArchiveCopies(cwd, savedState, {
+          logger,
+          config: rollbackConfig,
+          planFileRel: result.planInfo?.planFileRel || null,
+        });
+      };
+      if (result.ok && result.status === 'rolled_back') {
+        savedState.deployStatus = 'rolled_back';
+        savedState.deployNeedsHuman = null;
+        savedState.status = 'completed';
+        savedState.currentStep = null;
+        savedState.error = null;
+        savedState.deploySummary = {
+          status: 'rolled_back',
+          target: savedState.deployTarget,
+          commit: savedState.deployCommit,
+          rollbackRef: savedState.deployRollbackRef,
+          rollbackSteps: Array.isArray(result.rollbackSteps) ? result.rollbackSteps.length : 0,
+          at: new Date().toISOString(),
+        };
+        saveState(cwd, savedState);
+        refreshRollbackArtifacts();
+        console.log(
+          `✅ 已回滚：target=${savedState.deployTarget || 'n/a'} · commit=${savedState.deployCommit ? String(savedState.deployCommit).slice(0, 12) : 'n/a'} · report=${result.reportPath || getRuntimeRelPath(cwd, 'deploy-report.md')}`,
+        );
+      } else {
+        const errors = Array.isArray(result.errors) ? result.errors.filter(Boolean) : [];
+        savedState.deployStatus = 'failed';
+        savedState.status = 'needs_human';
+        savedState.currentStep = 'deploy';
+        savedState.deployNeedsHuman = {
+          kind: 'deploy_failed',
+          phase: 'rollback',
+          failedStage: result.failedStage || 'rollback',
+          failedCommand: result.failedCommand || null,
+          exitCode: result.exitCode ?? null,
+          errors,
+          reportPath: result.reportPath || null,
+          at: new Date().toISOString(),
+          hint: '回滚失败；查看 deploy-report.md 修复后重新运行 super-orch --rollback',
+        };
+        savedState.deploySummary = {
+          status: 'failed',
+          phase: 'rollback',
+          target: savedState.deployTarget,
+          commit: savedState.deployCommit,
+          error: errors[0] || 'rollback failed',
+          at: new Date().toISOString(),
+        };
+        saveState(cwd, savedState);
+        refreshRollbackArtifacts();
+        const message = `❌ 回滚失败：${errors[0] || 'rollback command failed'} · 查看 ${result.reportPath || getRuntimeRelPath(cwd, 'deploy-report.md')}，修复后重新运行 super-orch --rollback`;
+        try {
+          if (typeof logger.err === 'function') logger.err(message);
+        } catch {
+          // ignore logger failure
+        }
+        throw new Error(message);
+      }
+    } finally {
+      releaseRunLock(cwd);
+    }
+    return;
   }
 
   // On --resume, default to the saved run config snapshot; only explicit CLI flags override it.

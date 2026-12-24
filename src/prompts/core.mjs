@@ -41,8 +41,10 @@ export const CORE_PROMPTS = {
             'Before writing `.super-orch/runtime/plan.md`, present the PRD summary to me with interactive multiple-choice cards and wait for my explicit confirmation; only after confirmation write `.super-orch/runtime/plan.md` and the independent live cases file. For pure technical tweaks with no business/product change you may skip the PRD or write a single line `none` in `.super-orch/runtime/prd.md`.',
           ]
         : []),
+      'Stage A mandatory deployment decision card: ALWAYS ask me with an interactive single-choice question card before writing `.super-orch/runtime/plan.md`: `本次是否需要直接部署？` with the first/recommended option `不需要直接部署（合并到主干/发布分支后统一发版）` and the alternative `需要直接部署（同步制定部署计划）`. Never enable deployment silently or default to deploy.',
+      'If I choose to deploy, also write `.super-orch/runtime/deploy-plan.md` (or a documented repo-relative custom path) with metadata `Environment`, `Gate`, `RequireCleanTree`, `BranchConstraint`, `RiskLevel`, `AiDiagnose` and the 6 standard H2 sections `## 1. Targets & Preconditions` (declare required env keys by name only), `## 2. Release & Data Changes`, `## 3. Deploy Commands`, `## 4. Health Check / Smoke`, `## 5. Rollback Commands`, `## 6. Post-Deploy Notes`; in `plan.md` set `## Deploy Plan` to `- **Enabled**: true` and `- **Deploy Plan File**: <path>`, and hand off with `super-orch --from-plan --spawn --deploy`. Otherwise set `## Deploy Plan` to `none`. Never write plaintext credentials/secrets; production/high-risk environments (prod/production/prd or RiskLevel high) always require `Gate: gated` and `RequireCleanTree: true`.',
       'Once I confirm everything is aligned, write the final structured plan to `.super-orch/runtime/plan.md` with exact headings:',
-      '`## Goal`, `## Scope & Files`, `## Approach`, `## Replan Triggers`, `## Verify Commands` (include concrete local build/test commands in a fenced code block), `## Live Verification Plan` (write `none` when no live verification is needed; otherwise declare `Test Cases File` pointing to the independent cases file default `.super-orch/runtime/live-verify-cases.md`, choose multi-driver COMBINATION `Drivers` such as `orca-browser, adb` (not a one-of priority chain; values: `orca-browser`/`playwright` for backend/web, `orca-computer` with optional `Fallback: deskdive` for desktop, `adb` for Android, `deskdive` as desktop visual fallback), declare `Affected Surfaces: backend, web, desktop, android`, add `Surface Exemptions` with concrete non-empty reasons for any intentionally uncovered affected surface, reference optional `Base Suite` repo-relative regression files, include machine-readable `Target & Preconditions` subfields `app`/`adb_serial`/`package`/`url`, test data scope + forbidden actions/redlines, and put `## Required Human Inputs` (env keys with required/optional + secret/plain, manual tasks such as QR/captcha/2FA/pre-login/emulator/account/device) and `## Test Cases` (`E2E-<n>` with `Surface:`, optional `Driver:`, `Steps`, `Assert:`/`Expected:` and `Teardown`) in the independent cases file; never put plaintext credentials/secrets in plan or cases), `## Open Questions (Q&A)`, and `## Locked Plan`.',
+      '`## Goal`, `## Scope & Files`, `## Approach`, `## Replan Triggers`, `## Verify Commands` (include concrete local build/test commands in a fenced code block), `## Live Verification Plan` (write `none` when no live verification is needed; otherwise declare `Test Cases File` pointing to the independent cases file default `.super-orch/runtime/live-verify-cases.md`, choose multi-driver COMBINATION `Drivers` such as `orca-browser, adb` (not a one-of priority chain; values: `orca-browser`/`playwright` for backend/web, `orca-computer` with optional `Fallback: deskdive` for desktop, `adb` for Android, `deskdive` as desktop visual fallback), declare `Affected Surfaces: backend, web, desktop, android`, add `Surface Exemptions` with concrete non-empty reasons for any intentionally uncovered affected surface, reference optional `Base Suite` repo-relative regression files, include machine-readable `Target & Preconditions` subfields `app`/`adb_serial`/`package`/`url`, test data scope + forbidden actions/redlines, and put `## Required Human Inputs` (env keys with required/optional + secret/plain, manual tasks such as QR/captcha/2FA/pre-login/emulator/account/device) and `## Test Cases` (`E2E-<n>` with `Surface:`, optional `Driver:`, `Steps`, `Assert:`/`Expected:` and `Teardown`) in the independent cases file; never put plaintext credentials/secrets in plan or cases), `## Deploy Plan` (optional index: `none` or `Enabled: true` + `Deploy Plan File`), `## Open Questions (Q&A)`, and `## Locked Plan`.',
       'When `.super-orch/live-tests/` exists, read its tiered suites selected via `Selected Suites`/`Base Suite`, `config.json`, `accounts.json` and `fixtures/manifest.json` (never print credential values). Verify `Scope & Files` hits against L2/L3 suite `paths` and core L1 suite rules: list matched suites in `Selected Suites` or add valid non-empty `Suite Exemptions`; verify `Account:`/`DataMode:` redlines (readonly account never isolated-write/destructive), `Fixtures:` registration/path/sha256 metadata, and that isolated-write cases declare a non-empty `Teardown:`; verify `Promote:` annotations and `Tier:` metadata align with L0 Smoke -> L3 Delta -> L2 Branch/L3 Regression -> L1 Core.',
       'Scope & Files must be reverse-reconciled to live E2E coverage: every affected surface (including Android `.java/.kt/.kts/.gradle/AndroidManifest.xml/res/` changes) needs at least one valid E2E case with a compatible driver or an explicit exemption with a reason.',
       'Pre-implement human inputs will be checked in a gate before coding (`.super-orch/runtime/live-inputs.local.env` template lists required env keys and manual ACK_<ID> items); Stage 7 can also wait on-site in a TTY for Enter to re-read that file.',
@@ -72,6 +74,7 @@ export const CORE_PROMPTS = {
       '`## Goal`, `## Scope & Files`, `## Approach`, `## Replan Triggers` (conditions where the coder must escalate back to Neo), `## Verify Commands` (put exact runnable local build/typecheck/test commands in a fenced code block), `## Live Verification Plan` (write `none` if unnecessary; otherwise include `Test Cases File: .super-orch/runtime/live-verify-cases.md` or a repo-relative custom path, multi-driver COMBINATION `Drivers` such as `orca-browser, adb` instead of a one-of priority chain, `Affected Surfaces` from backend/web/desktop/android, `Surface Exemptions` with non-empty reasons if any surface is intentionally uncovered, optional `Base Suite` repo-relative regression file references, when `.super-orch/live-tests/` exists `Selected Suites` for path-matched L1/L2/L3 `.super-orch/live-tests/suites/*.md` or non-empty `Suite Exemptions`, machine-readable `Target & Preconditions` subfields, test data scope/forbidden actions, and never any plaintext secrets), `## Open Questions (Q&A)`, and `## Locked Plan`.',
       'Also write/update the independent cases file (default `.super-orch/runtime/live-verify-cases.md`) with `## Required Human Inputs` (machine-readable env/manual items for QR/captcha/2FA/pre-login/emulator/account/device prerequisites) and `## Test Cases` (each E2E-<n> declares `Surface: backend|web|desktop|android`, optional `Driver:`, `Account:`, `Fixtures:`, `DataMode: readonly|isolated-write|destructive`, `Promote: none|core|branch:<module>|regression[:<module>]`, `Tier: L0|L1|L2|L3`, Steps + Assert/Expected assertions and non-empty Teardown for isolated-write). Reverse-reconcile `Scope & Files` surfaces to E2E coverage: any 0-coverage affected surface must have a valid case with compatible driver or an explicit `Surface Exemption` with reason; Android Scope paths require android coverage or exemption. `.super-orch/live-tests/` suites execute in L0 Smoke -> L3 Delta -> L2 Branch/L3 Regression -> L1 Core order; readonly accounts never run isolated-write/destructive cases.',
       'Do NOT edit `.super-orch/runtime/prd.md`, `.super-orch/runtime/task.md`, or any business source code—only create/update `.super-orch/runtime/plan.md` and the independent live cases file.',
+      'Deployment plan: include `## Deploy Plan` in plan.md; write `none` unless deployment is explicitly requested in the confirmed PRD/task, otherwise `- **Enabled**: true` and optional `- **Deploy Plan File**`. When enabled, synchronously write `.super-orch/runtime/deploy-plan.md` (or the declared repo-relative path) with metadata `Environment`, `Gate`, `RequireCleanTree`, `BranchConstraint`, `RiskLevel`, `AiDiagnose` and exactly 6 H2 sections (`## 1. Targets & Preconditions` env keys only, `## 2. Release & Data Changes`, `## 3. Deploy Commands`, `## 4. Health Check / Smoke`, `## 5. Rollback Commands`, `## 6. Post-Deploy Notes`); never include plaintext credentials/secrets; production/high-risk requires `Gate: gated` and `RequireCleanTree: true`.',
     ].join(' ');
   },
 
@@ -99,6 +102,7 @@ export const CORE_PROMPTS = {
             'If `.super-orch/runtime/prd.md` exists and is not `none`, read it as the pure-business requirement source of truth and make the plan, `## Locked Plan`, and live cases traceable to its `## 5. 业务验收标准`; do NOT edit `.super-orch/runtime/prd.md` or `.super-orch/runtime/task.md`—only create/update `.super-orch/runtime/plan.md` and the independent live cases file.',
           ]
         : []),
+      'Deployment plan: include `## Deploy Plan` in plan.md; write `none` unless deployment was explicitly requested (e.g. in task.md or PRD), otherwise `- **Enabled**: true` and optional `- **Deploy Plan File**`. When enabled, synchronously write `.super-orch/runtime/deploy-plan.md` (or the declared repo-relative path) with metadata `Environment`, `Gate`, `RequireCleanTree`, `BranchConstraint`, `RiskLevel`, `AiDiagnose` and exactly 6 H2 sections (`## 1. Targets & Preconditions` env keys only, `## 2. Release & Data Changes`, `## 3. Deploy Commands`, `## 4. Health Check / Smoke`, `## 5. Rollback Commands`, `## 6. Post-Deploy Notes`); never include plaintext credentials/secrets; production/high-risk requires `Gate: gated` and `RequireCleanTree: true`.',
       'Do NOT edit any business source code—only create/update `.super-orch/runtime/plan.md` and the independent live cases file.',
     ].join(' ');
   },
@@ -148,6 +152,7 @@ export const CORE_PROMPTS = {
             'Route every issue (including missing verification steps, broken contracts, and credential leakage) through the unified structured JSON `questions[]` as stable `Q<n>` items with `blocking: true` when it breaks correctness/executability and concrete evidence.',
           ]),
       'Do NOT ask about or echo credentials—flag any suspected credential leakage in the plan or cases file as a blocking question without repeating the secret.',
+      'Deploy plan check: read `## Deploy Plan` in `.super-orch/runtime/plan.md`. When it is `none` or deployment is disabled, deployment is skipped and must not block refine. When enabled, read the declared/default `.super-orch/runtime/deploy-plan.md` and validate metadata (`Environment`, `Gate`, `RequireCleanTree`, `BranchConstraint`, `RiskLevel`, `AiDiagnose`), all 6 required sections, required env key declarations, deterministic deploy/health/rollback commands, placeholders, and credential leakage (connection-string credentials/token assignments/cloud keys forbidden). Production/high-risk (prod/production/prd or RiskLevel high) requires `Gate: gated` and `RequireCleanTree: true`; health checks require at least one deterministic command or `AI Check:` with `AiDiagnose: true`. Report violations as blocking `Q<n>` questions without repeating secrets.',
       focusClause,
       preflightClause,
       ...(prdEnabled
@@ -167,9 +172,34 @@ export const CORE_PROMPTS = {
       .join(' ');
   },
 
-  neoRefineAnswer(round, maxRounds, { casesFile = null, prdEnabled = false, liveVerifyEnabled = true, hasLiveTestsDir = true } = {}) {
+  neoRefineAnswer(
+    round,
+    maxRounds,
+    {
+      casesFile = null,
+      prdEnabled = false,
+      deployEnabled = false,
+      deployPlanFile = null,
+      liveVerifyEnabled = true,
+      hasLiveTestsDir = true,
+    } = {},
+  ) {
     const isFinal = round >= maxRounds;
     const casesNote = casesFile ? `\`${casesFile}\`` : '`Test Cases File` (default `.super-orch/runtime/live-verify-cases.md`)';
+    const deployPlanNote = deployPlanFile
+      ? `\`${deployPlanFile}\``
+      : 'the deploy plan file declared by `## Deploy Plan` (default `.super-orch/runtime/deploy-plan.md`)';
+    const deployReadOnlyNote = deployEnabled
+      ? `Deploy plan sync: deployment is enabled — you MAY revise the deploy plan file ${deployPlanNote} (keep metadata and all 6 required H2 sections, env keys by name only, no plaintext credentials/URI secrets/token assignments, and deterministic health commands or AI Check with AiDiagnose; production/high-risk requires Gate: gated and RequireCleanTree: true) and keep \`## Deploy Plan\` in \`.super-orch/runtime/plan.md\` consistent.`
+      : '';
+    const allowedEditTargets = ['.super-orch/runtime/plan.md'];
+    if (liveVerifyEnabled) allowedEditTargets.push('the independent live cases file');
+    if (prdEnabled) allowedEditTargets.push('(when needed) `.super-orch/runtime/prd.md`');
+    if (deployEnabled) allowedEditTargets.push(`(when needed) the deploy plan file ${deployPlanNote}`);
+    const allowedTargetsText =
+      allowedEditTargets.length <= 2
+        ? allowedEditTargets.join(' and ')
+        : `${allowedEditTargets.slice(0, -1).join(', ')}, and ${allowedEditTargets.at(-1)}`;
     return [
       `Plan Alignment Round ${round}/${maxRounds}.`,
       'Read `.super-orch/runtime/plan.md` (especially `## Open Questions (Q&A)`) and inspect ONLY repository files referenced as evidence there; avoid rescanning unrelated files.',
@@ -193,13 +223,8 @@ export const CORE_PROMPTS = {
             'PRD sync: you MAY refine `.super-orch/runtime/prd.md` business details and append an entry under `## 6. 变更记录` when answers refine business rules, interaction/UI expectations, or acceptance criteria; keep it pure-business with its exact 6 sections, no unresolved placeholders, and no plaintext credentials. Any material change to core business rules or UI interaction MUST set `needs_human: true` for explicit human confirmation.',
           ]
         : []),
-      prdEnabled
-        ? liveVerifyEnabled
-          ? 'Do NOT modify business source code—only update `.super-orch/runtime/plan.md`, the independent live cases file, and (when needed) `.super-orch/runtime/prd.md`.'
-          : 'Do NOT modify business source code—only update `.super-orch/runtime/plan.md` and (when needed) `.super-orch/runtime/prd.md`.'
-        : liveVerifyEnabled
-          ? 'Do NOT modify business source code—only update `.super-orch/runtime/plan.md` and the independent live cases file.'
-          : 'Do NOT modify business source code—only update `.super-orch/runtime/plan.md`.',
+      ...(deployReadOnlyNote ? [deployReadOnlyNote] : []),
+      `Do NOT modify business source code—only update ${allowedTargetsText}.`,
     ].join(' ');
   },
 
@@ -590,6 +615,67 @@ export const CORE_PROMPTS = {
       'Use these exact 5 headings:',
       '`## 1. 背景与目标`, `## 2. 关键设计决策`, `## 3. 代码改动清单`, `## 4. 验证与审计结论`, `## 5. 已知限制与后续待办`.',
       `STRICTLY READ-ONLY for business source code and protected \`.super-orch/runtime\`${hasLiveTestsDir ? '/`.super-orch/live-tests/`' : ''} inputs${liveVerifyEnabled ? ' including the independent cases file' : ''}—only write \`.super-orch/runtime/report.md\`.`,
+    ].join(' ');
+  },
+
+  coderDeployAiCheck({
+    aiCheck = '',
+    metadata = {},
+    target = null,
+    commit = null,
+    branch = null,
+    planFileRel = null,
+    deploySteps = [],
+    healthSteps = [],
+  } = {}) {
+    const stepSummary = (steps) =>
+      (Array.isArray(steps) ? steps : [])
+        .map((step, idx) => {
+          const tail = String(step?.tail || step?.stdout || step?.stderr || '').replace(/\s+/g, ' ').slice(-400);
+          return `#${idx + 1} ${step?.ok ? 'PASS' : 'FAIL'} (exit=${step?.exitCode ?? 'n/a'}) ${String(step?.command || '').split(/\r?\n/)[0]}${tail ? ` :: ${tail}` : ''}`;
+        })
+        .join(' | ') || 'none';
+    return [
+      'Perform a STRICTLY READ-ONLY AI health check for the deployed target.',
+      `Deploy plan: \`${planFileRel || '.super-orch/runtime/deploy-plan.md'}\`. Target environment: ${metadata.environment || target || 'unspecified'}; branch: ${branch || 'n/a'}; commit: ${commit || 'n/a'}.`,
+      `AI Check requirement: ${aiCheck || '(not specified)'}`,
+      `Deterministic deploy step results: ${stepSummary(deploySteps)}`,
+      `Deterministic health check results: ${stepSummary(healthSteps)}`,
+      'STRICTLY READ-ONLY: do NOT modify, create, or delete ANY repository file, do NOT run deploy/rollback commands, do NOT retry or auto-fix code, and do not touch `.super-orch/runtime/` files. Only inspect existing read-only evidence if needed.',
+      'Return a concise JSON object: `{"ok": true|false, "summary": "...", "issues": ["..."]}` (fail closed if evidence shows failure; never include secrets).',
+    ].join(' ');
+  },
+
+  coderDeployDiagnose({
+    failedStage = 'deploy',
+    failedCommand = null,
+    exitCode = null,
+    timedOut = false,
+    errors = [],
+    metadata = {},
+    target = null,
+    commit = null,
+    branch = null,
+    planFileRel = null,
+    deploySteps = [],
+    healthSteps = [],
+  } = {}) {
+    const stepSummary = (steps) =>
+      (Array.isArray(steps) ? steps : [])
+        .map((step, idx) => {
+          const tail = String(step?.tail || step?.stdout || step?.stderr || '').replace(/\s+/g, ' ').slice(-400);
+          return `#${idx + 1} ${step?.ok ? 'PASS' : 'FAIL'} (exit=${step?.exitCode ?? 'n/a'}) ${String(step?.command || '').split(/\r?\n/)[0]}${tail ? ` :: ${tail}` : ''}`;
+        })
+        .join(' | ') || 'none';
+    return [
+      'Provide a STRICTLY READ-ONLY failure diagnosis for a failed deployment/health check.',
+      `Deploy plan: \`${planFileRel || '.super-orch/runtime/deploy-plan.md'}\`. Target environment: ${metadata.environment || target || 'unspecified'}; branch: ${branch || 'n/a'}; commit: ${commit || 'n/a'}.`,
+      `Failed stage: ${failedStage}; failed command: ${failedCommand || 'n/a'}; exit code: ${exitCode ?? 'n/a'}; timedOut: ${Boolean(timedOut)}.`,
+      `Errors: ${Array.isArray(errors) && errors.length > 0 ? errors.join(' ; ') : 'none'}`,
+      `Deploy step results: ${stepSummary(deploySteps)}`,
+      `Health check results: ${stepSummary(healthSteps)}`,
+      'STRICTLY READ-ONLY: do NOT modify, create, or delete ANY repository file, do NOT run deploy/rollback commands, do NOT edit code or automatically retry, and do not touch `.super-orch/runtime/` files. The harness never auto-fixes or auto-rolls back after failure.',
+      'Return a concise JSON object: `{"summary": "...", "rootCause": "...", "suggestion": "...", "issues": ["..."]}` (never include secrets).',
     ].join(' ');
   },
 };

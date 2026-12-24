@@ -28,6 +28,7 @@ import {
   normalizePlanForCompare,
   planWithoutOpenQuestionsSection,
 } from './plan-parse.mjs';
+import { evaluateDeployPlanGate } from '../deploy/plan.mjs';
 
 
 /**
@@ -155,6 +156,7 @@ export function preflightPlan(
   const lockedPlanReady = hasRealLockedPlan(skeleton.plan);
   const liveVerifyInfo = inspectLiveVerificationPlan(skeleton.plan, { cwd, config });
   const liveVerifyReady = isLiveVerifyPlanReady(skeleton.plan, { cwd, config });
+  const deployGate = evaluateDeployPlanGate(cwd, skeleton.plan, config);
   const prdPath = getRuntimePath(cwd, 'prd.md');
   const prdRel = getRuntimeRelPath(cwd, 'prd.md');
   const prdFileExists = fs.existsSync(prdPath) && fs.statSync(prdPath).isFile();
@@ -198,6 +200,9 @@ export function preflightPlan(
       if (/^Scope heuristic suggests/.test(note)) notes.push(note);
     }
   }
+  for (const note of deployGate.notes || []) {
+    notes.push(note);
+  }
   let androidProbe = null;
   const preflightAndroidExempt = surfaceListFromExemptions(liveVerifyInfo.surfaceExemptions).has('android');
   const needsAndroidProbe =
@@ -240,6 +245,10 @@ export function preflightPlan(
     lockedPlanReady,
     liveVerifyReady,
     liveVerifyInfo,
+    deployEnabled: Boolean(deployGate.enabled),
+    deployReady: Boolean(deployGate.ready),
+    deployInfo: deployGate.info || deployGate.index || null,
+    deployNotes: [...(deployGate.notes || [])],
     prdEnabled: resolvedPrdEnabled,
     prdReady,
     prdInfo,

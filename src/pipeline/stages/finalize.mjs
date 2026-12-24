@@ -42,6 +42,7 @@ import {
   runLayer1Introspection,
 } from '../../introspect/terminal.mjs';
 import { renderIntrospectDigest } from '../../introspect/analyze.mjs';
+import { runStage8Deploy } from './stage8-deploy.mjs';
 
 export async function runFinalize(ctx) {
   const {
@@ -80,11 +81,19 @@ export async function runFinalize(ctx) {
     // =========================================================================
     state.currentStep = 'finalize';
     saveState(cwd, state);
-    if (!config.keepWip && state.baseCommit) {
+    if (
+      !config.keepWip &&
+      state.baseCommit &&
+      !state.finalizeSoftResetDone &&
+      !isDone('report') &&
+      !isDone('publish')
+    ) {
       const resetDone = git.softResetToBase(cwd, state.baseCommit);
       if (resetDone) {
         logger.info(`Squashed temporary WIP commits via git reset --soft ${state.baseCommit.slice(0, 8)}`);
       }
+      state.finalizeSoftResetDone = true;
+      saveState(cwd, state);
     }
 
     const verifyInfo = getVerifyInfo();
@@ -390,7 +399,7 @@ export async function runFinalize(ctx) {
 
     const finalBtw = await drainBtwQueue({
       justFinishedStep: isDone('archive') ? 'archive' : isDone('publish') ? 'publish' : null,
-      nextPlannedStep: 'completed',
+      nextPlannedStep: 'deploy',
     });
     if (finalBtw.restart) return { restart: true };
 
@@ -455,6 +464,9 @@ export async function runFinalize(ctx) {
       }
       saveState(cwd, state);
     }
+
+    const deployOut = await runStage8Deploy(ctx);
+    if (deployOut?.restart) return { restart: true };
 
     state.status = 'completed';
     state.currentStep = null;
@@ -525,6 +537,16 @@ export async function runFinalize(ctx) {
       state.steeringCount > 0
         ? ` · 🎯 Steering×${state.steeringCount}${state.deltaCycle ? ` (deltaCycle=${state.deltaCycle})` : ''}`
         : '';
+    const deployTerminalState = state.deployStatus || (state.deployEnabled ? 'pending' : 'skipped');
+    const deployTerminalLabel =
+      deployTerminalState === 'passed'
+        ? '部署通过'
+        : deployTerminalState === 'rolled_back'
+          ? '已回滚'
+          : deployTerminalState === 'failed'
+            ? '部署失败待处理'
+            : '未部署（跳过）';
+    const deploySuffix = ` · 部署：${deployTerminalLabel}`;
     const doneComment =
       (unresolvedReview
         ? unresolvedHasBlocking
@@ -536,6 +558,7 @@ export async function runFinalize(ctx) {
           ? `✅ Super-Orch 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
           : `✅ Super-Orch 完成 (${finalVerdict}) · 请查收 .super-orch/runtime/report.md 与 git diff`) +
       (state.finalCommit ? ` · 已提交 ${String(state.finalCommit).slice(0, 8)}` : '') +
+      deploySuffix +
       steeringCommentSuffix;
     syncOrcaBadge({
       icon: doneIcon,
@@ -548,7 +571,7 @@ export async function runFinalize(ctx) {
         `Super-Orch completed with Review Unresolved Warning: ${finalVerdict} (blocking=${unresolvedReview.blockingCount ?? 0}, fix attempt not re-audited). See .super-orch/runtime/review-${unresolvedRound}.md and .super-orch/runtime/summary.md.`,
       );
     }
-    logger.ok(`Super-Orch completed! Summary written to ${summaryPath}`);
+    logger.ok(`Super-Orch completed! Summary written to ${summaryPath} · 部署：${deployTerminalLabel}`);
     await reportOrcaAgentStatus({ state: 'done' });
     scheduleOrcaStatusRepost({
       state: 'done',
