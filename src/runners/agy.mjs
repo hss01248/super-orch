@@ -210,7 +210,7 @@ export async function runAgyPrint({
   });
 
   // With stream-json, agy emits live step_update events during tool calls and thinking turns
-  const effectiveIdleMs = idleTimeoutMs > 0 ? Math.max(idleTimeoutMs, 5 * 60 * 1000) : 0;
+  const effectiveIdleMs = idleTimeoutMs > 0 ? idleTimeoutMs : 0;
   const { code, stdout, stderr, hardTimedOut, idleTimedOut } = await spawnStreamAgy(bin, args, {
     cwd,
     timeoutMs,

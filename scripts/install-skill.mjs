@@ -22,8 +22,22 @@ for (const skill of skills) {
 let argHome = null;
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];
-  if (arg === '--home' && process.argv[i + 1]) argHome = process.argv[++i];
-  else if (arg.startsWith('--home=')) argHome = arg.slice('--home='.length);
+  if (arg === '--home') {
+    const val = process.argv[i + 1];
+    if (!val || !val.trim()) {
+      console.error('Missing or empty value for --home <path>');
+      process.exit(1);
+    }
+    argHome = val;
+    i += 1;
+  } else if (arg.startsWith('--home=')) {
+    const val = arg.slice('--home='.length);
+    if (!val.trim()) {
+      console.error('Empty value for --home=<path>');
+      process.exit(1);
+    }
+    argHome = val;
+  }
 }
 
 const home = path.resolve(argHome || process.env.SUPER_ORCH_SKILL_HOME || os.homedir());

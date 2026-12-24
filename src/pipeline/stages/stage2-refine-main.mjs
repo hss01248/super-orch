@@ -608,46 +608,5 @@ export async function runStage2RefineMain(ctx) {
     });
     if (refineBtw.restart) return { restart: true };
 
-    // Deterministic pre-implement deploy gate (also covers maxRefineRounds=0 and already-locked resumes).
-    if (isDeployRequested()) {
-      const finalPlanText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : getPlanText();
-      refreshDeployReadiness(finalPlanText);
-      if (!deployReady) {
-        const deployErrors =
-          deployGateState?.errors?.length > 0
-            ? [...deployGateState.errors]
-            : ['Deploy Plan is not ready (plan.md ## Deploy Plan / deploy-plan.md)'];
-        state.deployNeedsHuman = {
-          kind: 'deploy_plan_blocked',
-          at: new Date().toISOString(),
-          errors: deployErrors.slice(0, 12),
-          planFile: deployGateState?.info?.planFileRel || deployGateState?.index?.planFileRel || null,
-          hint: '修复 .super-orch/runtime/plan.md 的 ## Deploy Plan 与 deploy-plan.md（或使用 --no-deploy）后运行 super-orch --resume',
-        };
-        state.deployStatus = 'needs_human';
-        state.deploySummary = {
-          status: 'blocked',
-          kind: 'deploy_plan_blocked',
-          errors: deployErrors.slice(0, 6),
-          at: new Date().toISOString(),
-        };
-        state.status = 'needs_human';
-        state.currentStep = 'deploy';
-        recordStepResult(state, 'deploy', {
-          skipped: true,
-          reason: 'deploy_plan_blocked',
-          errors: deployErrors.slice(0, 3),
-        });
-        saveState(cwd, state);
-        const message = `Deploy plan is not ready (${deployErrors[0] || 'validation failed'}); refusing to enter Stage 3 implement. Fix plan.md ## Deploy Plan / deploy-plan.md or run with --no-deploy, then \`super-orch --resume\`.`;
-        logger.warn(`[preflight] ${message}`);
-        const err = new Error(message);
-        err.needsHuman = true;
-        err.retryable = false;
-        err.deployHuman = true;
-        throw err;
-      }
-    }
-
   return { restart: false };
 }

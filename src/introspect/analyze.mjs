@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { computeRunStats } from '../stats.mjs';
 import { redactSecretValues } from '../live-verify.mjs';
+import { normalizeIntrospectMode } from '../config.mjs';
 
 const INTROSPECT_SECRET_PATTERNS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[redacted-secret]'],
@@ -17,7 +18,16 @@ const INTROSPECT_SECRET_PATTERNS = [
   [/\bnpm_[A-Za-z0-9]{20,}\b/g, '[redacted-secret]'],
   [/\bpypi-[A-Za-z0-9_-]{16,}\b/g, '[redacted-secret]'],
   [/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1[redacted-secret]'],
-  [/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1[redacted-secret]@'],
+  [/((?:Basic|Token)\s+)[A-Za-z0-9._\-+/=]{8,}/gi, '$1[redacted-secret]'],
+  [/(\/\/)[^/\s:@]*:[^/\s@]+@/g, '$1[redacted-secret]@'],
+  [
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*")[^"]{4,}"/gi,
+    '$1$2[redacted-secret]"',
+  ],
+  [
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*')[^']{4,}'/gi,
+    "$1$2[redacted-secret]'",
+  ],
   [
     /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*["']?)[^\s"',;]{4,}/gi,
     '$1$2[redacted-secret]',
@@ -78,17 +88,17 @@ function round4(value) {
 
 function normalizeMode(config, state) {
   const raw = config?.introspect ?? state?.config?.introspect ?? 'local';
-  const cleaned = String(raw ?? '').trim().toLowerCase();
-  if (['local', 'auto', 'always', 'off'].includes(cleaned)) return cleaned;
-  if (raw === false) return 'off';
-  if (raw === true) return 'auto';
-  return 'local';
+  return normalizeIntrospectMode(raw);
 }
 
 function detectAuditRounds(state, stats) {
-  const fromRounds = Array.isArray(state.auditRounds) ? state.auditRounds.length : 0;
+  const fromRounds = Array.isArray(state.auditRounds)
+    ? new Set(state.auditRounds.map((r) => r?.round ?? r)).size
+    : 0;
   const auditSteps = Object.keys(state.steps || {}).filter((key) => /^audit_(?:1|2|3)$/.test(key)).length;
-  const auditCalls = stats.calls.filter((call) => /^audit_(?:1|2|3)$/.test(call.step)).length;
+  const auditCalls = new Set(
+    stats.calls.filter((call) => /^audit_(?:1|2|3)$/.test(call.step)).map((call) => call.step),
+  ).size;
   return Math.max(fromRounds, auditSteps, auditCalls);
 }
 
@@ -271,11 +281,11 @@ export function analyzeRunIntrospection(
       { verifyDurationSec: round4(verifyDurationSec), activeDurationSec: round4(activeDurationSec), verifyShare: round4(verifyShare) },
     );
   }
-  const durationStages = stages.filter((s) => s.durationSec > 0);
-  if (durationStages.length >= 2 && activeDurationSec > 0) {
-    const longest = durationStages[0];
+  const nonVerifyStages = stages.filter((s) => s.durationSec > 0 && s.step !== 'verify');
+  if (nonVerifyStages.length >= 2 && activeDurationSec > 0) {
+    const longest = nonVerifyStages[0];
     const share = ratio(longest.durationSec, activeDurationSec);
-    const avgOther = durationStages.slice(1).reduce((sum, s) => sum + s.durationSec, 0) / (durationStages.length - 1);
+    const avgOther = nonVerifyStages.slice(1).reduce((sum, s) => sum + s.durationSec, 0) / (nonVerifyStages.length - 1);
     if (longest.durationSec > 30 && share > 0.5 && longest.durationSec > avgOther * 1.8) {
       addAnomaly(
         'stage_outlier',
@@ -359,7 +369,8 @@ export function analyzeRunIntrospection(
   {
     const selfReviewStep = safeState.steps?.self_review || null;
     const rawChanged = safeState.reviewMetrics?.selfReviewChangedFiles;
-    const selfReviewChanged = Math.trunc(nonNeg(rawChanged));
+    const changedIsBool = typeof rawChanged === 'boolean';
+    const selfReviewChanged = changedIsBool ? (rawChanged ? 1 : 0) : Math.trunc(nonNeg(rawChanged));
     const hasChangedMetric = rawChanged !== undefined && rawChanged !== null;
     const selfReviewVerifySkipped = Boolean(
       safeState.reviewMetrics?.selfReviewVerifySkipped ||
@@ -371,9 +382,12 @@ export function analyzeRunIntrospection(
     const missedBlocking = selfReviewRan && audit1Blocking > 0;
     const skippedWithChanges = selfReviewChanged > 0 && selfReviewVerifySkipped;
     if (missedBlocking || skippedWithChanges) {
+      const changedDesc = changedIsBool
+        ? '自审修改了代码'
+        : `自审修改 ${selfReviewChanged} 个文件`;
       const message = missedBlocking
-        ? `自审漏检：自审后首轮审计仍发现 ${audit1Blocking} 个阻塞项${selfReviewChanged > 0 ? `（自审修改 ${selfReviewChanged} 个文件${selfReviewVerifySkipped ? '并跳过验证' : ''}）` : ''}`
-        : `自审修改了 ${selfReviewChanged} 个文件但跳过验证`;
+        ? `自审漏检：自审后首轮审计仍发现 ${audit1Blocking} 个阻塞项${selfReviewChanged > 0 ? `（${changedDesc}${selfReviewVerifySkipped ? '并跳过验证' : ''}）` : ''}`
+        : `${changedDesc}但跳过验证`;
       addAnomaly(
         'self_review_miss',
         'quality',
@@ -382,7 +396,7 @@ export function analyzeRunIntrospection(
         message,
         {
           audit1Blocking,
-          selfReviewChangedFiles: selfReviewChanged,
+          selfReviewChangedFiles: changedIsBool ? rawChanged : selfReviewChanged,
           selfReviewVerifySkipped,
         },
       );

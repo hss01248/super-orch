@@ -464,16 +464,25 @@ function mergeDrainedBundles(cwd, entries) {
   };
 }
 
-function moveDirBestEffort(src, dest) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  try {
-    fs.renameSync(src, dest);
-    return;
-  } catch {
-    // cross-device fallback
+function claimBundleToProcessed(resolvedCwd, srcDir, id) {
+  const processedRoot = getBtwProcessedDir(resolvedCwd);
+  fs.mkdirSync(processedRoot, { recursive: true });
+  let dest = path.join(processedRoot, id);
+  if (fs.existsSync(dest)) {
+    let suffix = 2;
+    while (fs.existsSync(path.join(processedRoot, `${id}-${suffix}`))) suffix += 1;
+    dest = path.join(processedRoot, `${id}-${suffix}`);
   }
-  fs.cpSync(src, dest, { recursive: true });
-  fs.rmSync(src, { recursive: true, force: true });
+  try {
+    fs.renameSync(srcDir, dest);
+    return dest;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    // cross-device or transient Windows handle fallback
+    fs.cpSync(srcDir, dest, { recursive: true });
+    fs.rmSync(srcDir, { recursive: true, force: true });
+    return dest;
+  }
 }
 
 export function drainBtwInbox(cwd, { moveToProcessed = true } = {}) {
@@ -482,28 +491,27 @@ export function drainBtwInbox(cwd, { moveToProcessed = true } = {}) {
   const ids = normalizeIdList(resolvedCwd);
   if (ids.length === 0) return null;
   const entries = [];
+  if (moveToProcessed) ensureBtwDirs(resolvedCwd);
   for (const id of ids) {
-    const dir = path.join(inboxDir, id);
-    const manifest = readManifestFromDir(dir);
+    const srcDir = path.join(inboxDir, id);
+    let readDir = srcDir;
+    if (moveToProcessed) {
+      let claimedDir = null;
+      try {
+        claimedDir = claimBundleToProcessed(resolvedCwd, srcDir, id);
+      } catch {
+        // Failed to claim cleanly (e.g. locked on Windows); skip so we never loop forever on a stuck entry.
+        continue;
+      }
+      if (!claimedDir) continue;
+      readDir = claimedDir;
+    }
+    const manifest = readManifestFromDir(readDir);
     if (!manifest) continue;
-    entries.push({ id, dir, manifest });
+    entries.push({ id, dir: readDir, manifest });
   }
   if (entries.length === 0) return null;
-  const merged = mergeDrainedBundles(resolvedCwd, entries);
-  if (moveToProcessed) {
-    ensureBtwDirs(resolvedCwd);
-    for (const entry of entries) {
-      const dest = path.join(getBtwProcessedDir(resolvedCwd), entry.id);
-      if (!fs.existsSync(dest)) {
-        try {
-          moveDirBestEffort(entry.dir, dest);
-        } catch {
-          // ignore archive move failure; the merged payload is still available in memory
-        }
-      }
-    }
-  }
-  return merged;
+  return mergeDrainedBundles(resolvedCwd, entries);
 }
 
 export function getBtwBundle(cwd, id) {

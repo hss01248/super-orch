@@ -422,7 +422,7 @@ export const CORE_PROMPTS = {
   },
 
   neoAudit({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true, hasLiveTestsDir = true } = {}) {
-    return PROMPTS.neoAudit1({ casesFile, prdEnabled, steeringNotes, activeSteering, liveVerifyEnabled, hasLiveTestsDir });
+    return CORE_PROMPTS.neoAudit1({ casesFile, prdEnabled, steeringNotes, activeSteering, liveVerifyEnabled, hasLiveTestsDir });
   },
 
   neoAudit1({ casesFile = null, prdEnabled = false, steeringNotes = [], activeSteering = null, liveVerifyEnabled = true, hasLiveTestsDir = true } = {}) {

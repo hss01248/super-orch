@@ -130,7 +130,7 @@ export function parseCasesFromText(text) {
       if (current) rawLines.push(rawLine);
       continue;
     }
-    if (/^##\s+/.test(line) && !/^##\s+E2E-/i.test(line)) {
+    if (/^#{2,6}\s+/.test(line) && !/^#{2,6}\s+E2E-/i.test(line)) {
       finalize();
       continue;
     }

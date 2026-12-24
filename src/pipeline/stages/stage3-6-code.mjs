@@ -46,7 +46,8 @@ export async function runStages3To6(ctx) {
         ? implementSteering.steeringBaseCp || state.baseCommit
         : state.baseCommit;
       const implementCanRollback = incrementalImplement
-        ? Boolean(implementSteering.steeringBaseCp)
+        ? Boolean(implementSteering.steeringBaseCp) &&
+          !(state.startedDirty && implementRollbackRef === state.baseCommit)
         : Boolean(state.baseCommit && !state.startedDirty);
       const { coderRes, retries, replans, protectedAiRestored } = await runCoderStageWithVerifyAndReplan({
         stageLabel: 'implement',
@@ -342,7 +343,15 @@ export async function runStages3To6(ctx) {
     }
 
     const auditStageBtw = await drainBtwQueue({
-      justFinishedStep: isDone('fix_2') ? 'fix_2' : isDone('audit_2') ? 'audit_2' : null,
+      justFinishedStep: isDone('fix_3')
+        ? 'fix_3'
+        : isDone('audit_3')
+          ? 'audit_3'
+          : isDone('fix_2')
+            ? 'fix_2'
+            : isDone('audit_2')
+              ? 'audit_2'
+              : null,
       nextPlannedStep: 'live_verify',
     });
     if (auditStageBtw.restart) return { restart: true };

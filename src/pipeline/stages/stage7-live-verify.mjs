@@ -74,9 +74,11 @@ export async function runStage7VerifyPhase(ctx, s7) {
     orca,
     pauseLiveVerifyHuman,
     redactWithCurrentSecrets,
+    reportOrcaAgentStatus,
     resume,
     stage7ReportPath,
     state,
+    syncOrcaBadge,
     verify,
   } = ctx;
   let {
@@ -389,14 +391,12 @@ export async function runStage7VerifyPhase(ctx, s7) {
               blockedReason: parsedRes.blockedReason || `env_blocked:${attemptNum}`,
               reason: 'env_blocked',
               summary: parsedRes.summary || null,
-              extra: {
-                status: 'ENV_BLOCKED',
-                attempt: attemptNum,
-                blockedCount: parsedRes.blockedCount,
-                passedCases: [...progress.passedCases],
-                pendingCases: [...progress.pendingCases],
-                fallbackRequested: false,
-              },
+              status: 'ENV_BLOCKED',
+              attempt: attemptNum,
+              blockedCount: parsedRes.blockedCount,
+              passedCases: [...progress.passedCases],
+              pendingCases: [...progress.pendingCases],
+              fallbackRequested: false,
             });
             state.liveVerifyNeedsHuman = waitRecord;
             state.liveVerifyStatus = 'env_blocked';
@@ -529,6 +529,18 @@ export async function runStage7VerifyPhase(ctx, s7) {
               state.error = null;
               state.liveVerifyMetrics = computeLiveVerifyMetrics(state);
               saveState(cwd, state);
+              if (typeof syncOrcaBadge === 'function') {
+                syncOrcaBadge({
+                  icon: '⏳',
+                  tag: 'live_verify',
+                  comment: `Super-Orch [阶段7] 人工输入已就绪，继续 live_verify (attempt=${attemptNum})`,
+                  workspaceStatus: 'in-progress',
+                  unread: false,
+                });
+              }
+              if (typeof reportOrcaAgentStatus === 'function') {
+                await reportOrcaAgentStatus({ state: 'working' });
+              }
               logger.ok(
                 '[Stage 7] 人工输入已就绪，重新获取资源锁并继续 live_verify（保留已通过用例/已用驱动，不消耗 live_fix 轮次）。',
               );

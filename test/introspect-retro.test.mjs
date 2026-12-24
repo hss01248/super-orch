@@ -884,7 +884,7 @@ test('Layer 2 snapshot bundles sanitized metadata/artifacts with strict size cap
     assert.ok(job.archiveAbsPath && job.archiveAbsPath.endsWith(path.join('archive', 'run')));
     assert.equal(job.jobId, snapshot.jobId);
 
-    const bundlePath = path.join(snapshot.jobDir, 'bundle.json');
+    const bundlePath = snapshot.bundlePath;
     const bundleText = fs.readFileSync(bundlePath, 'utf8');
     const bundle = JSON.parse(bundleText);
     assert.ok(bundle.introspect && typeof bundle.introspect.healthScore === 'number');
@@ -1006,7 +1006,7 @@ test('runIntrospectJob success parses JSON, sanitizes reports, copies archive, a
     });
     assert.equal(result.ok, true, result.error);
     assert.equal(result.status, 'done');
-    assert.equal(captured.cwd, fixture.snapshot.jobDir);
+    assert.equal(captured.cwd, path.join(fixture.snapshot.jobDir, 'workspace'));
     assert.equal(captured.effort, 'high');
     assert.equal(captured.timeoutMs, 300_000);
     assert.equal(captured.standalone, true);
@@ -1381,7 +1381,7 @@ test('sanitization uses boundary matching for identifiers and preserves controll
       homeDir: home,
       repoName: 'plan',
     });
-    const bundle = JSON.parse(fs.readFileSync(path.join(snapshot.jobDir, 'bundle.json'), 'utf8'));
+    const bundle = JSON.parse(fs.readFileSync(snapshot.bundlePath, 'utf8'));
     assert.equal(bundle.status, 'failed');
     assert.equal(bundle.mode, 'from-plan');
     assert.equal(bundle.calls[0].runner, 'opencode');
@@ -1864,7 +1864,7 @@ test('retro run <archivedRunId> --layer 2 reads artifacts from the archive inste
     assert.ok(stagedJobDir);
     const job = JSON.parse(fs.readFileSync(path.join(stagedJobDir, 'job.json'), 'utf8'));
     assert.equal(job.repoName, 'source-repo-name');
-    const artifactDir = path.join(stagedJobDir, 'artifacts');
+    const artifactDir = path.join(stagedJobDir, 'workspace', 'artifacts');
     const artifactFiles = fs.readdirSync(artifactDir).sort();
     assert.deepEqual(artifactFiles, ['self-review.md']);
     const archivedArtifact = fs.readFileSync(path.join(artifactDir, 'self-review.md'), 'utf8');

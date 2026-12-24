@@ -161,6 +161,7 @@ export function inspectLiveVerificationPlan(
   if (!gate) gate = drivers.includes('deskdive') ? 'gated' : 'auto';
 
   const resolvedCwd = path.resolve(cwd || process.cwd());
+  const liveAssetsCtx = loadLiveAssetsContext(resolvedCwd, { config: config || null });
   const baseSuites = [];
   const missingBaseSuites = [];
   const invalidBaseSuites = [];
@@ -170,6 +171,18 @@ export function inspectLiveVerificationPlan(
   const baseSuiteCases = [];
   let baseSuiteCasesCount = 0;
   const loadedSuiteKeys = new Set();
+  const resolveSuiteShorthand = (rel) => {
+    if (!liveAssetsCtx?.exists || !Array.isArray(liveAssetsCtx.suites)) return null;
+    const norm = rel.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    const matches = liveAssetsCtx.suites.filter((s) => {
+      const sRel = String(s.relPath || '').replace(/\\/g, '/').toLowerCase();
+      if (sRel === norm) return true;
+      if (norm.includes('/') && sRel.endsWith(`/${norm}`)) return true;
+      if (!norm.includes('/') && path.posix.basename(sRel) === norm) return true;
+      return false;
+    });
+    return matches.length === 1 ? matches[0].relPath : null;
+  };
   const loadSuitePathList = (rawPaths, { kind, validList, missingList, invalidList }) => {
     for (const rel of rawPaths) {
       const trimmed = rel.trim();
@@ -183,7 +196,15 @@ export function inspectLiveVerificationPlan(
         invalidList.push(trimmed);
         continue;
       }
-      const resolved = path.resolve(resolvedCwd, trimmed);
+      let candidateRel = trimmed;
+      let resolved = path.resolve(resolvedCwd, candidateRel);
+      if (!fs.existsSync(resolved) && kind === 'selected_suites') {
+        const mapped = resolveSuiteShorthand(trimmed);
+        if (mapped) {
+          candidateRel = mapped;
+          resolved = path.resolve(resolvedCwd, candidateRel);
+        }
+      }
       const relToCwd = path.relative(resolvedCwd, resolved);
       if (!relToCwd || relToCwd.startsWith('..') || path.isAbsolute(relToCwd)) {
         invalidList.push(trimmed);
@@ -342,7 +363,6 @@ export function inspectLiveVerificationPlan(
   const scopeNotes = [];
   let scopeAndroidUncovered = false;
 
-  const liveAssetsCtx = loadLiveAssetsContext(resolvedCwd, { config: config || null });
   const liveAssetsPresent = Boolean(liveAssetsCtx.exists);
   let suiteSelection = null;
   let referencedAccounts = [];
@@ -424,7 +444,12 @@ export function inspectLiveVerificationPlan(
     liveAssets: {
       exists: liveAssetsPresent,
       liveTestsDir: liveAssetsCtx.liveTestsDir,
-      errors: [...(liveAssetsCtx.errors || [])],
+      errors: [
+        ...new Set([
+          ...(liveAssetsCtx.errors || []),
+          ...(liveAssetsResolvedRoots?.errors || []),
+        ]),
+      ],
       resolvedRoots: liveAssetsResolvedRoots,
     },
     baseSuiteCases,

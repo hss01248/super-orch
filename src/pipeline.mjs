@@ -305,10 +305,12 @@ export async function runPipeline({
     if (hasExtra) {
       return inspectLiveVerificationPlan(text, { cwd, config, ...extra });
     }
-    const casesHintMatch = text.match(/Test\s+Cases\s+File\s*:\s*`?([^\r\n`]+)`?/i);
+    const casesHintMatch = text.match(/\*{0,2}Test\s+Cases\s+File\*{0,2}\s*[:：]\s*`?([^\r\n`]+)`?/i);
     const casesHint = casesHintMatch ? casesHintMatch[1].trim() : config?.liveCasesFile || DEFAULT_LIVE_CASES_FILE;
     const casesAbs = path.isAbsolute(casesHint) ? casesHint : path.resolve(cwd, casesHint);
     const liveRoot = path.resolve(cwd, liveTestsDirRel);
+    const suitesBranchesDir = path.join(liveRoot, 'suites', 'branches');
+    const suitesRegressionsDir = path.join(liveRoot, 'suites', 'regressions');
     const key = [
       text.length,
       text,
@@ -319,6 +321,8 @@ export async function runPipeline({
       safeStatSig(path.join(liveRoot, 'fixtures', 'manifest.json')),
       safeStatSig(path.join(liveRoot, 'suites', 'smoke.md')),
       safeStatSig(path.join(liveRoot, 'suites', 'core-flows.md')),
+      safeStatSig(suitesBranchesDir),
+      safeStatSig(suitesRegressionsDir),
     ].join('\0');
     if (cachedPlanKey === key && cachedPlanInfo) {
       return cachedPlanInfo;
@@ -712,6 +716,8 @@ export async function runPipeline({
         // ignore read-only error message
       }
     }
+    state.deployGateApproved = false;
+    state.deployGateApprovalFingerprint = null;
     state.status = err.needsHuman ? 'needs_human' : err.circuitBroken ? 'circuit_broken' : 'failed';
     state.error = {
       step: state.currentStep,

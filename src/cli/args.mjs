@@ -60,8 +60,23 @@ export function parseArgs(argv) {
     title: 'Super-Orch',
   };
 
+  const requireValue = (flag) => {
+    if (i + 1 >= argv.length || argv[i + 1] === undefined) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return argv[++i];
+  };
+  const parseNonNegNumber = (flag, { positive = false, multiplier = 1 } = {}) => {
+    const raw = requireValue(flag);
+    const n = Number(raw);
+    if (!Number.isFinite(n) || (positive ? n <= 0 : n < 0)) {
+      throw new Error(`Invalid ${flag} value (expected ${positive ? 'positive' : 'non-negative'} number)`);
+    }
+    return n * multiplier;
+  };
   const positionals = [];
-  for (let i = 0; i < argv.length; i += 1) {
+  let i = 0;
+  for (; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') opts.help = true;
     else if (arg === '--from-plan') opts.fromPlan = true;
@@ -92,13 +107,13 @@ export function parseArgs(argv) {
     else if (arg === '--no-post-live-audit') opts.postLiveAudit = false;
     else if (arg === '--live-promote') opts.liveAutoPromote = true;
     else if (arg === '--no-live-promote') opts.liveAutoPromote = false;
-    else if (arg === '--live-auto-init' && argv[i + 1]) opts.liveAutoInit = argv[++i];
+    else if (arg === '--live-auto-init') opts.liveAutoInit = requireValue('--live-auto-init');
     else if (arg === '--no-live-auto-init') opts.liveAutoInit = 'never';
     else if (arg === '--no-standalone') opts.noStandalone = true;
     else if (arg === '--no-report') opts.report = false;
     else if (arg === '--no-archive') opts.archive = false;
     else if (arg === '--no-report-dir') opts.reportDir = null;
-    else if (arg === '--prd-dir' && argv[i + 1]) opts.prdDir = argv[++i];
+    else if (arg === '--prd-dir') opts.prdDir = requireValue('--prd-dir');
     else if (arg === '--no-prd-dir') opts.prdDir = null;
     else if (arg === '--no-prd') opts.prd = false;
     else if (arg === '--prd-gate') opts.prdGate = 'always';
@@ -125,29 +140,29 @@ export function parseArgs(argv) {
     else if (arg === '--deploy-timeout') throw new Error('Missing value for --deploy-timeout <seconds>');
     else if (arg === '--rollback') opts.rollback = true;
     else if (arg === '--no-replan') opts.maxReplans = 0;
-    else if (arg === '--introspect' && argv[i + 1]) opts.introspect = argv[++i];
+    else if (arg === '--introspect') opts.introspect = requireValue('--introspect');
     else if (arg.startsWith('--introspect=')) opts.introspect = arg.slice('--introspect='.length);
     else if (arg === '--no-introspect') opts.introspect = 'off';
     else if (arg === '--introspect-sync') opts.introspectSync = true;
     else if (arg === '--verbose' || arg === '-v') opts.verbose = true;
-    else if (arg === '--task' && argv[i + 1]) opts.task = argv[++i];
-    else if (arg === '--verify' && argv[i + 1]) opts.verify = argv[++i];
-    else if (arg === '--neo-model' && argv[i + 1]) opts.neoModel = argv[++i];
-    else if (arg === '--neo-effort' && argv[i + 1]) opts.neoEffort = argv[++i];
-    else if (arg === '--coder-model' && argv[i + 1]) opts.coderModel = argv[++i];
-    else if (arg === '--coder-effort' && argv[i + 1]) opts.coderEffort = argv[++i];
-    else if (arg === '--rounds' && argv[i + 1]) opts.rounds = Number(argv[++i]);
-    else if (arg === '--verify-retries' && argv[i + 1]) opts.verifyRetries = Number(argv[++i]);
-    else if (arg === '--max-replans' && argv[i + 1]) opts.maxReplans = Number(argv[++i]);
-    else if (arg === '--max-audit-rounds' && argv[i + 1]) opts.maxAuditRounds = Number(argv[++i]);
-    else if (arg === '--max-retries' && argv[i + 1]) opts.maxTransientRetries = Number(argv[++i]);
-    else if (arg === '--max-live-fix-rounds' && argv[i + 1]) opts.maxLiveFixRounds = Number(argv[++i]);
-    else if (arg === '--live-verify-gate' && argv[i + 1]) opts.liveVerifyGate = argv[++i];
-    else if (arg === '--live-verify-timeout' && argv[i + 1]) opts.liveVerifyTimeoutMs = Number(argv[++i]) * 1000;
-    else if (arg === '--live-cases-file' && argv[i + 1]) opts.liveCasesFile = argv[++i];
-    else if (arg === '--live-tests-dir' && argv[i + 1]) opts.liveTestsDir = argv[++i];
-    else if (arg === '--live-asset-root' && argv[i + 1]) {
-      const raw = argv[++i];
+    else if (arg === '--task') opts.task = requireValue('--task');
+    else if (arg === '--verify') opts.verify = requireValue('--verify');
+    else if (arg === '--neo-model') opts.neoModel = requireValue('--neo-model');
+    else if (arg === '--neo-effort') opts.neoEffort = requireValue('--neo-effort');
+    else if (arg === '--coder-model') opts.coderModel = requireValue('--coder-model');
+    else if (arg === '--coder-effort') opts.coderEffort = requireValue('--coder-effort');
+    else if (arg === '--rounds') opts.rounds = parseNonNegNumber('--rounds');
+    else if (arg === '--verify-retries') opts.verifyRetries = parseNonNegNumber('--verify-retries');
+    else if (arg === '--max-replans') opts.maxReplans = parseNonNegNumber('--max-replans');
+    else if (arg === '--max-audit-rounds') opts.maxAuditRounds = parseNonNegNumber('--max-audit-rounds');
+    else if (arg === '--max-retries') opts.maxTransientRetries = parseNonNegNumber('--max-retries');
+    else if (arg === '--max-live-fix-rounds') opts.maxLiveFixRounds = parseNonNegNumber('--max-live-fix-rounds');
+    else if (arg === '--live-verify-gate') opts.liveVerifyGate = requireValue('--live-verify-gate');
+    else if (arg === '--live-verify-timeout') opts.liveVerifyTimeoutMs = parseNonNegNumber('--live-verify-timeout', { multiplier: 1000 });
+    else if (arg === '--live-cases-file') opts.liveCasesFile = requireValue('--live-cases-file');
+    else if (arg === '--live-tests-dir') opts.liveTestsDir = requireValue('--live-tests-dir');
+    else if (arg === '--live-asset-root') {
+      const raw = requireValue('--live-asset-root');
       const eq = raw.indexOf('=');
       if (eq <= 0 || eq === raw.length - 1) {
         throw new Error('Invalid --live-asset-root value (expected name=path)');
@@ -159,17 +174,17 @@ export function parseArgs(argv) {
       }
       opts.liveAssetRoots[name] = value;
     }
-    else if (arg === '--live-fixture-max-bytes' && argv[i + 1]) {
-      opts.liveFixtureMaxBytes = Number(argv[++i]);
+    else if (arg === '--live-fixture-max-bytes') {
+      opts.liveFixtureMaxBytes = parseNonNegNumber('--live-fixture-max-bytes', { positive: true });
     }
-    else if (arg === '--live-human-wait-timeout' && argv[i + 1]) {
-      opts.liveHumanWaitTimeoutMs = Number(argv[++i]) * 1000;
+    else if (arg === '--live-human-wait-timeout') {
+      opts.liveHumanWaitTimeoutMs = parseNonNegNumber('--live-human-wait-timeout', { multiplier: 1000 });
     }
-    else if (arg === '--step-timeout' && argv[i + 1]) opts.stepTimeoutMs = Number(argv[++i]) * 1000;
-    else if (arg === '--idle-timeout' && argv[i + 1]) opts.idleTimeoutMs = Number(argv[++i]) * 1000;
-    else if (arg === '--report-dir' && argv[i + 1]) opts.reportDir = argv[++i];
-    else if (arg === '--slug' && argv[i + 1]) opts.slug = argv[++i];
-    else if (arg === '--title' && argv[i + 1]) opts.title = argv[++i];
+    else if (arg === '--step-timeout') opts.stepTimeoutMs = parseNonNegNumber('--step-timeout', { multiplier: 1000 });
+    else if (arg === '--idle-timeout') opts.idleTimeoutMs = parseNonNegNumber('--idle-timeout', { multiplier: 1000 });
+    else if (arg === '--report-dir') opts.reportDir = requireValue('--report-dir');
+    else if (arg === '--slug') opts.slug = requireValue('--slug');
+    else if (arg === '--title') opts.title = requireValue('--title');
     else if (!arg.startsWith('-')) positionals.push(arg);
     else {
       throw new Error(`Unknown option: ${arg}`);
@@ -277,8 +292,12 @@ OPTIONS
 }
 
 export function quoteForShell(str) {
-  if (/^[a-zA-Z0-9._:/\\-]+$/.test(str)) return str;
-  return `"${String(str).replace(/"/g, '\\"')}"`;
+  const s = String(str);
+  if (/^[a-zA-Z0-9._:/\\-]+$/.test(s)) return s;
+  if (process.platform === 'win32') {
+    return `"${s.replace(/`/g, '``').replace(/"/g, '`"').replace(/\$/g, '`$')}"`;
+  }
+  return `"${s.replace(/([\\"`$])/g, '\\$1')}"`;
 }
 
 export function buildSpawnCommand(argv) {

@@ -387,6 +387,15 @@ export function initializePipelineState(ctx) {
       } else if (round === 2) {
         state.audit2Verdict = null;
       }
+      // Advance the reopened round's toRef checkpoint so fix_N / human commits are visible in the re-audit diff.
+      const headCommit = typeof git?.getHeadCommit === 'function' ? git.getHeadCommit(cwd) : null;
+      if (round === 1 && (state.checkpoints.cp2 || headCommit)) {
+        state.checkpoints.cp1 = state.checkpoints.cp2 || headCommit;
+      } else if (round === 2 && (state.checkpoints.cp3 || headCommit)) {
+        state.checkpoints.cp2 = state.checkpoints.cp3 || headCommit;
+      } else if (round === 3 && (state.checkpoints.cp4 || headCommit)) {
+        state.checkpoints.cp3 = state.checkpoints.cp4 || headCommit;
+      }
       state.finalAuditVerdict = null;
       state.finalAuditBlockingCount = 0;
       state.reviewUnresolvedWarning = null;

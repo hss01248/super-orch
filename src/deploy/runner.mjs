@@ -45,8 +45,12 @@ const PWSH_STEP_CHECK = [
 function wrapPowerShellExit(command) {
   const source = String(command ?? '').replace(/\r\n/g, '\n');
   const lines = source.split('\n');
-  const out = ["$ErrorActionPreference = 'Stop'", '$global:LASTEXITCODE = 0'];
-  let braceDepth = 0;
+  const hasMergedStderr = /2>&1/.test(source);
+  const startsWithParam = /^\s*(?:#[^\n]*\n|\s)*param\s*\(/i.test(source);
+  const out = startsWithParam
+    ? []
+    : [`$ErrorActionPreference = '${hasMergedStderr ? 'Continue' : 'Stop'}'`, '$global:LASTEXITCODE = 0'];
+  const braceStack = [];
   let bracketDepth = 0;
   let parenDepth = 0;
   let inSingle = false;
@@ -76,8 +80,12 @@ function wrapPowerShellExit(command) {
       else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
       else if (ch === '[') bracketDepth += 1;
       else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
-      else if (ch === '{') braceDepth += 1;
-      else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
+      else if (ch === '{') {
+        const isHash = i > 0 && line[i - 1] === '@';
+        braceStack.push(isHash ? 'hash' : 'block');
+      } else if (ch === '}' && braceStack.length > 0) {
+        braceStack.pop();
+      }
     }
   };
 
@@ -111,8 +119,10 @@ function wrapPowerShellExit(command) {
     }
     scanLine(line);
     if (inSingle || inDouble) continue;
-    if (braceDepth > 0 || bracketDepth > 0 || parenDepth > 0) continue;
-    if (/[|,`+\-*=]\s*$/.test(line) || /(?:&&|\|\|)\s*$/.test(line)) continue;
+    if (bracketDepth > 0 || parenDepth > 0) continue;
+    if (braceStack.includes('hash')) continue;
+    if (/[|,`+\-*={]\s*$/.test(line) || /(?:&&|\|\|)\s*$/.test(line)) continue;
+    if (/^\s*param\s*\(/i.test(trimmed)) continue;
     let nextTrimmed = '';
     for (let j = idx + 1; j < lines.length; j += 1) {
       const candidate = lines[j].trim();
@@ -122,6 +132,7 @@ function wrapPowerShellExit(command) {
       }
     }
     if (/^(?:\||&&|\|\||\)|\]|,|\{|(?:else|elseif|catch|finally)\b)/i.test(nextTrimmed)) continue;
+    if (braceStack.length > 0 && /^[\w"']+\s*=/.test(trimmed)) continue;
     out.push(PWSH_STEP_CHECK);
     out.push('$global:LASTEXITCODE = 0');
   }
@@ -150,7 +161,7 @@ export function buildShellInvocation(lang, command, { platform = process.platfor
   }
   return {
     bin: '/bin/sh',
-    args: ['-e', '-lc', command],
+    args: ['-lc', `set -e\n${command}`],
     shellKind: 'sh',
   };
 }
@@ -165,6 +176,7 @@ export async function runShellStep(
   {
     timeoutMs = 15 * 60 * 1000,
     env = null,
+    processEnv = null,
     logger = null,
     redactValues = [],
     closeGraceMs = CLOSE_GRACE_MS,
@@ -175,7 +187,8 @@ export async function runShellStep(
   const command = String(normalizedStep.command ?? '');
   const lang = normalizeShellLang(normalizedStep.lang);
   const invocation = buildShellInvocation(lang, command);
-  const childEnv = env && typeof env === 'object' ? { ...process.env, ...env } : process.env;
+  const baseEnv = processEnv && typeof processEnv === 'object' ? processEnv : process.env;
+  const childEnv = env && typeof env === 'object' ? { ...baseEnv, ...env } : baseEnv;
   const startedAt = Date.now();
   const safeCommand = redactSecretValues(command, redactValues);
   if (logger && typeof logger.info === 'function') {

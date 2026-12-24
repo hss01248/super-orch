@@ -93,6 +93,7 @@ export const DOWNSTREAM_FROM_SELF_REVIEW = [
   'publish_prd',
   'publish',
   'archive',
+  'commit',
   'deploy',
 ];
 
@@ -116,6 +117,7 @@ export const DOWNSTREAM_FROM_IMPLEMENT = [
   'publish_prd',
   'publish',
   'archive',
+  'commit',
   'deploy',
 ];
 
@@ -131,6 +133,7 @@ export const DOWNSTREAM_FROM_LIVE_VERIFY = [
   'publish_prd',
   'publish',
   'archive',
+  'commit',
   'deploy',
 ];
 

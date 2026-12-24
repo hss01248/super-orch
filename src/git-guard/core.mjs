@@ -147,6 +147,16 @@ export function getWorkingTreeFingerprint(cwd, { extraExcludes = [] } = {}) {
   return hash.digest('hex');
 }
 
+function unstageExcludedPaths(cwd, resetPaths) {
+  if (!Array.isArray(resetPaths) || resetPaths.length === 0) return;
+  const hasHead = Boolean(getHeadCommit(cwd));
+  if (hasHead) {
+    git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths]);
+  } else {
+    git(cwd, ['rm', '--cached', '-r', '-f', '--ignore-unmatch', '--', ...resetPaths]);
+  }
+}
+
 /**
  * Commit current workspace changes (excluding .ai/ and extraExcludes) as a temporary WIP checkpoint
  * so later Neo audits only inspect clean incremental diffs.
@@ -171,7 +181,7 @@ export function createCheckpoint(cwd, label, { extraExcludes = [] } = {}) {
       ),
     ]),
   ];
-  git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths], { allowFail: true });
+  unstageExcludedPaths(cwd, resetPaths);
   const staged = git(cwd, ['diff', '--cached', '--name-only'], { allowFail: true });
   if (!staged || !staged.trim()) {
     return getHeadCommit(cwd);
@@ -203,7 +213,7 @@ export function createFinalCommit(cwd, subject, { body = '', extraExcludes = [] 
       ),
     ]),
   ];
-  git(cwd, ['reset', '-q', 'HEAD', '--', ...resetPaths], { allowFail: true });
+  unstageExcludedPaths(cwd, resetPaths);
   const staged = git(cwd, ['diff', '--cached', '--name-only'], { allowFail: true });
   const files = (staged || '')
     .split(/\r?\n/)

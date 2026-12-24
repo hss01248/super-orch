@@ -8,6 +8,9 @@ import {
   inspectLiveVerificationPlan,
 } from '../live-verify.mjs';
 import {
+  validateLiveCasesPath,
+} from '../live-verify/cases-parse.mjs';
+import {
   inspectPrdDocument,
 } from '../prd.mjs';
 import {
@@ -113,8 +116,10 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
   const extraExcludes = buildBtwCheckpointExcludes(cwd, state, config);
   let steeringBaseCp = null;
   let degradedFromRollback = Boolean(routing.degradedFromRollback);
+  let degradedRollbackReason = degradedFromRollback ? 'rollback_to_base_blocked' : null;
   let effectiveActionFinal = effectiveAction;
   let rolledBack = false;
+  let mergedAuditReview = routing.mergedAuditReview || null;
 
   if (effectiveAction === 'rollback_and_redo') {
     const targetRef = routing.rollbackTargetInfo?.ref || null;
@@ -133,9 +138,39 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
     if (!rolledBack) {
       effectiveActionFinal = 'delta_implement';
       degradedFromRollback = true;
+      degradedRollbackReason = 'rollback_failed';
       warnings.push(
         'rollback_and_redo could not roll back the working tree safely; degraded to delta_implement',
       );
+      // Re-compute mergedAuditReview so unfixed audit findings are preserved before deleting review-*.md.
+      if (!mergedAuditReview?.enabled && justFinishedStep) {
+        const plainAuditMatch = /^audit_(\d+)$/.exec(justFinishedStep);
+        const isPostLiveAudit = justFinishedStep === 'audit_post_live';
+        if (plainAuditMatch || isPostLiveAudit) {
+          const round = plainAuditMatch ? Number(plainAuditMatch[1]) : null;
+          const stepName = isPostLiveAudit ? 'audit_post_live' : justFinishedStep;
+          const fixStepName = isPostLiveAudit ? 'fix_post_live' : `fix_${round}`;
+          const fixDone = Boolean(state?.completedSteps?.includes(fixStepName));
+          const info = state?.steps?.[stepName] || {};
+          const blockingCount = Number(info.blockingCount || 0);
+          const actionItemsCount = Number(info.actionItemsCount || 0);
+          const runtimeRel = getRuntimeRelPath(cwd);
+          const sourceFile = isPostLiveAudit ? `${runtimeRel}/review-post-live.md` : `${runtimeRel}/review-${round}.md`;
+          if (!fixDone && (blockingCount > 0 || actionItemsCount > 0)) {
+            const resolvedProcessedId = primaryId || ids.at(-1) || 'merged';
+            mergedAuditReview = {
+              enabled: true,
+              ...(round !== null ? { round } : {}),
+              ...(isPostLiveAudit ? { kind: 'audit_post_live' } : {}),
+              sourceFile,
+              processedId: resolvedProcessedId,
+              targetRelative: `${runtimeRel}/btw/processed/${resolvedProcessedId}/merged-review.md`,
+              blockingCount,
+              actionItemsCount,
+            };
+          }
+        }
+      }
     } else {
       steeringBaseCp = targetRef;
     }
@@ -160,7 +195,7 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
           state.checkpoints?.cp6 ||
           state.checkpoints?.cp5 ||
           state.checkpoints?.cp0 ||
-          state.baseCommit ||
+          (state.startedDirty ? null : state.baseCommit) ||
           null;
       }
       if (steeringBaseCp) {
@@ -192,7 +227,7 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
     `cleared=${routing.completedSteps.join(',') || 'none'}`,
     ...(routing.forceVerifyOnSelfReview ? ['forceVerifyOnSelfReview=true'] : []),
     ...(routing.requireBtwRefine ? ['needRefine=true'] : []),
-    ...(degradedFromRollback ? ['degraded=rollback_to_base_blocked'] : []),
+    ...(degradedFromRollback ? [`degraded=${degradedRollbackReason || 'rollback_to_base_blocked'}`] : []),
   ];
   const logLines = [`- ${logLineParts.join(' ')}`];
   if (notesForState.length > 0 && effectiveActionFinal !== 'note_only') {
@@ -226,12 +261,17 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
       }
     }
     if (targetCasesRel) {
-      const normalizedRel = normalizeRepoRelPath(targetCasesRel);
-      const abs = path.resolve(cwd, normalizedRel);
-      const relToCwd = path.relative(cwd, abs);
-      if (normalizedRel && relToCwd && !relToCwd.startsWith('..') && !path.isAbsolute(relToCwd)) {
-        atomicWriteFileSync(abs, casesFromBundle.endsWith('\n') ? casesFromBundle : `${casesFromBundle}\n`);
-        state.liveVerifyCasesFile = normalizedRel;
+      const checkedCases = validateLiveCasesPath(cwd, targetCasesRel);
+      if (checkedCases.invalid || !checkedCases.relPath) {
+        warnings.push(`Skipped writing unsafe cases path "${targetCasesRel}": ${checkedCases.invalidReason || 'invalid path'}`);
+      } else {
+        const normalizedRel = checkedCases.relPath;
+        const abs = path.resolve(cwd, normalizedRel);
+        const relToCwd = path.relative(cwd, abs);
+        if (normalizedRel && relToCwd && !relToCwd.startsWith('..') && !path.isAbsolute(relToCwd)) {
+          atomicWriteFileSync(abs, casesFromBundle.endsWith('\n') ? casesFromBundle : `${casesFromBundle}\n`);
+          state.liveVerifyCasesFile = normalizedRel;
+        }
       }
     }
   }
@@ -257,11 +297,11 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
       ...(notesForState.length > 0
         ? ['## Steering Notes', '', ...notesForState.map((note) => `- ${note}`), '']
         : []),
-      ...(routing.mergedAuditReview?.enabled
+      ...(mergedAuditReview?.enabled
         ? [
             '## Merged Audit Review',
             '',
-            `Read \`${routing.mergedAuditReview.targetRelative}\` and fix all still-valid B*/R* findings together with this delta.`,
+            `Read \`${mergedAuditReview.targetRelative}\` and fix all still-valid B*/R* findings together with this delta.`,
             '',
           ]
         : []),
@@ -273,16 +313,16 @@ export function applyBtwToState(cwdOrOpts, stateOrBundle, bundleOrCtx, maybeCtx)
   let mergedAuditReviewPath = null;
   let mergedAuditReviewRound = null;
   let mergedAuditReviewBlockingCount = null;
-  if (routing.mergedAuditReview?.enabled) {
-    const sourceReview = path.join(cwd, routing.mergedAuditReview.sourceFile);
+  if (mergedAuditReview?.enabled) {
+    const sourceReview = path.join(cwd, mergedAuditReview.sourceFile);
     if (fs.existsSync(sourceReview) && fs.statSync(sourceReview).isFile()) {
-      const processedIdForReview = routing.mergedAuditReview.processedId || primaryId || 'merged';
+      const processedIdForReview = mergedAuditReview.processedId || primaryId || 'merged';
       const targetDir = path.join(getBtwProcessedDir(cwd), processedIdForReview);
       fs.mkdirSync(targetDir, { recursive: true });
       const dest = path.join(targetDir, 'merged-review.md');
       fs.copyFileSync(sourceReview, dest);
       mergedAuditReviewPath = getRuntimeRelPath(cwd, 'btw', 'processed', processedIdForReview, 'merged-review.md');
-      mergedAuditReviewRound = routing.mergedAuditReview.round;
+      mergedAuditReviewRound = mergedAuditReview.round;
       mergedAuditReviewBlockingCount = routing.mergedAuditReview.blockingCount;
     }
   }

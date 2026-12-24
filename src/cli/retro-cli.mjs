@@ -309,20 +309,48 @@ function resolveRetroRunTarget(runId, baseDir, homeDir) {
   throw new Error(`Run not found: ${targetId}`);
 }
 
-function buildRetroConfig(baseDir, state) {
+function buildRetroConfig(baseDir, state, homeDir) {
   const saved = state?.config && typeof state.config === 'object' ? state.config : {};
-  try {
-    return resolveConfig(baseDir, { ...saved });
-  } catch {
-    return { ...DEFAULT_CONFIG, ...saved };
+  const userCfg = readUserConfig({ homeDir });
+  const merged = { ...saved };
+  for (const key of ['introspect', 'introspectEffort', 'introspectTimeoutMs', 'introspectRepoUrl']) {
+    if (Object.prototype.hasOwnProperty.call(userCfg, key) && userCfg[key] !== undefined) {
+      merged[key] = userCfg[key];
+    }
   }
+  try {
+    return resolveConfig(baseDir, merged);
+  } catch {
+    return { ...DEFAULT_CONFIG, ...merged };
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function inferRepoRootFromArchive(archiveAbsPath, fallbackBaseDir) {
+  if (!archiveAbsPath) return fallbackBaseDir;
+  const normalized = path.resolve(archiveAbsPath).replace(/\\/g, '/');
+  const markers = ['/.super-orch/runtime/archive/', '/.ai/archive/'];
+  for (const marker of markers) {
+    const idx = normalized.indexOf(marker);
+    if (idx > 0) return path.resolve(normalized.slice(0, idx));
+  }
+  return fallbackBaseDir;
 }
 
 function renderStatusText(status) {
   const lines = [];
   lines.push(`Super-Orch Retro Status (home=${status.home})`);
   lines.push(
-    `Ledger: ${status.ledgerExists ? `${status.totalRuns} run(s)` : 'not created yet'} · jobs=${status.jobs.total} (pending=${status.jobs.pending}, done=${status.jobs.done}, failed=${status.jobs.failed}) · reports=${status.reports.count}`,
+    `Ledger: ${status.ledgerExists ? `${status.totalRuns} run(s)` : 'not created yet'} · jobs=${status.jobs.total} (pending=${status.jobs.pending}, running=${status.jobs.running || 0}, done=${status.jobs.done}, failed=${status.jobs.failed}) · reports=${status.reports.count}`,
   );
   lines.push(
     `Config: introspect=${status.effectiveIntrospect} · userConfig=${JSON.stringify(status.userConfig || {})}`,
@@ -462,12 +490,15 @@ export async function handleRetroCli(args = [], cwd = process.cwd(), deps = {}) 
       const state = resolved.state;
       const runLabel = resolved.resolvedRunId || runId || `legacy-${path.basename(baseDir)}`;
       if (!state.runId) state.runId = runLabel;
-      const config = buildRetroConfig(baseDir, state);
-      const retroRedactValues = collectRetroRedactValues(baseDir);
+      const config = buildRetroConfig(baseDir, state, homeDir);
+      const sourceBaseDir = resolved.isArchive
+        ? inferRepoRootFromArchive(resolved.archiveAbsPath, baseDir)
+        : baseDir;
+      const retroRedactValues = collectRetroRedactValues(sourceBaseDir);
       if (layer === 1) {
         const layer1Fn = deps.runLayer1Introspection || runLayer1Introspection;
         const result = await layer1Fn({
-          cwd: baseDir,
+          cwd: sourceBaseDir,
           state,
           config,
           redactValues: retroRedactValues,
@@ -521,38 +552,53 @@ export async function handleRetroCli(args = [], cwd = process.cwd(), deps = {}) 
       const safeJobId = buildIntrospectJobId(jobId, state.deltaCycle || 0);
       const jobDir = path.join(getIntrospectJobsDir({ homeDir }), safeJobId);
       const existingJobPath = path.join(jobDir, 'job.json');
-      if (fs.existsSync(existingJobPath) && !opts.force) {
+      if (fs.existsSync(existingJobPath)) {
         const existingJob = safeParseStateFile(existingJobPath);
-        if (existingJob && ['done', 'pending', 'running'].includes(existingJob.status)) {
-          const skipped = {
-            ok: true,
-            layer: 2,
-            mode: 'skipped',
-            skipped: true,
-            reason: `already_${existingJob.status}`,
-            jobId: safeJobId,
-            jobDir,
-            status: existingJob.status,
-            reportPath: existingJob.reportPath || null,
-            reportJsonPath: existingJob.reportJsonPath || null,
-          };
-          if (json) printJson(skipped);
-          else {
-            console.log(
-              `Layer 2 introspection already ${existingJob.status} for ${safeJobId} (use --force to re-run)${skipped.reportPath ? ` · report=${skipped.reportPath}` : ''}`,
-            );
+        const liveRunning =
+          existingJob?.status === 'running' &&
+          Number.isInteger(existingJob.pid) &&
+          isPidAlive(existingJob.pid);
+        if (opts.force && liveRunning) {
+          throw new Error(
+            `Layer 2 introspection job ${safeJobId} is currently running (pid ${existingJob.pid}). Wait for it to finish before using --force.`,
+          );
+        }
+        if (!opts.force && existingJob && ['done', 'pending', 'running'].includes(existingJob.status)) {
+          const isStaleRunning =
+            existingJob.status === 'running' &&
+            Number.isInteger(existingJob.pid) &&
+            !isPidAlive(existingJob.pid);
+          if (!isStaleRunning) {
+            const skipped = {
+              ok: true,
+              layer: 2,
+              mode: 'skipped',
+              skipped: true,
+              reason: `already_${existingJob.status}`,
+              jobId: safeJobId,
+              jobDir,
+              status: existingJob.status,
+              reportPath: existingJob.reportPath || null,
+              reportJsonPath: existingJob.reportJsonPath || null,
+            };
+            if (json) printJson(skipped);
+            else {
+              console.log(
+                `Layer 2 introspection already ${existingJob.status} for ${safeJobId} (use --force to re-run)${skipped.reportPath ? ` · report=${skipped.reportPath}` : ''}`,
+              );
+            }
+            return skipped;
           }
-          return skipped;
         }
       }
       const configForLayer2 = { ...config, introspect: 'always' };
       const analysis = analyzeRunIntrospection(state, {
-        cwd: baseDir,
+        cwd: sourceBaseDir,
         config: configForLayer2,
         redactValues: retroRedactValues,
       });
       const snapshotParams = {
-        cwd: baseDir,
+        cwd: sourceBaseDir,
         state,
         analysis,
         archiveAbsPath: resolved.archiveAbsPath || null,
@@ -614,7 +660,10 @@ export async function handleRetroCli(args = [], cwd = process.cwd(), deps = {}) 
     }
 
     if (opts.command === 'backfill') {
-      const result = backfillArchives(baseDir, { homeDir });
+      const result = backfillArchives(baseDir, {
+        homeDir,
+        redactValues: collectRetroRedactValues(baseDir),
+      });
       if (json) printJson(result);
       else {
         console.log(

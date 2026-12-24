@@ -338,7 +338,7 @@ export function createRunnerBridge(ctx) {
         });
       },
       fn: async ({ attempt, lastError, lastClassification }) => {
-        let attemptSessionId = initialSessionId;
+        let attemptSessionId = capturedSessionId;
         let attemptPrompt = prompt;
 
         if (attempt > 0) {
@@ -349,6 +349,7 @@ export function createRunnerBridge(ctx) {
             (category === 'timeout_idle' && attempt >= 2) || category === 'invalid_session';
 
           if (forceFreshOnRetry) {
+            capturedSessionId = null;
             attemptSessionId = null;
             attemptPrompt = [
               PROMPTS.coderContinueAfterInterrupt({

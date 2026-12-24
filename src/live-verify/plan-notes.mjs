@@ -20,6 +20,8 @@ export function isLiveVerifyPlanReady(
       (info.invalidSuiteExemptions || []).length === 0 &&
       info.suiteSelection?.ok !== false &&
       (info.dataModeViolations || []).length === 0 &&
+      (info.unknownAccountRefs || []).length === 0 &&
+      (info.isolatedWriteMissingTeardown || []).length === 0 &&
       (info.invalidFixtureRefs || []).length === 0 &&
       (info.liveAssets?.errors || []).length === 0 &&
       !info.hasPlaceholder &&

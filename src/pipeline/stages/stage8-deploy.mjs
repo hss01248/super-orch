@@ -270,6 +270,19 @@ export async function runStage8Deploy(ctx) {
       } catch {
         // best-effort stale deploy artifact cleanup
       }
+      if (state.archiveDir) {
+        try {
+          const archiveAbs = path.isAbsolute(state.archiveDir)
+            ? state.archiveDir
+            : path.resolve(cwd, state.archiveDir);
+          const archivedTarget = path.join(archiveAbs, artifact);
+          if (fs.existsSync(archivedTarget) && fs.statSync(archivedTarget).isFile()) {
+            fs.unlinkSync(archivedTarget);
+          }
+        } catch {
+          // best-effort stale archive cleanup
+        }
+      }
     }
     recordStepResult(state, 'deploy', { skipped: true, reason });
     persistDeployTerminalState(ctx, { syncReport: true, onlyIfMarkerExists: true });
@@ -376,6 +389,14 @@ export async function runStage8Deploy(ctx) {
     if (failedResult && typeof failedResult === 'object') {
       const errors = Array.isArray(failedResult.errors) ? failedResult.errors.filter(Boolean) : [String(err?.message || err)];
       const failedStage = failedResult.failedStage || 'ai_check';
+      state.deployTarget =
+        failedResult.target || failedResult.planInfo?.metadata?.environment || state.deployTarget || null;
+      state.deployCommit = failedResult.commit || state.deployCommit || null;
+      state.deployRollbackRef =
+        failedResult.rollbackRef || failedResult.commit || state.deployRollbackRef || null;
+      if (failedResult.planInfo?.planFileRel) {
+        state.deployPlanFile = failedResult.planInfo.planFileRel;
+      }
       state.deployStatus = 'failed';
       state.deployNeedsHuman = {
         kind: 'deploy_failed',
@@ -421,6 +442,12 @@ export async function runStage8Deploy(ctx) {
         });
       } catch {
         saveState(cwd, state);
+      }
+      try {
+        err.needsHuman = true;
+        err.deployHuman = true;
+      } catch {
+        // ignore read-only error object
       }
     } else {
       saveState(cwd, state);

@@ -42,6 +42,7 @@ import {
   generateStableCaseId,
   getRootBaseForPromotion,
   isPathInside,
+  decodeFixtureText,
   isProbablyTextFixture,
   listAllFilesRecursive,
   readStagingMetadata,
@@ -264,7 +265,11 @@ export function promoteLiveAssets(
   const skippedFixtureKeys = new Set();
   const markSkippedFixture = (candidateId, rel) => {
     for (const key of [candidateId, rel, path.posix.basename(rel), path.posix.basename(rel).replace(/\.[^/.]+$/, '')]) {
-      if (key) skippedFixtureKeys.add(String(key).toLowerCase());
+      if (!key) continue;
+      const lower = String(key).toLowerCase();
+      // Never poison an already-registered golden fixture on ID collision.
+      if (preExistingFixtureIdsLower.has(lower)) continue;
+      skippedFixtureKeys.add(lower);
     }
   };
 
@@ -320,9 +325,32 @@ export function promoteLiveAssets(
     const meta = metaForPath || stagingMetadata.byRel.get(rel) || null;
     const requestedId = requestedIdByRel.get(rel) || null;
     const candidateId = String(meta?.id || requestedId || deriveFixtureIdFromRel(rel)).trim() || deriveFixtureIdFromRel(rel);
+    const metaTextForScan = [
+      meta?.id || '',
+      meta?.purpose || '',
+      ...(Array.isArray(meta?.tags) ? meta.tags.map(String) : []),
+    ]
+      .filter(Boolean)
+      .join('\n');
+    if (metaTextForScan) {
+      const metaSecretWarnings = detectSecretWarnings(metaTextForScan, `Live fixture metadata (${rel})`);
+      const metaValueMatch = findSecretValueMatch(metaTextForScan, secretList);
+      if (metaSecretWarnings.length > 0 || metaValueMatch) {
+        summary.skippedSecrets.push({
+          kind: 'fixture',
+          id: candidateId,
+          path: rel,
+          reason: metaSecretWarnings.length > 0 ? 'secret_detected' : 'secret_value_match',
+          ...(metaSecretWarnings.length > 0 ? { warnings: metaSecretWarnings } : {}),
+        });
+        markSkippedFixture(candidateId, rel);
+        if (requestedId) markSkippedFixture(requestedId, rel);
+        return;
+      }
+    }
     const ext = path.extname(rel).toLowerCase();
     if (isProbablyTextFixture(buffer, ext)) {
-      const text = buffer.toString('utf8');
+      const text = decodeFixtureText(buffer);
       const sourceLabel = `Live fixture (${rel})`;
       const secretWarnings = detectSecretWarnings(text, sourceLabel);
       const valueMatch = findSecretValueMatch(text, secretList);
@@ -509,16 +537,26 @@ export function promoteLiveAssets(
     }
   };
 
+  const byRelKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const stagingMetaByRel = new Map();
+  for (const [k, v] of stagingMetadata.byRel.entries()) {
+    stagingMetaByRel.set(byRelKey(k), v);
+  }
+  const seenStagingKeys = new Set();
   for (const full of stagingFilePaths) {
     const rel = path.relative(stagingAbs, full).replace(/\\/g, '/');
-    handleStagingFile(full, stagingMetadata.byRel.get(rel) || null);
+    seenStagingKeys.add(byRelKey(full));
+    handleStagingFile(full, stagingMetaByRel.get(byRelKey(rel)) || null);
   }
   // Metadata entries referencing files that may not be found by plain recursion (e.g. nested paths).
   for (const [rel, meta] of stagingMetadata.byRel.entries()) {
     const full = path.resolve(stagingAbs, rel);
     if (!isPathInside(stagingAbs, full)) continue;
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      if (!stagingFilePaths.includes(full)) handleStagingFile(full, meta);
+      if (!seenStagingKeys.has(byRelKey(full))) {
+        seenStagingKeys.add(byRelKey(full));
+        handleStagingFile(full, meta);
+      }
     } else {
       warnings.push(`Staging fixture metadata references missing file: ${rel}`);
     }

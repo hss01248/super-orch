@@ -68,34 +68,37 @@ export function isReadOnlyShellCommand(command) {
   if (!cmd) return false;
   // Any redirection or destructive/write operator makes it non-readonly
   if (/(?:^|[^0-9])>>?\s*[^\s&]/.test(cmd)) return false;
-  if (/\b(?:pytest|npm|pnpm|yarn|node\s+--test|node\s+--check|gradlew|cargo|go\s+test|tsc|eslint|git\s+(?:add|commit|reset|checkout|clean))\b/i.test(cmd)) {
+  if (/\b(?:pytest|npm|pnpm|yarn|node\s+--test|node\s+--check|gradlew|cargo|go\s+test|tsc|eslint|tee|rm|rmdir|del|erase|mv|move|cp|copy|mkdir|touch|chmod|chown|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|git\s+(?:add|commit|reset|checkout|clean))\b/i.test(cmd)) {
     return false;
   }
-  const firstSegment = cmd.split(/&&|;|\|/)[0].trim();
-  return READONLY_SHELL_RE.test(firstSegment);
+  if (/\s-(?:delete|exec|execdir|ok|okdir)\b/i.test(cmd)) return false;
+  const segments = cmd.split(/&&|\|\||;|\|/).map((s) => s.trim()).filter(Boolean);
+  if (segments.length === 0) return false;
+  return segments.every((seg) => READONLY_SHELL_RE.test(seg));
 }
 
 /**
  * Normalize tool call metadata from either OpenCode or Antigravity stream-json into a common record.
  */
 export function normalizeToolEvent({ tool, input = {}, status = 'completed', cwd = null }) {
+  const safeInput = input && typeof input === 'object' ? input : {};
   const name = String(tool || 'tool');
   const isError = status === 'error' || status === 'ERROR' || status === 'FAILED';
   const rawFile =
-    input.path ||
-    input.Path ||
-    input.filePath ||
-    input.file_path ||
-    input.TargetFile ||
-    input.target_file ||
-    input.DirectoryPath ||
-    input.SearchPath ||
+    safeInput.path ||
+    safeInput.Path ||
+    safeInput.filePath ||
+    safeInput.file_path ||
+    safeInput.TargetFile ||
+    safeInput.target_file ||
+    safeInput.DirectoryPath ||
+    safeInput.SearchPath ||
     '';
   const file = rawFile ? toDisplayPath(rawFile, cwd) : '';
 
   if (EDIT_TOOLS.has(name)) {
-    const oldLines = countLines(input.oldString ?? input.old_string ?? input.Target ?? input.TargetContent ?? '');
-    const newLines = countLines(input.newString ?? input.new_string ?? input.Replacement ?? input.ReplacementContent ?? '');
+    const oldLines = countLines(safeInput.oldString ?? safeInput.old_string ?? safeInput.Target ?? safeInput.TargetContent ?? '');
+    const newLines = countLines(safeInput.newString ?? safeInput.new_string ?? safeInput.Replacement ?? safeInput.ReplacementContent ?? '');
     return {
       kind: isError ? 'important' : 'edit',
       tool: name,
@@ -108,7 +111,7 @@ export function normalizeToolEvent({ tool, input = {}, status = 'completed', cwd
   }
 
   if (WRITE_TOOLS.has(name)) {
-    const lines = countLines(input.content ?? input.Content ?? input.CodeContent ?? input.text ?? '');
+    const lines = countLines(safeInput.content ?? safeInput.Content ?? safeInput.CodeContent ?? safeInput.text ?? '');
     return {
       kind: 'important',
       tool: name,
@@ -121,7 +124,7 @@ export function normalizeToolEvent({ tool, input = {}, status = 'completed', cwd
   }
 
   if (SHELL_TOOLS.has(name)) {
-    const command = input.command || input.CommandLine || input.cmd || '';
+    const command = safeInput.command || safeInput.CommandLine || safeInput.cmd || '';
     const readonly = !isError && isReadOnlyShellCommand(command);
     const shortCmd = truncateInline(command, 100);
     return {
@@ -134,7 +137,7 @@ export function normalizeToolEvent({ tool, input = {}, status = 'completed', cwd
   }
 
   if (READONLY_TOOLS.has(name)) {
-    const pat = input.pattern || input.Query || input.query || '';
+    const pat = safeInput.pattern || safeInput.Query || safeInput.query || '';
     const target = file || (pat ? `"${truncateInline(pat, 40)}"` : '.');
     const detail = pat && file ? `"${truncateInline(pat, 40)}" in ${file}` : target;
     return {
@@ -149,7 +152,7 @@ export function normalizeToolEvent({ tool, input = {}, status = 'completed', cwd
   const detail =
     file ||
     truncateInline(
-      input.command || input.CommandLine || input.query || input.Query || input.pattern || input.url || '',
+      safeInput.command || safeInput.CommandLine || safeInput.query || safeInput.Query || safeInput.pattern || safeInput.url || '',
       90,
     );
   return {

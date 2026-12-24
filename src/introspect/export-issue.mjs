@@ -25,7 +25,16 @@ const EXPORT_SECRET_PATTERNS = [
   [/\bnpm_[A-Za-z0-9]{20,}\b/g, '[redacted-secret]'],
   [/\bpypi-[A-Za-z0-9_-]{16,}\b/g, '[redacted-secret]'],
   [/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1[redacted-secret]'],
-  [/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1[redacted-secret]@'],
+  [/((?:Basic|Token)\s+)[A-Za-z0-9._\-+/=]{8,}/gi, '$1[redacted-secret]'],
+  [/(\/\/)[^/\s:@]*:[^/\s@]+@/g, '$1[redacted-secret]@'],
+  [
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*")[^"]{4,}"/gi,
+    '$1$2[redacted-secret]"',
+  ],
+  [
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*')[^']{4,}'/gi,
+    "$1$2[redacted-secret]'",
+  ],
   [
     /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*["']?)[^\s"',;]{4,}/gi,
     '$1$2[redacted-secret]',
@@ -163,7 +172,9 @@ function collectSensitiveLiterals(opts = {}, source = {}) {
   }
   for (const envKey of ['USER', 'USERNAME', 'USERPROFILE', 'HOME']) {
     const value = process.env[envKey];
+    if (!value) continue;
     if (envKey === 'USERPROFILE' || envKey === 'HOME') addPath(value);
+    else addIdentifier(value, 3, GENERIC_USERNAMES);
   }
   const entries = [
     ...[...new Set(pathLiterals)].map((literal) => ({ literal, boundary: false })),
@@ -222,8 +233,10 @@ function redactOpaqueExportTokens(text) {
 function redactSecretsInText(text, redactValues = []) {
   let out = String(text ?? '');
   if (Array.isArray(redactValues)) {
-    for (const secret of redactValues) {
-      if (typeof secret !== 'string' || secret.length < 4) continue;
+    const sorted = redactValues
+      .filter((s) => typeof s === 'string' && s.length >= 4)
+      .sort((a, b) => b.length - a.length);
+    for (const secret of sorted) {
       out = out.split(secret).join('[redacted-secret]');
     }
   }
@@ -269,11 +282,9 @@ function sanitizeRelativePathsInText(text) {
 export function sanitizeExportText(rawText, opts = {}, source = {}) {
   if (rawText === null || rawText === undefined) return '';
   let out = String(rawText);
-  out = redactSecretsInText(out, opts.redactValues || []);
   const repoUrl = normalizeRepoUrl(opts.repoUrl || source.repoUrl);
 
-  // Replace URLs: keep only super-orch repository URLs via temporary placeholders
-  // so literal repo/user path sanitization cannot mangle the allowed URL.
+  // Protect whitelisted super-orch repository URLs before opaque token redaction runs.
   const allowedUrls = [];
   out = out.replace(/\bhttps?:\/\/[^\s)\]"'`<>]+/gi, (url) => {
     const cleaned = url.replace(/[.,;:]+$/, '');
@@ -286,10 +297,11 @@ export function sanitizeExportText(rawText, opts = {}, source = {}) {
     return `[redacted-url]${trailing}`;
   });
   out = out.replace(/\bgit@[A-Za-z0-9_.-]+:[^\s]+/g, '[redacted-url]');
+  out = redactSecretsInText(out, opts.redactValues || []);
 
-  // Strip fenced code blocks, unified diff hunks and code-like lines/snippets.
-  out = out.replace(/```[\s\S]*?```/g, '[code-block-omitted]');
-  out = out.replace(/~~~[\s\S]*?~~~/g, '[code-block-omitted]');
+  // Strip fenced code blocks (including unclosed trailing fences), unified diff hunks and code-like lines/snippets.
+  out = out.replace(/```[\s\S]*?(?:```|$)/g, '[code-block-omitted]');
+  out = out.replace(/~~~[\s\S]*?(?:~~~|$)/g, '[code-block-omitted]');
   out = out.replace(
     /^diff --git[^\n]*(?:\r?\n(?:index |--- |\+\+\+ |old mode|new mode|similarity |rename |Binary files)[^\n]*)*/gm,
     '[diff-omitted]',
@@ -449,10 +461,18 @@ function resolveTarget(target, opts = {}) {
   return { proposal, record, linkedRecords };
 }
 
+function avoidSplitSurrogate(str, idx) {
+  if (idx <= 0 || idx >= str.length) return idx;
+  const code = str.charCodeAt(idx - 1);
+  if (code >= 0xd800 && code <= 0xdbff) return idx - 1;
+  return idx;
+}
+
 function truncateText(text, max) {
   const str = String(text ?? '');
   if (str.length <= max) return str;
-  return `${str.slice(0, Math.max(0, max - 1))}…`;
+  const end = avoidSplitSurrogate(str, Math.max(0, max - 1));
+  return `${str.slice(0, end)}…`;
 }
 
 function buildIssueUrl(repoUrl, title, body) {
@@ -468,11 +488,11 @@ function buildIssueUrl(repoUrl, title, body) {
   let hi = body.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const candidate = `${body.slice(0, mid)}${suffix}`;
+    const candidate = `${body.slice(0, avoidSplitSurrogate(body, mid))}${suffix}`;
     if (makeUrl(candidate).length <= MAX_ISSUE_URL_LENGTH) lo = mid;
     else hi = mid - 1;
   }
-  const bodyUsed = `${body.slice(0, lo)}${suffix}`;
+  const bodyUsed = `${body.slice(0, avoidSplitSurrogate(body, lo))}${suffix}`;
   url = makeUrl(bodyUsed);
   return { url, truncated: true, bodyUsed };
 }
@@ -575,10 +595,11 @@ export function exportAnonymousIssue(target, opts = {}) {
             ),
     }));
 
-  const contextRecord = record || proposal || {};
   const latestLinked = linkedRecords.length > 0 ? linkedRecords[linkedRecords.length - 1] : null;
-  const workflowVersion = contextRecord.workflowVersion || latestLinked?.workflowVersion || null;
-  const workflowCommit = contextRecord.workflowCommit || latestLinked?.workflowCommit || null;
+  const runContext = record || latestLinked || {};
+  const metaContext = record || proposal || {};
+  const workflowVersion = metaContext.workflowVersion || latestLinked?.workflowVersion || null;
+  const workflowCommit = metaContext.workflowCommit || latestLinked?.workflowCommit || null;
   const buildInfo =
     !workflowVersion || !workflowCommit ? getWorkflowBuildInfo() : null;
   const resolvedWorkflowVersion = workflowVersion || buildInfo?.workflowVersion || null;
@@ -622,11 +643,11 @@ export function exportAnonymousIssue(target, opts = {}) {
     ...(resolvedWorkflowCommit
       ? [`- Workflow Commit: \`${sanitizeExportText(String(resolvedWorkflowCommit), sanitizeOpts, source)}\``]
       : []),
-    ...(contextRecord.status
-      ? [`- Run Status: \`${sanitizeExportText(String(contextRecord.status), sanitizeOpts, source)}\``]
+    ...(runContext.status
+      ? [`- Run Status: \`${sanitizeExportText(String(runContext.status), sanitizeOpts, source)}\``]
       : []),
-    ...(contextRecord.healthScore != null ? [`- Health Score: ${contextRecord.healthScore}/100`] : []),
-    ...(contextRecord.deltaCycle != null ? [`- Delta Cycle: ${contextRecord.deltaCycle}`] : []),
+    ...(runContext.healthScore != null ? [`- Health Score: ${runContext.healthScore}/100`] : []),
+    ...(runContext.deltaCycle != null ? [`- Delta Cycle: ${runContext.deltaCycle}`] : []),
   );
   const body = `${sanitizeExportText(lines.join('\n'), sanitizeOpts, source)}\n`;
   const markdown = `# ${title}\n\n${body}`;

@@ -13,6 +13,7 @@ import {
   listProposals,
   readProposals,
   readTelemetryRecords,
+  PROPOSAL_STATUSES,
 } from './store.mjs';
 
 function num(value, fallback = 0) {
@@ -24,7 +25,7 @@ function round2(value) {
   return Math.round(num(value) * 100) / 100;
 }
 
-function parseTimeFilter(value, now) {
+function parseTimeFilter(value, now, label = 'filter') {
   if (value === null || value === undefined || value === '') return null;
   const raw = String(value).trim();
   if (!raw) return null;
@@ -43,7 +44,10 @@ function parseTimeFilter(value, now) {
     return new Date(now.getTime() - ms);
   }
   const parsed = new Date(raw);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error(`Invalid --${label} value "${value}". Expected duration like 7d/24h or ISO date.`);
+  }
+  return parsed;
 }
 
 function aggregateGroup(groupRuns) {
@@ -84,8 +88,11 @@ export function computeRetroSummary(opts = {}) {
     ? opts.records
     : readTelemetryRecords({ homeDir, allEvents: Boolean(opts.allEvents) });
 
-  const lastCutoff = parseTimeFilter(opts.last, now);
-  const sinceCutoff = parseTimeFilter(opts.since, now);
+  const lastCutoff = parseTimeFilter(opts.last, now, 'last');
+  const sinceCutoff = parseTimeFilter(opts.since, now, 'since');
+  if (opts.status && !PROPOSAL_STATUSES.includes(String(opts.status))) {
+    throw new Error(`Invalid --status value "${opts.status}". Allowed: ${PROPOSAL_STATUSES.join(', ')}`);
+  }
   const cutoff =
     lastCutoff && sinceCutoff
       ? new Date(Math.max(lastCutoff.getTime(), sinceCutoff.getTime()))
@@ -348,6 +355,9 @@ export function getRetroStatus(opts = {}) {
     includeDismissed: Boolean(opts.all),
     status: opts.status || null,
   });
+  if (opts.status && !PROPOSAL_STATUSES.includes(String(opts.status))) {
+    throw new Error(`Invalid --status value "${opts.status}". Allowed: ${PROPOSAL_STATUSES.join(', ')}`);
+  }
   const jobs = [];
   try {
     if (fs.existsSync(jobsDir)) {
@@ -379,9 +389,10 @@ export function getRetroStatus(opts = {}) {
     // ignore jobs scan failure
   }
   jobs.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
-  const jobCounts = { pending: 0, done: 0, failed: 0, other: 0 };
+  const jobCounts = { pending: 0, running: 0, done: 0, failed: 0, other: 0 };
   for (const job of jobs) {
     if (job.status === 'pending') jobCounts.pending += 1;
+    else if (job.status === 'running') jobCounts.running += 1;
     else if (job.status === 'done') jobCounts.done += 1;
     else if (job.status === 'failed') jobCounts.failed += 1;
     else jobCounts.other += 1;
@@ -422,7 +433,10 @@ export function getRetroStatus(opts = {}) {
     proposalCounts: {
       total: allProposals.length,
       visible: visibleProposals.length,
-      hiddenDismissed: allProposals.filter((p) => p.status === 'dismissed').length,
+      hiddenDismissed:
+        Boolean(opts.all) || opts.status === 'dismissed'
+          ? 0
+          : allProposals.filter((p) => p.status === 'dismissed').length,
       open: allProposals.filter((p) => p.status === 'open').length,
       accepted: allProposals.filter((p) => p.status === 'accepted').length,
       dismissed: allProposals.filter((p) => p.status === 'dismissed').length,

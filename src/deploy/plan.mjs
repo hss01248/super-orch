@@ -19,7 +19,7 @@ import {
 const DEPLOY_PLACEHOLDER_RE = /\[(?:TODO|TBD|OPEN|UNRESOLVED|PENDING)\]/i;
 const DEPLOY_NONE_RE = /^(?:none|n\/a|skip|无)$/i;
 const SENSITIVE_DEPLOY_PLAN_PATH_RE =
-  /(?:^|\/)(?:profiles\.local\.env|paths\.local\.json|live-inputs\.local\.env|\.env(?:\.[^/]*)?|[^/]*\.local\.env)$/i;
+  /(?:^|\/)(?:profiles\.local\.env|paths\.local\.json|live-inputs[^/]*\.env|(?:^|.*\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?|[^/]*\.local\.(?:env|json))$/i;
 const DEPLOY_SHELL_LANGS = ['', 'sh', 'bash', 'shell', 'powershell', 'pwsh', 'ps1'];
 const ENV_SECTION_HEADING_RE = /^1\.\s*targets\s*(?:&|and)\s*preconditions$/i;
 const RELEASE_SECTION_HEADING_RE = /^2\.\s*release\s*(?:&|and)\s*data\s+changes$/i;
@@ -91,8 +91,19 @@ export function validateDeployPlanRelPath(cwd, rawPath) {
     return { valid: false, reason: 'path escapes repository root', relPath: null, absPath: null };
   }
   try {
-    if (fs.existsSync(absPath) && fs.statSync(absPath).isDirectory()) {
-      return { valid: false, reason: 'path points to a directory, not a file', relPath: null, absPath: null };
+    if (fs.existsSync(absPath)) {
+      if (fs.statSync(absPath).isDirectory()) {
+        return { valid: false, reason: 'path points to a directory, not a file', relPath: null, absPath: null };
+      }
+      const realCwd = fs.realpathSync(resolvedCwd);
+      const realAbs = fs.realpathSync(absPath);
+      const realRel = path.relative(realCwd, realAbs);
+      if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        return { valid: false, reason: 'symlink target escapes repository root', relPath: null, absPath: null };
+      }
+      if (SENSITIVE_DEPLOY_PLAN_PATH_RE.test(realRel.replace(/\\/g, '/'))) {
+        return { valid: false, reason: 'symlink target must not point at local private env/profile/json files', relPath: null, absPath: null };
+      }
     }
   } catch {
     // unreadable path is handled later by missing/unreadable checks
@@ -120,7 +131,8 @@ function parseKeyValueFields(lines) {
     line = line.replace(/^[-*+]\s+/, '').trim();
     const boldMatch = line.match(/^\*\*([^*]+)\*\*\s*(?:[:：]\s*)?(.*)$/);
     if (boldMatch && boldMatch[2].trim()) {
-      line = `${boldMatch[1].trim()}: ${boldMatch[2].trim()}`;
+      const cleanKey = boldMatch[1].trim().replace(/[:：]\s*$/, '').trim();
+      line = `${cleanKey}: ${boldMatch[2].trim()}`;
     }
     const match = line.match(/^([A-Za-z][A-Za-z0-9 _-]*?|环境|门控|分支约束|风险等级|诊断)\s*[:：]\s*(.+?)\s*$/);
     if (!match) continue;
@@ -196,9 +208,11 @@ export function inspectDeployPlanIndex(planText, { cwd = null, config = null } =
   let planFileAbs = null;
   let fileSource = 'default';
   const explicitConfigPlanFile = config?.deployPlanFileExplicit === true;
+  let declaredPlanInvalid = false;
   if (declaredPlanFile && !explicitConfigPlanFile) {
     const checked = validateDeployPlanRelPath(resolvedCwd, declaredPlanFile);
     if (!checked.valid) {
+      declaredPlanInvalid = true;
       errors.push(`Invalid Deploy Plan File "${declaredPlanFile}": ${checked.reason}`);
     } else {
       planFileRel = checked.relPath;
@@ -206,7 +220,7 @@ export function inspectDeployPlanIndex(planText, { cwd = null, config = null } =
       fileSource = 'plan.md';
     }
   }
-  if (!planFileRel) {
+  if (!planFileRel && !declaredPlanInvalid) {
     const configured = config?.deployPlanFile;
     const configValue =
       typeof configured === 'string' && configured.trim() ? configured.trim() : DEFAULT_DEPLOY_PLAN_FILE;
@@ -360,7 +374,7 @@ export function detectDeploySecretWarnings(text, sourceLabel = 'Deploy Plan') {
   };
 
   const uriRe =
-    /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqps?|https?|sftp|mssql|ftp)):\/\/([^\s/@:'"`]+):([^\s/@'"`]+)@/gi;
+    /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqps?|https?|sftp|mssql|ftp)):\/\/([^\s/@:'"`]*):([^\s/@'"`]+)@/gi;
   for (const match of scan.matchAll(uriRe)) {
     const password = String(match[3] || '').replace(/[.,;，；)\]}]+$/g, '');
     if (!password) continue;
@@ -396,6 +410,12 @@ export function detectDeploySecretWarnings(text, sourceLabel = 'Deploy Plan') {
       }
       if (!value || genericValues.has(value.toLowerCase())) continue;
       if (/^\([^)]*\)$/.test(value)) continue;
+      if (
+        /^auth$/i.test(keyMatch[0].split(/[:：=]/)[0].replace(/["'`]/g, '').trim()) &&
+        /^(?:oauth2?|oidc|jwt|saml|sso|basic|bearer|token|session|cookie|api[-_\s]?key|service[-_\s]?account|ldap|kerberos|mtls|iam|rbac)$/i.test(value)
+      ) {
+        continue;
+      }
       if (/(?:see\s+env|from\s+env|env\s+var|environment variable|环境变量|见文档|占位|示例)/i.test(value)) continue;
       if (/^(?:process\.env|os\.environ|import\.meta\.env|env\[)/i.test(value)) continue;
       if (isExcludedSecretValue(value)) continue;

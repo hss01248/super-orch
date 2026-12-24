@@ -314,10 +314,33 @@ export function restoreProtectedAiFiles(cwd, snapshot, { logger = null, stageLab
       }
       continue;
     }
+    if (item.exists && item.content === null) {
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn(`[guard] Skipping restore for ${displayName} (${stageLabel}): original snapshot content was unreadable.`);
+      }
+      continue;
+    }
     const existsNow = fs.existsSync(full);
-    const current = existsNow ? fs.readFileSync(full) : null;
-    const changed = compareContent(item, current);
+    let current = null;
+    let isDirNow = false;
+    if (existsNow) {
+      try {
+        const st = fs.statSync(full);
+        if (st.isDirectory()) isDirNow = true;
+        else if (st.isFile()) current = fs.readFileSync(full);
+      } catch {
+        current = null;
+      }
+    }
+    const changed = isDirNow || compareContent(item, current);
     if (!changed) continue;
+    if (isDirNow) {
+      try {
+        fs.rmSync(full, { recursive: true, force: true });
+      } catch {
+        // ignore directory cleanup failure
+      }
+    }
     if (item.exists) {
       fs.mkdirSync(path.dirname(full), { recursive: true });
       fs.writeFileSync(full, Buffer.isBuffer(item.content) ? item.content : String(item.content ?? ''), 'utf8');

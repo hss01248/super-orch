@@ -31,46 +31,78 @@ function sleepSync(ms) {
   }
 }
 
-function acquireProposalsLock(proposalsPath) {
-  const lockPath = `${proposalsPath}.lock`;
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireFileLock(lockTargetPath, timeoutMs = PROPOSAL_LOCK_TIMEOUT_MS) {
+  const lockPath = `${lockTargetPath}.lock`;
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + PROPOSAL_LOCK_TIMEOUT_MS;
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, nonce, createdAt: new Date().toISOString() }) + '\n';
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
       try {
-        fs.writeSync(fd, `${process.pid} ${new Date().toISOString()}\n`);
+        fs.writeSync(fd, payload);
       } finally {
         fs.closeSync(fd);
       }
       return () => {
         try {
+          const current = JSON.parse(fs.readFileSync(lockPath, 'utf8').replace(/^\uFEFF/, ''));
+          if (current?.nonce && current.nonce !== nonce) return;
+          if (!current?.nonce && current?.pid && current.pid !== process.pid) return;
           fs.unlinkSync(lockPath);
         } catch {
-          // ignore lock cleanup failure
+          // ignore lock cleanup failure or already removed
         }
       };
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
+      let isStale = false;
       try {
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > PROPOSAL_LOCK_STALE_MS) {
-          try {
-            fs.unlinkSync(lockPath);
-          } catch {
-            // another process already took over the stale lock
-          }
-          continue;
+        let owner = null;
+        try {
+          owner = JSON.parse(fs.readFileSync(lockPath, 'utf8').replace(/^\uFEFF/, ''));
+        } catch {
+          owner = null;
         }
+        const ownerPid = owner && Number.isInteger(owner.pid) ? owner.pid : null;
+        const dead = ownerPid !== null && ownerPid !== process.pid && !isPidAlive(ownerPid);
+        const expired = Date.now() - stat.mtimeMs > PROPOSAL_LOCK_STALE_MS;
+        isStale = dead || (expired && (ownerPid === null || !isPidAlive(ownerPid)));
       } catch {
         continue;
       }
+      if (isStale) {
+        const claimPath = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+        try {
+          fs.renameSync(lockPath, claimPath);
+          fs.unlinkSync(claimPath);
+        } catch {
+          // another process already reclaimed or released the lock
+        }
+        continue;
+      }
       if (Date.now() >= deadline) {
-        throw new Error(`Timed out acquiring proposals lock: ${lockPath}`);
+        throw new Error(`Timed out acquiring lock: ${lockPath}`);
       }
       sleepSync(PROPOSAL_LOCK_RETRY_MS);
     }
   }
+}
+
+function acquireProposalsLock(proposalsPath) {
+  return acquireFileLock(proposalsPath, PROPOSAL_LOCK_TIMEOUT_MS);
 }
 
 function stableStringify(value) {
@@ -145,37 +177,42 @@ export function readTelemetryRecords(opts = {}) {
 
 export function appendTelemetryRecord(record, opts = {}) {
   const ledgerPath = opts.ledgerPath || getTelemetryLedgerPath(opts);
-  const nextRecord = {
-    ...record,
-    recordedAt: record?.recordedAt || new Date().toISOString(),
-  };
-  const existing = readTelemetryRecords({ ...opts, ledgerPath, allEvents: true });
-  const sameCycle = existing.filter(
-    (item) =>
-      String(item.runId || '') === String(nextRecord.runId || '') &&
-      Number(item.deltaCycle || 0) === Number(nextRecord.deltaCycle || 0),
-  );
-  if (sameCycle.length > 0) {
-    const nextFp = recordContentFingerprint(nextRecord);
-    const duplicate = sameCycle.some(
+  const release = acquireFileLock(ledgerPath);
+  try {
+    const nextRecord = {
+      ...record,
+      recordedAt: record?.recordedAt || new Date().toISOString(),
+    };
+    const existing = readTelemetryRecords({ ...opts, ledgerPath, allEvents: true });
+    const sameCycle = existing.filter(
       (item) =>
-        String(item.status || '') === String(nextRecord.status || '') &&
-        recordContentFingerprint(item) === nextFp,
+        String(item.runId || '') === String(nextRecord.runId || '') &&
+        Number(item.deltaCycle || 0) === Number(nextRecord.deltaCycle || 0),
     );
-    if (duplicate) {
-      return {
-        ok: true,
-        appended: false,
-        skipped: true,
-        duplicate: true,
-        ledgerPath,
-        record: sameCycle[sameCycle.length - 1],
-      };
+    if (sameCycle.length > 0) {
+      const nextFp = recordContentFingerprint(nextRecord);
+      const duplicate = sameCycle.some(
+        (item) =>
+          String(item.status || '') === String(nextRecord.status || '') &&
+          recordContentFingerprint(item) === nextFp,
+      );
+      if (duplicate) {
+        return {
+          ok: true,
+          appended: false,
+          skipped: true,
+          duplicate: true,
+          ledgerPath,
+          record: sameCycle[sameCycle.length - 1],
+        };
+      }
     }
+    fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+    fs.appendFileSync(ledgerPath, `${JSON.stringify(nextRecord)}\n`, 'utf8');
+    return { ok: true, appended: true, skipped: false, duplicate: false, ledgerPath, record: nextRecord };
+  } finally {
+    release();
   }
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  fs.appendFileSync(ledgerPath, `${JSON.stringify(nextRecord)}\n`, 'utf8');
-  return { ok: true, appended: true, skipped: false, duplicate: false, ledgerPath, record: nextRecord };
 }
 
 export function findTelemetryRecordByRunId(runId, opts = {}) {
@@ -266,10 +303,10 @@ function readProposalsStrict(opts = {}) {
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) return parsed.filter((p) => p && typeof p === 'object');
-    if (parsed && Array.isArray(parsed.proposals)) {
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.proposals)) {
       return parsed.proposals.filter((p) => p && typeof p === 'object');
     }
-    return [];
+    throw new Error('Expected a JSON array or an object with a proposals array');
   } catch (err) {
     backupCorruptProposals(proposalsPath);
     throw new Error(
@@ -555,16 +592,24 @@ export function backfillArchives(targetDir = process.cwd(), opts = {}) {
       const config = normalizedState.config && typeof normalizedState.config === 'object'
         ? normalizedState.config
         : {};
-      const analysis = analyzeRunIntrospection(normalizedState, { cwd: root, config });
+      const redactValues = Array.isArray(opts.redactValues) ? opts.redactValues : [];
+      const analysis = analyzeRunIntrospection(normalizedState, { cwd: root, config, redactValues });
       const record = buildIntrospectRecord(normalizedState, analysis, {
         cwd: root,
         config,
         archivePath: archiveAbs,
         slug: normalizedState.slug || archiveName,
+        redactValues,
       });
+      const historicalAt =
+        normalizedState.finishedAt ||
+        normalizedState.updatedAt ||
+        normalizedState.startedAt ||
+        record?.recordedAt ||
+        new Date().toISOString();
       const nextRecord = {
         ...record,
-        recordedAt: record?.recordedAt || new Date().toISOString(),
+        recordedAt: historicalAt,
       };
       toAppend.push(nextRecord);
       seenRunIds.add(runId);
@@ -576,12 +621,17 @@ export function backfillArchives(targetDir = process.cwd(), opts = {}) {
 
   if (toAppend.length > 0) {
     const ledgerPath = opts.ledgerPath || getTelemetryLedgerPath(opts);
-    fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-    fs.appendFileSync(
-      ledgerPath,
-      `${toAppend.map((record) => JSON.stringify(record)).join('\n')}\n`,
-      'utf8',
-    );
+    const release = acquireFileLock(ledgerPath);
+    try {
+      fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+      fs.appendFileSync(
+        ledgerPath,
+        `${toAppend.map((record) => JSON.stringify(record)).join('\n')}\n`,
+        'utf8',
+      );
+    } finally {
+      release();
+    }
   }
 
   return {

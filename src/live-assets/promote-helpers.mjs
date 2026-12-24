@@ -85,8 +85,47 @@ export function hasBinaryNull(buf) {
   return sample.includes(0);
 }
 
+export function detectUtf16Encoding(buf) {
+  if (!buf || buf.length < 2) return null;
+  if (buf[0] === 0xff && buf[1] === 0xfe) return 'utf16le';
+  if (buf[0] === 0xfe && buf[1] === 0xff) return 'utf16be';
+  const sample = buf.subarray(0, Math.min(buf.length, 512));
+  if (sample.length >= 8 && sample.length % 2 === 0) {
+    let evenZeros = 0;
+    let oddZeros = 0;
+    const pairs = sample.length / 2;
+    for (let i = 0; i < sample.length; i += 2) {
+      if (sample[i] === 0) evenZeros += 1;
+      if (sample[i + 1] === 0) oddZeros += 1;
+    }
+    if (oddZeros >= pairs * 0.6 && evenZeros <= pairs * 0.1) return 'utf16le';
+    if (evenZeros >= pairs * 0.6 && oddZeros <= pairs * 0.1) return 'utf16be';
+  }
+  return null;
+}
+
+export function decodeFixtureText(buf) {
+  const utf16 = detectUtf16Encoding(buf);
+  if (utf16 === 'utf16le') {
+    const start = buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe ? 2 : 0;
+    return buf.subarray(start).toString('utf16le');
+  }
+  if (utf16 === 'utf16be') {
+    const start = buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff ? 2 : 0;
+    const body = Buffer.from(buf.subarray(start));
+    for (let i = 0; i + 1 < body.length; i += 2) {
+      const tmp = body[i];
+      body[i] = body[i + 1];
+      body[i + 1] = tmp;
+    }
+    return body.toString('utf16le');
+  }
+  return buf.toString('utf8');
+}
+
 export function isProbablyTextFixture(buf, ext) {
   if (LIVE_FIXTURE_BINARY_EXTS.has(String(ext || '').toLowerCase())) return false;
+  if (detectUtf16Encoding(buf)) return true;
   // Any NUL-free non-binary candidate fixture is treated as text and scanned for secrets.
   return !hasBinaryNull(buf);
 }
@@ -245,21 +284,23 @@ export function replaceFirstCaseId(rawText, oldId, newId) {
 export function rewriteFixtureRefsInRawCase(rawText, aliasMap) {
   const source = String(rawText || '');
   if (!aliasMap || aliasMap.size === 0) return source;
+  const lookup = new Map();
   const keys = [...aliasMap.entries()]
     .filter(([oldId, newId]) => oldId && newId && String(oldId).toLowerCase() !== String(newId).toLowerCase())
     .sort((a, b) => String(b[0]).length - String(a[0]).length);
   if (keys.length === 0) return source;
+  for (const [oldId, newId] of keys) {
+    lookup.set(String(oldId).toLowerCase(), String(newId));
+  }
+  const alternation = keys
+    .map(([oldId]) => String(oldId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const singlePassRe = new RegExp(`(?<![A-Za-z0-9_.-])(?:${alternation})(?![A-Za-z0-9_.-])`, 'gi');
   return source
     .split(/\r?\n/)
     .map((line) => {
       if (!/^\s*(?:[-*+]\s+)?(?:\*\*)?fixtures?(?:\*\*)?\s*[:：]/i.test(line)) return line;
-      let out = line;
-      for (const [oldId, newId] of keys) {
-        const escaped = String(oldId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}(?![A-Za-z0-9_.-])`, 'gi');
-        out = out.replace(re, newId);
-      }
-      return out;
+      return line.replace(singlePassRe, (match) => lookup.get(match.toLowerCase()) ?? match);
     })
     .join('\n');
 }

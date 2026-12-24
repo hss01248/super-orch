@@ -8,6 +8,7 @@ import {
   createLogger,
   ensureAiDir,
   loadState,
+  recordStepResult,
   releaseRunLock,
   saveState,
 } from '../src/state.mjs';
@@ -330,6 +331,7 @@ async function main() {
     verify: opts.verify,
     noVerify: opts.noVerify,
     keepWip: opts.keepWip,
+    autoCommit: opts.autoCommit,
     maxAuditRounds: opts.maxAuditRounds,
     strictAudit: opts.strictAudit,
     forceAudit2: opts.forceAudit2,
@@ -408,8 +410,10 @@ async function main() {
         ? fs.readFileSync(getRuntimePath(cwd, 'plan.md'), 'utf8')
         : '';
       const refreshRollbackArtifacts = () => {
-        if (result.planInfo?.planFileRel) savedState.deployPlanFile = result.planInfo.planFileRel;
-        syncDeploySectionToFiles(cwd, savedState, { logger });
+        syncDeploySectionToFiles(cwd, savedState, {
+          logger,
+          redactValues: Array.isArray(result.redactValues) ? result.redactValues : [],
+        });
         const verifyInfo = resolveVerifyCommands({ cwd, config: rollbackConfig, planText });
         let gitStat = '';
         try {
@@ -432,6 +436,7 @@ async function main() {
           planFileRel: result.planInfo?.planFileRel || null,
         });
       };
+      if (result.planInfo?.planFileRel) savedState.deployPlanFile = result.planInfo.planFileRel;
       if (result.ok && result.status === 'rolled_back') {
         savedState.deployStatus = 'rolled_back';
         savedState.deployNeedsHuman = null;
@@ -446,6 +451,14 @@ async function main() {
           rollbackSteps: Array.isArray(result.rollbackSteps) ? result.rollbackSteps.length : 0,
           at: new Date().toISOString(),
         };
+        recordStepResult(savedState, 'deploy', {
+          status: 'rolled_back',
+          rolledBack: true,
+          target: savedState.deployTarget,
+          commit: savedState.deployCommit,
+          rollbackRef: savedState.deployRollbackRef,
+          reportPath: result.reportPath || null,
+        });
         saveState(cwd, savedState);
         refreshRollbackArtifacts();
         console.log(
@@ -475,6 +488,16 @@ async function main() {
           error: errors[0] || 'rollback failed',
           at: new Date().toISOString(),
         };
+        recordStepResult(savedState, 'deploy', {
+          status: 'failed',
+          rolledBack: false,
+          phase: 'rollback',
+          target: savedState.deployTarget,
+          commit: savedState.deployCommit,
+          failedStage: result.failedStage || 'rollback',
+          exitCode: result.exitCode ?? null,
+          reportPath: result.reportPath || null,
+        });
         saveState(cwd, savedState);
         refreshRollbackArtifacts();
         const message = `❌ 回滚失败：${errors[0] || 'rollback command failed'} · 查看 ${result.reportPath || getRuntimeRelPath(cwd, 'deploy-report.md')}，修复后重新运行 super-orch --rollback`;

@@ -25,6 +25,7 @@ import {
   restoreProtectedAiFiles,
   snapshotProtectedAiFiles,
 } from '../../pipeline/guards.mjs';
+import { inspectDeployPlanIndex } from '../../deploy/plan.mjs';
 
 export async function runStage2BtwRefine(ctx) {
   const {
@@ -140,10 +141,28 @@ export async function runStage2BtwRefine(ctx) {
           });
           saveState(cwd, state);
         } else {
+          const btwDeployEnabled = config.deploy === true && state.deployCancelledByBtw !== true;
+          const btwDeployPlanRel = btwDeployEnabled
+            ? inspectDeployPlanIndex(btwPlanText, { cwd, config }).planFileRel
+            : null;
           const btwAnswerSnapshot = snapshotProtectedAiFiles(cwd, [
             ...getLiveAssetsProtectionEntries(),
-          ]).filter((item) => item.name !== 'plan.md' && item.name !== 'prd.md');
-          const btwAnswerExtraExcludes = getCasesExtraExcludes(btwPlanText);
+          ]).filter((item) => {
+            if (item.name === 'plan.md' || item.name === 'prd.md') return false;
+            if (btwDeployEnabled) {
+              if (item.name === 'deploy-plan.md') return false;
+              if (btwDeployPlanRel && item.name === btwDeployPlanRel) return false;
+            }
+            return true;
+          });
+          const btwAnswerExtraExcludes = [
+            ...new Set([
+              ...getCasesExtraExcludes(btwPlanText),
+              ...(btwDeployEnabled && btwDeployPlanRel && !isInsideRuntimeDir(btwDeployPlanRel)
+                ? [btwDeployPlanRel]
+                : []),
+            ]),
+          ];
           const beforeBtwAnswerFingerprint =
             typeof git.getWorkingTreeFingerprint === 'function'
               ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: btwAnswerExtraExcludes })
@@ -154,6 +173,8 @@ export async function runStage2BtwRefine(ctx) {
             prompt: PROMPTS.neoRefineAnswer(1, 1, {
               casesFile: btwCasesRel,
               prdEnabled: state.prdEnabled,
+              deployEnabled: btwDeployEnabled,
+              deployPlanFile: btwDeployPlanRel,
               ...getPromptFlags(),
             }),
             schemaName: 'btw-refine-answer',
@@ -166,6 +187,12 @@ export async function runStage2BtwRefine(ctx) {
               const info = inspectPlan(planAfter);
               const rel = info.casesFileRelPath || info.casesFile?.relPath;
               if (rel && !isInsideRuntimeDir(rel) && !set.has(rel)) set.add(rel);
+              if (btwDeployEnabled) {
+                const deployIdx = inspectDeployPlanIndex(planAfter, { cwd, config });
+                if (deployIdx.planFileRel && !isInsideRuntimeDir(deployIdx.planFileRel)) {
+                  set.add(deployIdx.planFileRel);
+                }
+              }
             } catch {
               // fall back to pre-answer excludes
             }
@@ -206,9 +233,11 @@ export async function runStage2BtwRefine(ctx) {
           const btwRefinePlan = getPlanText();
           state.refineLocked = Boolean(
             answerOut.locked &&
+              countOpenQuestions(btwRefinePlan) === 0 &&
               hasRealLockedPlan(btwRefinePlan) &&
               isVerifyReady(btwRefinePlan, config) &&
-              isLiveVerifyPlanReady(btwRefinePlan, { cwd, config }),
+              isLiveVerifyPlanReady(btwRefinePlan, { cwd, config }) &&
+              (!state.prdEnabled || isPrdFileReady()),
           );
           if (state.refineLocked) state.refineUnresolvedWarning = null;
           recordStepResult(state, 'btw_refine', {

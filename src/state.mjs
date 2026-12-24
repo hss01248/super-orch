@@ -225,15 +225,29 @@ function isPidAlive(pid) {
   }
 }
 
+const heldRunLockNonces = new Map();
+
 /**
  * Acquire a per-workspace run lock so two Super-Orch processes cannot mutate the same worktree concurrently.
- * A lock owned by a dead PID is treated as stale and safely taken over.
+ * Uses exclusive creation (`wx`) and atomic stale-lock rename so dead PID locks are safely taken over.
  */
 export function acquireRunLock(cwd, { mode = null, liveTestsDir = DEFAULT_LIVE_TESTS_DIR } = {}) {
   ensureAiDir(cwd, { liveTestsDir });
   const lockPath = getRunLockPath(cwd);
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const record = { pid: process.pid, nonce, mode: mode || null, startedAt: new Date().toISOString() };
+  const payload = `${JSON.stringify(record, null, 2)}\n`;
   let stale = null;
-  if (fs.existsSync(lockPath)) {
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      fs.writeFileSync(lockPath, payload, { encoding: 'utf8', flag: 'wx' });
+      heldRunLockNonces.set(lockPath, nonce);
+      return { lockPath, stale: stale ? { pid: stale.pid, startedAt: stale.startedAt } : null };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+    }
+
     let info = null;
     try {
       info = JSON.parse(fs.readFileSync(lockPath, 'utf8').replace(/^\uFEFF/, ''));
@@ -247,20 +261,72 @@ export function acquireRunLock(cwd, { mode = null, liveTestsDir = DEFAULT_LIVE_T
       err.code = 'ERUNLOCKED';
       throw err;
     }
-    if (info) stale = info;
+    if (info && info.pid === process.pid) {
+      // Same-process re-acquire (sequential tests / single-process takeover).
+      fs.writeFileSync(lockPath, payload, 'utf8');
+      heldRunLockNonces.set(lockPath, nonce);
+      return { lockPath, stale: null };
+    }
+
+    // Dead PID or unreadable/corrupt lock: atomically rename before unlinking so we cannot delete a fresh lock.
+    const claimPath = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      fs.renameSync(lockPath, claimPath);
+    } catch (renameErr) {
+      if (renameErr?.code === 'ENOENT') continue;
+      const err = new Error(
+        `Failed to reclaim stale lock ${path.relative(cwd, lockPath) || `${getRuntimeDirRel(cwd)}/run.lock`}: ${renameErr.message}`,
+      );
+      err.code = 'ERUNLOCKED';
+      throw err;
+    }
+    try {
+      const claimed = JSON.parse(fs.readFileSync(claimPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (claimed && Number.isInteger(claimed.pid) && claimed.pid !== process.pid && isPidAlive(claimed.pid)) {
+        // Restore live owner's lock if it raced between read and rename.
+        try {
+          fs.renameSync(claimPath, lockPath);
+        } catch {
+          // ignore restore conflict
+        }
+        const err = new Error(
+          `Another Super-Orch run is already active in this workspace (pid ${claimed.pid}${claimed.mode ? `, mode ${claimed.mode}` : ''}). Wait for it to finish, or remove ${path.relative(cwd, lockPath) || `${getRuntimeDirRel(cwd)}/run.lock`} if it is stale.`,
+        );
+        err.code = 'ERUNLOCKED';
+        throw err;
+      }
+      if (claimed) stale = claimed;
+    } catch (readErr) {
+      if (readErr?.code === 'ERUNLOCKED') throw readErr;
+    } finally {
+      try {
+        if (fs.existsSync(claimPath)) fs.unlinkSync(claimPath);
+      } catch {
+        // ignore stale claim cleanup failure
+      }
+    }
   }
-  const record = { pid: process.pid, mode: mode || null, startedAt: new Date().toISOString() };
-  fs.writeFileSync(lockPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
-  return { lockPath, stale: stale ? { pid: stale.pid, startedAt: stale.startedAt } : null };
+
+  const err = new Error(
+    `Could not acquire run lock ${path.relative(cwd, lockPath) || `${getRuntimeDirRel(cwd)}/run.lock`} after contention retries.`,
+  );
+  err.code = 'ERUNLOCKED';
+  throw err;
 }
 
 export function releaseRunLock(cwd) {
   const lockPath = getRunLockPath(cwd);
+  const ownedNonce = heldRunLockNonces.get(lockPath);
   try {
-    if (!fs.existsSync(lockPath)) return false;
+    if (!fs.existsSync(lockPath)) {
+      heldRunLockNonces.delete(lockPath);
+      return false;
+    }
     const info = JSON.parse(fs.readFileSync(lockPath, 'utf8').replace(/^\uFEFF/, ''));
     if (info?.pid && info.pid !== process.pid) return false;
+    if (ownedNonce && info?.nonce && info.nonce !== ownedNonce) return false;
     fs.unlinkSync(lockPath);
+    heldRunLockNonces.delete(lockPath);
     return true;
   } catch {
     return false;

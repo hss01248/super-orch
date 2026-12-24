@@ -258,6 +258,14 @@ export function parseLiveVerifyResult(replyText, { reportPath = null } = {}) {
   ) {
     mismatches.push('pending_cases');
   }
+  const normalizeDrivers = (arr) =>
+    [...new Set((Array.isArray(arr) ? arr : []).map((d) => String(d || '').trim().toLowerCase()).filter(Boolean))].sort();
+  if (
+    JSON.stringify(normalizeDrivers(replyBlock.driversUsed)) !==
+    JSON.stringify(normalizeDrivers(reportBlock.driversUsed))
+  ) {
+    mismatches.push('drivers_used');
+  }
   if (mismatches.length > 0) {
     warnings.push(`LIVE_VERIFY_SCHEMA mismatch between reply and report on: ${mismatches.join(', ')}`);
   }
@@ -296,8 +304,6 @@ export function parseLiveVerifyResult(replyText, { reportPath = null } = {}) {
     } else {
       status = 'PASS';
     }
-  } else if (replyBlock.blockedCount > 0) {
-    status = 'ENV_BLOCKED';
   } else if (replyBlock.status === 'ENV_BLOCKED') {
     status = 'ENV_BLOCKED';
   } else {

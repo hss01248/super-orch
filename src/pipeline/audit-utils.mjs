@@ -175,8 +175,11 @@ export function isFileMatchedByScope(relFile, scopePatterns) {
     if (pat.includes('*')) {
       const escaped = pat
         .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*\*/g, '.*')
-        .replace(/\*/g, '[^/]*');
+        .replace(/\*\*\//g, '__GLOBSTAR_SLASH__')
+        .replace(/\*\*/g, '__GLOBSTAR__')
+        .replace(/\*/g, '[^/]*')
+        .replace(/__GLOBSTAR_SLASH__/g, '(?:.*/)?')
+        .replace(/__GLOBSTAR__/g, '.*');
       if (new RegExp(`^${escaped}$`).test(file)) return true;
       continue;
     }

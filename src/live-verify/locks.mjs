@@ -88,10 +88,31 @@ function tryAcquireResourceLock(lockPath, key) {
           if (statErr?.code === 'ENOENT') continue;
         }
       }
+      const claimPath = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
       try {
-        fs.unlinkSync(lockPath);
-      } catch (unlinkErr) {
-        if (unlinkErr?.code !== 'ENOENT') return { acquired: false, busy: true };
+        fs.renameSync(lockPath, claimPath);
+      } catch (renameErr) {
+        if (renameErr?.code === 'ENOENT') continue;
+        return { acquired: false, busy: true };
+      }
+      try {
+        const claimed = JSON.parse(fs.readFileSync(claimPath, 'utf8').replace(/^\uFEFF/, ''));
+        if (claimed && Number.isInteger(claimed.pid) && claimed.pid > 0 && isPidAlive(claimed.pid)) {
+          try {
+            fs.renameSync(claimPath, lockPath);
+          } catch {
+            // ignore restore race
+          }
+          return { acquired: false, busy: true };
+        }
+      } catch {
+        // corrupt or unreadable stale lock; proceed to unlink claimPath
+      } finally {
+        try {
+          if (fs.existsSync(claimPath)) fs.unlinkSync(claimPath);
+        } catch {
+          // ignore cleanup failure
+        }
       }
     }
   }
@@ -124,46 +145,64 @@ export function acquireResourceLocks(
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
   const pollDelay = Math.max(1, Number(pollMs) || 100);
 
-  while (remaining.size > 0) {
-    let progressed = false;
-    for (const key of [...remaining].sort()) {
+  while (Date.now() <= deadline) {
+    const attemptHandles = [];
+    const attemptAcquired = [];
+    const attemptStale = [];
+    let busyKey = null;
+    let fatalError = null;
+    for (const key of uniqueKeys) {
       const lockPath = path.join(dir, key);
       const attempt = tryAcquireResourceLock(lockPath, key);
       if (attempt.acquired) {
-        handles.push(attempt.handle);
+        attemptHandles.push(attempt.handle);
         activeResourceLockHandles.add(attempt.handle);
-        acquired.push(key);
-        if (attempt.staleTakenOver) staleTakenOver.push(key);
-        remaining.delete(key);
-        progressed = true;
+        attemptAcquired.push(key);
+        if (attempt.staleTakenOver) attemptStale.push(key);
       } else if (!attempt.busy && attempt.error) {
-        releaseResourceLocks(handles);
-        return {
-          ok: false,
-          handles: [],
-          acquired: [],
-          busyKey: key,
-          error: attempt.error.message,
-          staleTakenOver,
-        };
+        busyKey = key;
+        fatalError = attempt.error;
+        break;
+      } else {
+        // Release already-held locks immediately to avoid AB-BA deadlocks across worktrees.
+        busyKey = key;
+        break;
       }
     }
-    if (remaining.size === 0) break;
-    if (Date.now() >= deadline) {
-      releaseResourceLocks(handles);
+    if (!busyKey && !fatalError) {
+      return {
+        ok: true,
+        handles: attemptHandles,
+        acquired: attemptAcquired,
+        busyKey: null,
+        staleTakenOver: attemptStale,
+      };
+    }
+    releaseResourceLocks(attemptHandles);
+    if (fatalError) {
       return {
         ok: false,
         handles: [],
         acquired: [],
-        busyKey: [...remaining].sort()[0] || null,
-        staleTakenOver,
+        busyKey,
+        error: fatalError.message,
+        staleTakenOver: attemptStale,
+      };
+    }
+    if (Date.now() >= deadline) {
+      return {
+        ok: false,
+        handles: [],
+        acquired: [],
+        busyKey,
+        staleTakenOver: attemptStale,
       };
     }
     const remainingMs = deadline - Date.now();
     if (remainingMs > 0) sleepSync(Math.min(pollDelay, remainingMs));
   }
 
-  return { ok: true, handles, acquired, busyKey: null, staleTakenOver };
+  return { ok: false, handles: [], acquired: [], busyKey: uniqueKeys[0] || null, staleTakenOver };
 }
 
 export function releaseResourceLocks(handles) {

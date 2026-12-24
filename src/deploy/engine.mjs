@@ -426,7 +426,7 @@ export async function runDeployEngine({
       target: baseTarget,
       redactValues: inputRedactValues,
     });
-    recordReport(failed, { redact: [] });
+    recordReport(failed, { redact: inputRedactValues });
     failed.ok = false;
     return failed;
   }
@@ -445,22 +445,22 @@ export async function runDeployEngine({
       target: baseTarget,
       redactValues: inputRedactValues,
     });
-    recordReport(failed, { redact: [] });
+    recordReport(failed, { redact: inputRedactValues });
     return failed;
   }
 
-  if (info.healthCommands.length === 0 && info.aiCheck && info.aiDiagnose && typeof onAiCheck !== 'function') {
+  if (info.aiCheck && info.aiDiagnose && typeof onAiCheck !== 'function') {
     const failed = makeFailureResult({
       status: 'blocked',
       blockedKind: 'deploy_plan_blocked',
       errors: [
-        'AI Check-only health check requires a runtime readonly onAiCheck callback; refusing to deploy',
+        'AI Check requires a runtime readonly onAiCheck callback when AiDiagnose=true; refusing to silently skip AI Check',
       ],
       planInfo: info,
       target: baseTarget,
       redactValues: inputRedactValues,
     });
-    recordReport(failed, { redact: [] });
+    recordReport(failed, { redact: inputRedactValues });
     return failed;
   }
 
@@ -512,7 +512,8 @@ export async function runDeployEngine({
   });
   const approvalValid =
     approved === true &&
-    (!approvedFingerprint || String(approvedFingerprint) === approvalFingerprint);
+    Boolean(approvedFingerprint) &&
+    String(approvedFingerprint) === approvalFingerprint;
 
   if (info.effectiveGate === 'gated' && !approvalValid) {
     const gateResult = {
@@ -546,6 +547,7 @@ export async function runDeployEngine({
         ? Math.trunc(Number(config.deployTimeoutMs))
         : 15 * 60 * 1000,
     env: mergedEnv,
+    processEnv,
     logger,
     redactValues: mergedRedact,
   };
@@ -782,6 +784,7 @@ export async function runDeployEngine({
 export async function runDeployRollback({
   cwd,
   planPath = null,
+  explicitDeployPlanPath = false,
   config = null,
   extraEnv = null,
   redactValues = [],
@@ -797,6 +800,7 @@ export async function runDeployRollback({
   const { index, info } = resolveEnginePlan(resolvedCwd, config, planPath);
   const planFileRel = info?.planFileRel || index?.planFileRel || null;
   const baseTarget = info?.metadata?.environment || 'unspecified';
+  const isStandaloneRollback = Boolean(planPath || explicitDeployPlanPath || config?.deployPlanFileExplicit);
 
   const errors = [];
   if (!info.exists) {
@@ -811,7 +815,7 @@ export async function runDeployRollback({
   if (info.exists && info.rollbackCommands.length === 0) {
     errors.push('Deploy plan has no ## 5. Rollback Commands to execute');
   }
-  if (!index?.enabled) {
+  if (!isStandaloneRollback && !index?.enabled) {
     errors.push('Deploy plan is not enabled in plan.md ## Deploy Plan (Enabled: true required)');
   }
   if (errors.length === 0 && Array.isArray(info.errors) && info.errors.length > 0) {
@@ -851,6 +855,30 @@ export async function runDeployRollback({
     mainRepoRoot,
   });
   const mergedRedact = [...new Set([...redactBase, ...(envCtx.redactValues || [])])];
+  if (Array.isArray(envCtx.missingEnvKeys) && envCtx.missingEnvKeys.length > 0) {
+    const failed = makeFailureResult({
+      status: 'failed',
+      errors: [`Rollback refused: missing required environment variable(s): ${envCtx.missingEnvKeys.join(', ')}`],
+      planInfo: info,
+      target: baseTarget,
+    });
+    failed.rollbackSteps = [];
+    failed.rolledBack = false;
+    failed.missingEnvKeys = [...envCtx.missingEnvKeys];
+    failed.redactValues = [...mergedRedact];
+    failed.reportPath = writeDeployReport(resolvedCwd, {
+      planInfo: planInfoForReport(info, { forceSafe: true }),
+      result: failed,
+      commit: null,
+      branch: null,
+      target: baseTarget,
+      now: resolvedNow,
+      planFileRel,
+      mode: 'rollback',
+      redactValues: mergedRedact,
+    });
+    return failed;
+  }
   const commit = getRollbackCommit(resolvedCwd, git);
   const branch = getCurrentGitBranch(resolvedCwd);
 
@@ -864,6 +892,7 @@ export async function runDeployRollback({
         ? Math.trunc(Number(config.deployTimeoutMs))
         : 15 * 60 * 1000,
     env: mergedEnv,
+    processEnv,
     logger,
     redactValues: mergedRedact,
   });

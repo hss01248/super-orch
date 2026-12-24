@@ -42,6 +42,7 @@ import {
 } from '../src/pipeline/guards.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
 import { runStage2RefineMain } from '../src/pipeline/stages/stage2-refine-main.mjs';
+import { runStage2Refine } from '../src/pipeline/stages/stage2-refine.mjs';
 import { runStage8Deploy } from '../src/pipeline/stages/stage8-deploy.mjs';
 import {
   applyBtwToState,
@@ -1534,8 +1535,8 @@ test('deploy runner: multi-line commands fail fast on intermediate error and she
   const dir = makeTempGitRepo();
   try {
     const posix = buildShellInvocation('sh', 'echo ok', { platform: 'linux' });
-    assert.equal(posix.args[0], '-e');
-    assert.ok(posix.args.includes('-lc'));
+    assert.equal(posix.args[0], '-lc');
+    assert.match(posix.args[1], /^set -e\n/);
     const ps = buildShellInvocation('powershell', 'echo ok', { platform: 'win32' });
     assert.match(ps.args.at(-1), /\$ErrorActionPreference = 'Stop'/);
     const multiLine = [
@@ -1679,14 +1680,15 @@ test('stage2: btw cancelled deploy disables pre-implement deploy gate', async ()
         state,
         logger: { info() {}, warn() {}, err() {}, ok() {}, step() {}, block() {} },
         planPath: path.join(runtimeDir(dir), 'plan.md'),
+        getPlanText: () => fs.readFileSync(path.join(runtimeDir(dir), 'plan.md'), 'utf8'),
         drainBtwQueue: async () => ({ restart: false }),
         isDone: () => false,
       };
     };
-    const cancelled = await runStage2RefineMain(makeCtx(true));
+    const cancelled = await runStage2Refine(makeCtx(true));
     assert.equal(cancelled.restart, false);
     const blockedCtx = makeCtx(false);
-    await assert.rejects(() => runStage2RefineMain(blockedCtx), /Deploy plan is not ready/i);
+    await assert.rejects(() => runStage2Refine(blockedCtx), /Deploy plan is not ready/i);
     assert.equal(blockedCtx.state.deployNeedsHuman?.kind, 'deploy_plan_blocked');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

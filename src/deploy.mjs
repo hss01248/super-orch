@@ -9,6 +9,7 @@ import {
   inspectDeployPlanIndex,
   validateDeployPlanRelPath,
 } from './deploy/plan.mjs';
+import { redactSecretValues } from './live-verify.mjs';
 
 export * from './deploy/plan.mjs';
 export * from './deploy/preflight.mjs';
@@ -16,6 +17,7 @@ export * from './deploy/runner.mjs';
 export * from './deploy/engine.mjs';
 
 export const DEPLOY_SECTION_MARKER = '<!-- super-orch-deploy-section -->';
+export const DEPLOY_SECTION_END_MARKER = '<!-- /super-orch-deploy-section -->';
 
 const LOCAL_SENSITIVE_FILE_RE =
   /(?:^|\.)env(?:\.(?:local|[A-Za-z0-9_-]+))?$|^live-inputs.*\.env$|\.local\.(?:env|json)$|^profiles\.local\.env$|^paths\.local\.json$/i;
@@ -56,7 +58,7 @@ function summarizeDeploySummary(summary) {
   return String(summary);
 }
 
-export function renderDeploySection(state, { cwd = null } = {}) {
+export function renderDeploySection(state, { cwd = null, redactValues = [] } = {}) {
   const runtimeRel = cwd ? getRuntimeRelPath(cwd, '') || '.super-orch/runtime' : '.super-orch/runtime';
   const rel = (name) => (cwd ? getRuntimeRelPath(cwd, name) : `${runtimeRel}/${name}`);
   const status = state?.deployStatus || 'skipped';
@@ -67,17 +69,18 @@ export function renderDeploySection(state, { cwd = null } = {}) {
       ? `${needs.kind || 'deploy_pending'}${Array.isArray(needs.errors) && needs.errors.length > 0 ? ` — ${needs.errors.slice(0, 3).join('; ')}` : ''}${needs.hint ? ` — ${needs.hint}` : ''}`
       : 'none';
   const planRel = state?.deployPlanFile || rel('deploy-plan.md');
+  const safe = (v) => redactSecretValues(String(v ?? ''), Array.isArray(redactValues) ? redactValues : []);
   const lines = [
     '## Deploy',
     '',
     `- **Status**: \`${status}\` — ${label}`,
-    `- **Target**: ${state?.deployTarget || 'n/a'}`,
+    `- **Target**: ${safe(state?.deployTarget || 'n/a')}`,
     `- **Commit**: ${state?.deployCommit ? `\`${state.deployCommit}\`` : 'n/a'}`,
     `- **Rollback Reference**: ${state?.deployRollbackRef ? `\`${state.deployRollbackRef}\`` : 'n/a'}`,
     `- **Gate Approved**: ${Boolean(state?.deployGateApproved)}`,
     `- **Deploy Enabled**: ${Boolean(state?.deployEnabled)}`,
-    `- **Needs Human**: ${needsText}`,
-    `- **Summary**: ${summarizeDeploySummary(state?.deploySummary)}`,
+    `- **Needs Human**: ${safe(needsText)}`,
+    `- **Summary**: ${safe(summarizeDeploySummary(state?.deploySummary))}`,
     `- **Artifacts**: \`${planRel}\` · \`${rel('deploy-preview.md')}\` · \`${rel('deploy-report.md')}\``,
   ];
   return lines.join('\n');
@@ -85,16 +88,34 @@ export function renderDeploySection(state, { cwd = null } = {}) {
 
 /**
  * Idempotently replace/append the deploy section at the end of a markdown report.
+ * Uses paired start/end markers so content placed after the section is never truncated.
  */
 export function upsertDeployReportSection(reportText, sectionBody) {
   const source = String(reportText ?? '');
+  const startEsc = DEPLOY_SECTION_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const endEsc = DEPLOY_SECTION_END_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const bodyRaw = String(sectionBody ?? '')
-    .replace(new RegExp(`^\\s*${DEPLOY_SECTION_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*`), '')
+    .replace(new RegExp(`^\\s*${startEsc}\\s*`), '')
+    .replace(new RegExp(`\\s*${endEsc}\\s*$`), '')
     .trim();
-  const block = bodyRaw ? `${DEPLOY_SECTION_MARKER}\n${bodyRaw}` : DEPLOY_SECTION_MARKER;
-  const markerIndex = source.indexOf(DEPLOY_SECTION_MARKER);
-  if (markerIndex >= 0) {
-    const prefix = source.slice(0, markerIndex).replace(/\s+$/g, '');
+  const block = bodyRaw
+    ? `${DEPLOY_SECTION_MARKER}\n${bodyRaw}\n${DEPLOY_SECTION_END_MARKER}`
+    : `${DEPLOY_SECTION_MARKER}\n${DEPLOY_SECTION_END_MARKER}`;
+  const pairedRe = new RegExp(`(?:^|\\r?\\n)${startEsc}\\r?\\n[\\s\\S]*?${endEsc}`);
+  const pairedMatch = source.match(pairedRe);
+  if (pairedMatch) {
+    const startIdx = pairedMatch.index + (pairedMatch[0].startsWith('\r\n') ? 2 : pairedMatch[0].startsWith('\n') ? 1 : 0);
+    const endIdx = pairedMatch.index + pairedMatch[0].length;
+    return `${source.slice(0, startIdx)}${block}${source.slice(endIdx)}`;
+  }
+  const lineStartRe = new RegExp(`(?:^|\\n)${startEsc}\\s*(?:\\n|$)`, 'g');
+  let lastLineIdx = -1;
+  let m;
+  while ((m = lineStartRe.exec(source)) !== null) {
+    lastLineIdx = m.index + (m[0].startsWith('\n') ? 1 : 0);
+  }
+  if (lastLineIdx >= 0) {
+    const prefix = source.slice(0, lastLineIdx).replace(/\s+$/g, '');
     return prefix ? `${prefix}\n\n${block}\n` : `${block}\n`;
   }
   const trimmed = source.replace(/\s+$/g, '');
@@ -104,9 +125,9 @@ export function upsertDeployReportSection(reportText, sectionBody) {
 export function syncDeploySectionToFiles(
   cwd,
   state,
-  { logger = null, includeFormalReport = true, onlyIfMarkerExists = false } = {},
+  { logger = null, includeFormalReport = true, onlyIfMarkerExists = false, redactValues = [] } = {},
 ) {
-  const body = renderDeploySection(state, { cwd });
+  const body = renderDeploySection(state, { cwd, redactValues });
   const updated = [];
   const applyToFile = (fullPath) => {
     if (!fullPath) return;

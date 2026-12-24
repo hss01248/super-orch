@@ -18,6 +18,7 @@ import {
   analyzeRunIntrospection,
 } from './analyze.mjs';
 import { upsertProposals } from './store.mjs';
+import { killActiveChildren } from '../retry.mjs';
 import { runOpencode } from '../runners/opencode.mjs';
 import { normalizeIntrospectEffort } from '../config.mjs';
 
@@ -68,7 +69,16 @@ const GENERIC_SECRET_PATTERNS = [
   [/\bnpm_[A-Za-z0-9]{20,}\b/g, '[redacted-secret]'],
   [/\bpypi-[A-Za-z0-9_-]{16,}\b/g, '[redacted-secret]'],
   [/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1[redacted-secret]'],
-  [/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1[redacted-secret]@'],
+  [/((?:Basic|Token)\s+)[A-Za-z0-9._\-+/=]{8,}/gi, '$1[redacted-secret]'],
+  [/(\/\/)[^/\s:@]*:[^/\s@]+@/g, '$1[redacted-secret]@'],
+  [
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*")[^"]{4,}"/gi,
+    '$1$2[redacted-secret]"',
+  ],
+  [
+    /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*')[^']{4,}'/gi,
+    "$1$2[redacted-secret]'",
+  ],
   [
     /(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|密码|口令)(["']?\s*[:=：]\s*["']?)[^\s"',;]{4,}/gi,
     '$1$2[redacted-secret]',
@@ -232,9 +242,9 @@ export function sanitizeArtifactForIntrospect(
     out = replaceLiteralCaseInsensitive(out, slug.trim(), '[slug]', { boundary: true });
   }
 
-  // 1. Strip fenced code blocks entirely.
-  out = out.replace(/```[\s\S]*?```/g, '[code-block-omitted]');
-  out = out.replace(/~~~[\s\S]*?~~~/g, '[code-block-omitted]');
+  // 1. Strip fenced code blocks (including unclosed trailing fences).
+  out = out.replace(/```[\s\S]*?(?:```|$)/g, '[code-block-omitted]');
+  out = out.replace(/~~~[\s\S]*?(?:~~~|$)/g, '[code-block-omitted]');
 
   // 2. Strip unified diff headers / hunks.
   out = out.replace(
@@ -276,17 +286,22 @@ export function sanitizeArtifactForIntrospect(
     return codeLike ? '[code-snippet-omitted]' : full;
   });
 
-  // 5. Strip local absolute paths (cwd, home, Windows/POSIX roots).
+  // 5. Strip local absolute paths (cwd, home, Windows/POSIX/UNC roots) before bare filename pass.
   if (cwd && typeof cwd === 'string') {
-    out = replaceLiteralCaseInsensitive(out, cwd, '[local-path]');
+    out = replaceLiteralCaseInsensitive(out, `${cwd.replace(/[\\/]+$/, '')}`, '[local-path]');
+    out = out.replace(/\[local-path\](?:[\\/][^\s"'`<>|)]*)*/g, '[local-path]');
   }
   try {
     const home = os.homedir();
-    if (home) out = replaceLiteralCaseInsensitive(out, home, '[local-path]');
+    if (home) {
+      out = replaceLiteralCaseInsensitive(out, home.replace(/[\\/]+$/, ''), '[local-path]');
+      out = out.replace(/\[local-path\](?:[\\/][^\s"'`<>|)]*)*/g, '[local-path]');
+    }
   } catch {
     // ignore homedir failure
   }
-  out = out.replace(/\b[A-Za-z]:[\\/][^\s"'`<>|]*/g, '[local-path]');
+  out = out.replace(/\\\\[A-Za-z0-9_.-]+\\[^\s"'`<>|)]*/g, '[local-path]');
+  out = out.replace(/\b[A-Za-z]:[\\/][^\s"'`<>|)]*/g, '[local-path]');
   out = out.replace(
     /(?<![\w:])\/(?:Users|home|root|tmp|var|opt|private|mnt|Volumes|workspace|srv|data|etc)\/[^\s"'`<>)]*/g,
     '[local-path]',
@@ -349,6 +364,13 @@ export function sanitizeArtifactForIntrospect(
   return out;
 }
 
+function avoidSplitSurrogate(str, idx) {
+  if (idx <= 0 || idx >= str.length) return idx;
+  const code = str.charCodeAt(idx - 1);
+  if (code >= 0xd800 && code <= 0xdbff) return idx - 1;
+  return idx;
+}
+
 export function capTextBytes(text, maxBytes) {
   const str = String(text ?? '');
   const max = Math.max(0, Math.trunc(Number(maxBytes) || 0));
@@ -368,10 +390,35 @@ export function capTextBytes(text, maxBytes) {
   let hi = str.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (Buffer.byteLength(str.slice(0, mid), 'utf8') <= budget) lo = mid;
+    if (Buffer.byteLength(str.slice(0, avoidSplitSurrogate(str, mid)), 'utf8') <= budget) lo = mid;
     else hi = mid - 1;
   }
-  return `${str.slice(0, lo)}${suffix}`;
+  return `${str.slice(0, avoidSplitSurrogate(str, lo))}${suffix}`;
+}
+
+export function capTextBytesTail(text, maxBytes) {
+  const str = String(text ?? '');
+  const max = Math.max(0, Math.trunc(Number(maxBytes) || 0));
+  if (Buffer.byteLength(str, 'utf8') <= max) return str;
+  const prefix = '...[truncated]\n';
+  const prefixBytes = Buffer.byteLength(prefix, 'utf8');
+  if (max <= prefixBytes) return capTextBytes(str, max);
+  const avoidLeadingLowSurrogate = (idx) => {
+    if (idx > 0 && idx < str.length) {
+      const code = str.charCodeAt(idx);
+      if (code >= 0xdc00 && code <= 0xdfff) return idx + 1;
+    }
+    return idx;
+  };
+  const budget = max - prefixBytes;
+  let lo = 0;
+  let hi = str.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (Buffer.byteLength(str.slice(avoidLeadingLowSurrogate(mid)), 'utf8') <= budget) hi = mid;
+    else lo = mid + 1;
+  }
+  return `${prefix}${str.slice(avoidLeadingLowSurrogate(lo))}`;
 }
 
 function deepSanitizeValue(
@@ -526,7 +573,8 @@ export function prepareIntrospectJobSnapshot({
   if (path.dirname(jobDir) !== jobsDirResolved || !safeRunId || safeRunId === '.' || safeRunId === '..') {
     throw new Error(`Unsafe introspection job id: "${runId}"`);
   }
-  const artifactsDir = path.join(jobDir, 'artifacts');
+  const workspaceDir = path.join(jobDir, 'workspace');
+  const artifactsDir = path.join(workspaceDir, 'artifacts');
   try {
     if (fs.existsSync(jobDir)) fs.rmSync(jobDir, { recursive: true, force: true });
   } catch {
@@ -611,7 +659,7 @@ export function prepareIntrospectJobSnapshot({
   );
   const fittedBundle = trimBundleToFit(sanitizedBundle, MAX_BUNDLE_BYTES);
   const bundleJson = `${JSON.stringify(fittedBundle, null, 2)}\n`;
-  const bundlePath = path.join(jobDir, 'bundle.json');
+  const bundlePath = path.join(workspaceDir, 'bundle.json');
   atomicWriteFile(bundlePath, bundleJson);
   let usedBytes = jobBytes + Buffer.byteLength(bundleJson, 'utf8');
 
@@ -642,7 +690,7 @@ export function prepareIntrospectJobSnapshot({
     const remainingCount = Math.max(1, drafts.length - idx);
     const fairShare = Math.floor(remaining / remainingCount);
     const allowed = Math.min(MAX_ARTIFACT_BYTES, Math.max(Math.min(128, remaining), fairShare));
-    const finalText = capTextBytes(sanitized, allowed);
+    const finalText = fileName === 'run.log' ? capTextBytesTail(sanitized, allowed) : capTextBytes(sanitized, allowed);
     const destPath = path.join(artifactsDir, fileName);
     atomicWriteFile(destPath, finalText);
     usedBytes += Buffer.byteLength(finalText, 'utf8');
@@ -654,6 +702,7 @@ export function prepareIntrospectJobSnapshot({
     jobId: safeRunId,
     runId,
     jobDir,
+    workspaceDir,
     jobPath,
     bundlePath,
     artifactsDir,
@@ -809,6 +858,7 @@ export function parseIntrospectModelOutput(text) {
           obj.diagnosis !== undefined
         ) {
           parsed = obj;
+          break;
         } else if (!parsed) {
           parsed = obj;
         }
@@ -871,15 +921,21 @@ export function parseIntrospectModelOutput(text) {
 }
 
 function withTimeout(promise, timeoutMs) {
-  const ms = Math.max(1, Math.trunc(Number(timeoutMs) || 300_000));
+  const ms = Math.max(100, Math.min(3_600_000, Math.trunc(Number(timeoutMs) || 300_000)));
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      try {
+        killActiveChildren();
+      } catch {
+        // best-effort child tree cleanup
+      }
       const err = new Error(`introspect worker timed out after ${ms}ms`);
       err.errorKind = 'timeout_hard';
       err.retryable = false;
       reject(err);
-    }, ms);
+    }, ms + Math.min(5000, Math.max(250, ms)));
+    if (typeof timer.unref === 'function') timer.unref();
   });
   return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -985,12 +1041,14 @@ export async function runIntrospectJob(jobDir, { opencodeRunner, homeDir } = {})
     const runner = typeof opencodeRunner === 'function' ? opencodeRunner : runOpencode;
     const timeoutMs =
       Number.isFinite(Number(job.timeoutMs)) && Number(job.timeoutMs) > 0
-        ? Math.trunc(Number(job.timeoutMs))
+        ? Math.min(3_600_000, Math.trunc(Number(job.timeoutMs)))
         : 300_000;
+    const workspaceDir = path.join(absJobDir, 'workspace');
+    const runnerCwd = fs.existsSync(workspaceDir) ? workspaceDir : absJobDir;
     const prompt = buildIntrospectPrompt();
     const res = await withTimeout(
       runner({
-        cwd: absJobDir,
+        cwd: runnerCwd,
         prompt,
         model: job.coderModel || 'opencode-go/deepseek-v4.1-flash',
         effort: job.effort || 'high',

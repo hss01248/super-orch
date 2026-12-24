@@ -476,6 +476,29 @@ export async function runOpencode({
     child.on('close', (code) => {
       clearTimers();
       unregisterActiveChild(child);
+      if (lineBuf.trim()) {
+        const trimmed = lineBuf.trim();
+        lineBuf = '';
+        try {
+          const evt = JSON.parse(trimmed);
+          if (logger) {
+            const logEvt = evt.type === 'tool_use' ? formatOpencodeLogEvent(evt) : evt;
+            logger.raw(redact(`[opencode:out] ${JSON.stringify(logEvt)}\n`));
+          }
+          if (evt.sessionID && evt.sessionID !== detectedSessionId) {
+            detectedSessionId = evt.sessionID;
+            if (onSessionId) {
+              try {
+                onSessionId(detectedSessionId);
+              } catch {
+                // ignore callback errors
+              }
+            }
+          }
+        } catch {
+          if (logger) logger.raw(redact(`[opencode:out] ${truncateLogString(trimmed, 4000)}\n`));
+        }
+      }
       if (stderrBuf) {
         if (logger) logger.raw(redact(`[opencode:err] ${stderrBuf}`));
         stderrBuf = '';

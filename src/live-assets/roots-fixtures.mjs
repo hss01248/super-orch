@@ -216,7 +216,13 @@ export function resolveLiveAssetRoots(
         missingAssetRoots.push(name);
         continue;
       }
-      const isReference = name === 'reference' || relNorm === 'fixtures/reference';
+      const refAbs = path.resolve(liveTestsDirAbs, 'fixtures', 'reference');
+      const refCmp = process.platform === 'win32' ? refAbs.toLowerCase() : refAbs;
+      const baseCmp = process.platform === 'win32' ? baseAbs.toLowerCase() : baseAbs;
+      const isReference =
+        name === 'reference' ||
+        baseCmp === refCmp ||
+        baseCmp.startsWith(`${refCmp}${path.sep}`);
       // fixtures/reference is always AI read-only (golden samples); other roots follow the manifest.
       const readonly = isReference ? true : def.readonly !== undefined ? Boolean(def.readonly) : false;
       roots[name] = {
@@ -366,13 +372,42 @@ export function resolveFixtureReference(
     };
   }
   let actualSha = null;
+  let hashError = null;
   try {
-    actualSha = crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
-  } catch {
+    const hash = crypto.createHash('sha256');
+    const fd = fs.openSync(absPath, 'r');
+    try {
+      const chunk = Buffer.allocUnsafe(64 * 1024);
+      let bytesRead = 0;
+      while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+        hash.update(chunk.subarray(0, bytesRead));
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    actualSha = hash.digest('hex');
+  } catch (err) {
+    hashError = err;
     actualSha = null;
   }
   const expectedSha = fixture.sha256 ? String(fixture.sha256).trim().toLowerCase() : null;
-  if (expectedSha && actualSha && expectedSha !== actualSha) {
+  if (hashError || !actualSha) {
+    return {
+      ok: false,
+      id: String(fixture.id),
+      fixtureId: String(fixture.id),
+      root: rootName,
+      rootType: rootEntry.type || null,
+      path: rawRel,
+      absPath,
+      exists: true,
+      readonly: Boolean(rootEntry.readonly),
+      expectedSha256: expectedSha,
+      reason: 'fixture_unreadable',
+      error: 'fixture_unreadable',
+    };
+  }
+  if (expectedSha && expectedSha !== actualSha) {
     return {
       ok: false,
       id: String(fixture.id),

@@ -96,10 +96,10 @@ export function atomicWriteFile(filePath, content) {
 export function sanitizeJobId(raw, fallback = 'legacy-job') {
   let id = String(raw ?? '').trim();
   id = id.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  if (id.length > 120) id = id.slice(0, 120);
   id = id.replace(/^\.+/, '_').replace(/[. ]+$/g, '_');
   if (!id) id = String(fallback || 'legacy-job');
-  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id)) id = `_${id}`;
-  if (id.length > 120) id = id.slice(0, 120);
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id)) id = `_${id}`;
   return id;
 }
 
@@ -134,8 +134,8 @@ function validateUserConfigValue(key, value) {
   }
   if (key === 'introspectTimeoutMs') {
     const n = Number(value);
-    if (!Number.isInteger(n) || n < 100) {
-      throw new Error(`Invalid introspectTimeoutMs "${value}": expected integer >= 100`);
+    if (!Number.isInteger(n) || n < 100 || n > 3_600_000) {
+      throw new Error(`Invalid introspectTimeoutMs "${value}": expected integer between 100 and 3600000`);
     }
     return n;
   }
@@ -160,12 +160,20 @@ function filterUserConfig(raw) {
   return out;
 }
 
-function readUserConfigStrict(opts = {}) {
+function readUserConfigRawStrict(opts = {}) {
   const filePath = getUserConfigPath(opts);
   if (!fs.existsSync(filePath)) return {};
   const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
   if (!raw.trim()) return {};
-  return filterUserConfig(JSON.parse(raw));
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Expected a JSON object at top level');
+  }
+  return parsed;
+}
+
+function readUserConfigStrict(opts = {}) {
+  return filterUserConfig(readUserConfigRawStrict(opts));
 }
 
 export function readUserConfig(opts = {}) {
@@ -180,7 +188,7 @@ function readUserConfigForUpdate(opts = {}) {
   const filePath = getUserConfigPath(opts);
   if (!fs.existsSync(filePath)) return {};
   try {
-    return readUserConfigStrict(opts);
+    return readUserConfigRawStrict(opts);
   } catch (err) {
     try {
       fs.copyFileSync(
@@ -202,13 +210,18 @@ function assertExistingConfigWritable(opts = {}) {
 
 export function writeUserConfig(config, opts = {}) {
   assertExistingConfigWritable(opts);
-  const filtered = filterUserConfig(config);
-  for (const key of Object.keys(filtered)) {
-    filtered[key] = validateUserConfigValue(key, filtered[key]);
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('User config must be a JSON object');
+  }
+  const next = { ...config };
+  for (const key of USER_CONFIG_WHITELIST) {
+    if (Object.prototype.hasOwnProperty.call(next, key) && next[key] !== undefined) {
+      next[key] = validateUserConfigValue(key, next[key]);
+    }
   }
   const filePath = getUserConfigPath(opts);
-  atomicWriteJson(filePath, filtered);
-  return filtered;
+  atomicWriteJson(filePath, next);
+  return filterUserConfig(next);
 }
 
 export function setUserConfigValue(key, value, opts = {}) {

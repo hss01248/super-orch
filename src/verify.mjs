@@ -237,6 +237,12 @@ export function rewritePosixAndForPowerShell(command) {
       }
       continue;
     }
+    if (ch === '#' && (i === 0 || /[\r\n;\s]/.test(src[i - 1]))) {
+      const nl = src.indexOf('\n', i);
+      if (nl === -1) break;
+      i = nl;
+      continue;
+    }
     if (ch === "'") {
       inSingle = true;
     } else if (ch === '"') {

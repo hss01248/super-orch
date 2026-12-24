@@ -121,6 +121,7 @@ export function parseTargetPreconditions(text) {
 
 export function isReservedHarnessCasesPath(relPath) {
   const p = String(relPath || '').toLowerCase();
+  if (p === '.git' || p.startsWith('.git/')) return true;
   if (HARNESS_RESERVED_CASES_PATHS.has(p)) return true;
   for (const prefix of ['.super-orch/runtime', '.ai']) {
     if (p === prefix || p === `${prefix}/`) return true;
@@ -128,6 +129,8 @@ export function isReservedHarnessCasesPath(relPath) {
     if (new RegExp(`^${escaped}\\/review-[^/]+\\.(?:md|diff)$`).test(p)) return true;
     if (new RegExp(`^${escaped}\\/fix-[^/]*-response\\.md$`).test(p)) return true;
     if (new RegExp(`^${escaped}\\/live-inputs[^/]*\\.env$`).test(p)) return true;
+    if (new RegExp(`^${escaped}\\/deploy-[^/]+\\.md$`).test(p)) return true;
+    if (new RegExp(`^${escaped}\\/btw-delta-[^/]+\\.md$`).test(p)) return true;
     if (new RegExp(`^${escaped}\\/(?:archive|e2e-artifacts|btw|live-fixtures-staging)(?:\\/|$)`).test(p)) return true;
   }
   return false;

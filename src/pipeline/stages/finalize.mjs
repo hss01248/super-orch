@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { getRuntimePath } from '../../paths.mjs';
 import {
   recordStepResult,
@@ -43,6 +44,7 @@ import {
 } from '../../introspect/terminal.mjs';
 import { renderIntrospectDigest } from '../../introspect/analyze.mjs';
 import { runStage8Deploy } from './stage8-deploy.mjs';
+import { deployStatusLabel } from '../../deploy.mjs';
 
 export async function runFinalize(ctx) {
   const {
@@ -469,46 +471,62 @@ export async function runFinalize(ctx) {
     const deployOut = await runStage8Deploy(ctx);
     if (deployOut?.restart) return { restart: true };
 
-    // Deploy result is appended to the formal report after the code commit; commit that tracked change
-    // so a successful/rolled-back deploy does not leave the worktree dirty.
+    // Deploy result is appended to the formal report after the code commit; commit ONLY that tracked
+    // formal report file (never `git add -A`) so deploy side-effect artifacts are not swept into git.
     if (
       config.autoCommit !== false &&
-      ['passed', 'rolled_back'].includes(state.deployStatus) &&
-      git.isGitRepo(cwd) &&
-      typeof git.createFinalCommit === 'function' &&
-      typeof git.getStatusShort === 'function'
+      state.formalReportPath &&
+      ['passed', 'rolled_back', 'skipped'].includes(state.deployStatus) &&
+      git.isGitRepo(cwd)
     ) {
       try {
-        const postDeployStatus = String(
-          git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() }) || '',
-        ).trim();
-        if (postDeployStatus) {
-          const commitExcludes =
-            typeof getCasesExtraExcludes === 'function'
-              ? getCasesExtraExcludes(getPlanText())
-              : getLocalLiveExcludes();
-          const deployDocRes = git.createFinalCommit(
+        const formalAbs = path.isAbsolute(state.formalReportPath)
+          ? path.resolve(state.formalReportPath)
+          : path.resolve(cwd, state.formalReportPath);
+        const formalRel = path.relative(cwd, formalAbs);
+        if (formalRel && !formalRel.startsWith('..') && !path.isAbsolute(formalRel) && fs.existsSync(formalAbs)) {
+          const formalPosix = formalRel.replace(/\\/g, '/');
+          const diffStatus = execFileSync('git', ['status', '--porcelain', '--', formalPosix], {
             cwd,
-            `docs(${slug}): record deploy result`,
-            {
-              body: [
-                `Deploy: ${state.deployStatus}`,
-                state.deployCommit ? `Deploy Commit: ${state.deployCommit}` : null,
-                state.deployRollbackRef ? `Rollback Ref: ${state.deployRollbackRef}` : null,
-              ].filter(Boolean).join('\n'),
-              extraExcludes: commitExcludes,
-            },
-          );
-          if (deployDocRes.committed) {
-            state.deployResultCommit = deployDocRes.commit;
-            logger.ok(
-              `Committed deploy result docs: ${String(deployDocRes.commit || '').slice(0, 8)} (${deployDocRes.filesCount} file(s))`,
-            );
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim();
+          if (diffStatus) {
+            execFileSync('git', ['add', '--', formalPosix], {
+              cwd,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            const bodyLines = [
+              `Deploy: ${state.deployStatus}`,
+              state.deployCommit ? `Deploy Commit: ${state.deployCommit}` : null,
+              state.deployRollbackRef ? `Rollback Ref: ${state.deployRollbackRef}` : null,
+            ].filter(Boolean);
+            const commitArgs = ['commit', '--no-verify', '-m', `docs(${slug}): record deploy result`, '--only', '--', formalPosix];
+            if (bodyLines.length > 0) {
+              commitArgs.splice(5, 0, '-m', bodyLines.join('\n'));
+            }
+            execFileSync('git', commitArgs, {
+              cwd,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            const docCommit = typeof git.getHeadCommit === 'function' ? git.getHeadCommit(cwd) : null;
+            if (docCommit) {
+              state.deployResultCommit = docCommit;
+              logger.ok(`Committed deploy result docs: ${String(docCommit).slice(0, 8)} (1 file)`);
+            }
           }
         }
       } catch (deployDocErr) {
         logger.warn(`[finalize] Failed to commit deploy result docs: ${deployDocErr?.message || deployDocErr}`);
       }
+    }
+
+    try {
+      if (git.isGitRepo(cwd) && typeof git.getStatusShort === 'function') {
+        gitStat = git.getStatusShort(cwd, { extraExcludes: getLocalLiveExcludes() });
+      }
+    } catch {
+      // keep previous gitStat on transient error
     }
 
     state.status = 'completed';
@@ -581,14 +599,7 @@ export async function runFinalize(ctx) {
         ? ` · 🎯 Steering×${state.steeringCount}${state.deltaCycle ? ` (deltaCycle=${state.deltaCycle})` : ''}`
         : '';
     const deployTerminalState = state.deployStatus || (state.deployEnabled ? 'pending' : 'skipped');
-    const deployTerminalLabel =
-      deployTerminalState === 'passed'
-        ? '部署通过'
-        : deployTerminalState === 'rolled_back'
-          ? '已回滚'
-          : deployTerminalState === 'failed'
-            ? '部署失败待处理'
-            : '未部署（跳过）';
+    const deployTerminalLabel = deployStatusLabel(deployTerminalState);
     const deploySuffix = ` · 部署：${deployTerminalLabel}`;
     const doneComment =
       (unresolvedReview

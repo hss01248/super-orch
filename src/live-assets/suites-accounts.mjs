@@ -45,12 +45,22 @@ export function parseExemptionItem(line) {
     .trim();
   if (!cleaned) return null;
   if (/^(?:none|n\/a|skip|无)(?:\s|[.!。]|$)/i.test(cleaned)) return null;
-  const prefixed = cleaned.match(/^(?:suite|surface)\s*[:：]\s*([^\s:：—–-]+)\s*(?:[:：—–]|\s+-\s+)\s*(.*)$/i);
+  const hasPrefix = /^(?:suite|surface)\s*[:：]/i.test(cleaned);
+  const prefixed = cleaned.match(/^(?:suite|surface)\s*[:：]\s*([^\s:：—–]+)\s*(?:[:：—–]|\s+-\s+)\s*(.*)$/i);
   let key = '';
   let reason = '';
   if (prefixed) {
     key = prefixed[1].trim();
     reason = prefixed[2].trim();
+  } else if (hasPrefix) {
+    const stripped = cleaned.replace(/^(?:suite|surface)\s*[:：]\s*/i, '').trim();
+    key = stripped.split(/[\s:：—–]+/)[0] || '';
+    return {
+      surface: toPosixPath(key).replace(/^\.\/+/, '').replace(/\/+$/, '').toLowerCase(),
+      key: toPosixPath(key).replace(/^\.\/+/, '').replace(/\/+$/, '').toLowerCase(),
+      reason: '',
+      valid: false,
+    };
   } else {
     const sep = cleaned.match(/^(.*?)(?:\s*[:：]\s*|\s*—\s*|\s*–\s*|\s+-\s+)(.*)$/);
     if (sep) {
@@ -214,7 +224,7 @@ export function selectLiveSuitesForScope(
     if (s.includes('/')) return rel.endsWith(`/${s}`);
     const base = path.posix.basename(rel);
     if (base !== s) return false;
-    if (!allowBasename && !rel.endsWith(`/${s}`)) return false;
+    if (!allowBasename) return false;
     return suiteBasenameCounts.get(base) === 1;
   };
   const selectedSuiteObjects = [];

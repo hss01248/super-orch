@@ -392,7 +392,7 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
       const msg = `Secret scan blocked bundle: ${warning}`;
       if (!errors.includes(msg)) errors.push(msg);
     }
-    if (casesRelPath && liveInfo.casesFileRelPath && casesRelPath !== liveInfo.casesFileRelPath) {
+    if (casesRelPath && (!liveInfo.casesFileRelPath || casesRelPath !== liveInfo.casesFileRelPath)) {
       errors.push('files.casesRelPath does not match the resolved Test Cases File target');
     }
     if (fileEntries.cases?.present && !casesRelPath) {
@@ -423,6 +423,12 @@ export function validateBtwBundle(cwd, bundleDir, { state, config, source: defau
         }
         if ((liveInfo.invalidDrivers || []).length > 0) {
           errors.push(`Live Verification Plan lists unsupported driver(s): ${liveInfo.invalidDrivers.join(', ')}`);
+        }
+        if ((liveInfo.unknownAccountRefs || []).length > 0) {
+          errors.push(`Live cases reference unknown account(s): ${liveInfo.unknownAccountRefs.map((u) => (typeof u === 'string' ? u : u.account || u.id)).join(', ')}`);
+        }
+        if ((liveInfo.isolatedWriteMissingTeardown || []).length > 0) {
+          errors.push(`Isolated-write live cases missing Teardown: ${liveInfo.isolatedWriteMissingTeardown.map((c) => (typeof c === 'string' ? c : c.id)).join(', ')}`);
         }
         if ((liveInfo.missingBaseSuites || []).length > 0) {
           errors.push(`Live Verification Plan Base Suite file(s) missing: ${liveInfo.missingBaseSuites.join(', ')}`);

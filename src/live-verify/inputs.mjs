@@ -194,7 +194,16 @@ export function generateLiveInputsTemplate(cwdOrInputs, maybeInputs = null, opti
   let filePath = options?.filePath || null;
   if (typeof cwdOrInputs === 'string') {
     const first = cwdOrInputs;
-    if (/\.env$/i.test(first) || path.basename(first).includes('.env')) {
+    let isDir = false;
+    try {
+      isDir = fs.existsSync(first) && fs.statSync(first).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (filePath || isDir) {
+      cwd = first;
+      inputs = maybeInputs || {};
+    } else if (/\.env$/i.test(first) || path.basename(first).includes('.env')) {
       filePath = first;
       inputs = maybeInputs || {};
     } else {

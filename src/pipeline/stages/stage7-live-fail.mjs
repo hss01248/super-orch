@@ -121,9 +121,8 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
                 extra: { blockerReason: fixRes.blocker.reason || null },
               });
             }
-            progress.triageCount += 1;
-            saveState(cwd, state);
-            const triageStageLabel = `live_triage_r${progress.triageCount}`;
+            const nextTriageRound = progress.triageCount + 1;
+            const triageStageLabel = `live_triage_r${nextTriageRound}`;
             logger.step(`${stageTag(7)} 轻量 live_triage 裁决 (Neo)`);
             const beforeTriagePlanText = fs.existsSync(planPath)
               ? fs.readFileSync(planPath, 'utf8')
@@ -154,15 +153,53 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
               ...(state.prdEnabled ? ['prd.md'] : []),
               ...getLiveAssetsProtectionEntries(),
             ]).filter((item) => item.name !== 'plan.md');
-            const triageRes = await callAgy({
-              stageLabel: triageStageLabel,
-              logicalStep: 'live_triage',
-              prompt: PROMPTS.neoLiveTriage({
-                triggerReason: fixRes.blocker.reason || 'blocker_during_live_fix',
-              }),
-              schemaName: `live-triage-${progress.triageCount}`,
-              schemaObj: LIVE_TRIAGE_SCHEMA,
-            });
+            const restoreTriageDocs = () => {
+              try {
+                restoreProtectedAiFiles(cwd, triageProtectedSnapshot, {
+                  logger,
+                  stageLabel: triageStageLabel,
+                });
+              } catch {
+                // ignore restore failure
+              }
+              try {
+                if (
+                  beforeTriagePlanText &&
+                  fs.existsSync(planPath) &&
+                  fs.readFileSync(planPath, 'utf8') !== beforeTriagePlanText
+                ) {
+                  fs.writeFileSync(planPath, beforeTriagePlanText, 'utf8');
+                }
+              } catch {
+                // ignore plan restore failure
+              }
+              if (beforeTriageCasesAbs) {
+                try {
+                  if (beforeTriageCasesText === null) {
+                    if (fs.existsSync(beforeTriageCasesAbs)) fs.unlinkSync(beforeTriageCasesAbs);
+                  } else {
+                    fs.writeFileSync(beforeTriageCasesAbs, beforeTriageCasesText, 'utf8');
+                  }
+                } catch {
+                  // ignore cases restore failure
+                }
+              }
+            };
+            let triageRes;
+            try {
+              triageRes = await callAgy({
+                stageLabel: triageStageLabel,
+                logicalStep: 'live_triage',
+                prompt: PROMPTS.neoLiveTriage({
+                  triggerReason: fixRes.blocker.reason || 'blocker_during_live_fix',
+                }),
+                schemaName: `live-triage-${nextTriageRound}`,
+                schemaObj: LIVE_TRIAGE_SCHEMA,
+              });
+            } catch (triageErr) {
+              restoreTriageDocs();
+              throw triageErr;
+            }
             const afterTriageFp =
               typeof git.getWorkingTreeFingerprint === 'function'
                 ? git.getWorkingTreeFingerprint(cwd, { extraExcludes: triageExtraExcludes })
@@ -203,6 +240,8 @@ export async function runStage7FailPhase(ctx, s7, shared = {}) {
                 { kind: 'non_retryable', retryable: false },
               );
             }
+            progress.triageCount = nextTriageRound;
+            saveState(cwd, state);
             let triageOut = triageRes.structuredOutput;
             if (!triageOut || typeof triageOut !== 'object' || Array.isArray(triageOut)) {
               triageOut = null;

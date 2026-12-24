@@ -52,11 +52,11 @@ export function branchMatchesConstraint(branch, constraint) {
   if (alternatives.length === 0) return true;
   return alternatives.some((pattern) => {
     if (/[*?]/.test(pattern)) return globToRegExp(pattern).test(branchName);
-    return branchName === pattern || branchName.startsWith(`${pattern}/`);
+    return branchName === pattern;
   });
 }
 
-function buildExtraEnvAndRedactions(envRequirements, mergedEnv) {
+function buildExtraEnvAndRedactions(envRequirements, mergedEnv, fileEnv = null) {
   const extraEnv = {};
   const redactValues = [];
   for (const item of Array.isArray(envRequirements) ? envRequirements : []) {
@@ -68,6 +68,17 @@ function buildExtraEnvAndRedactions(envRequirements, mergedEnv) {
     extraEnv[key] = String(rawValue);
     if (item.secret || SECRET_KEY_NAME_RE.test(key)) {
       redactValues.push(String(rawValue));
+    }
+  }
+  for (const source of [fileEnv, mergedEnv]) {
+    if (!source || typeof source !== 'object') continue;
+    for (const [key, rawValue] of Object.entries(source)) {
+      if (!SECRET_KEY_NAME_RE.test(key)) continue;
+      if (rawValue === undefined || rawValue === null) continue;
+      const val = String(rawValue);
+      if (val.trim().length >= 4 && !/^(?:1|true|false|yes|no|on|off)$/i.test(val.trim())) {
+        redactValues.push(val);
+      }
     }
   }
   return {
@@ -102,7 +113,11 @@ export function resolveDeployCommandEnv(
     { env: requirements },
     mergedEnv,
   );
-  const { extraEnv, redactValues } = buildExtraEnvAndRedactions(requirements, mergedEnv);
+  const { extraEnv, redactValues } = buildExtraEnvAndRedactions(
+    requirements,
+    mergedEnv,
+    layered.fileEnv,
+  );
   return {
     layered,
     mergedEnv,
@@ -184,6 +199,7 @@ export function runDeployPreflight({
     isGit = false;
   }
   let dirty = false;
+  let dirtyCheckError = null;
   let statusShort = '';
   if (isGit) {
     try {
@@ -193,14 +209,20 @@ export function runDeployPreflight({
       } else if (typeof git.hasWorkingChanges === 'function') {
         dirty = Boolean(git.hasWorkingChanges(resolvedCwd, { extraExcludes }));
       }
-    } catch {
+    } catch (err) {
+      dirtyCheckError = err?.message || String(err);
       dirty = false;
     }
   }
 
   const requireCleanTree = planInfo?.effectiveRequireCleanTree !== false;
   let dirtyBlocked = false;
-  if (requireCleanTree && dirty) {
+  if (dirtyCheckError && requireCleanTree) {
+    dirtyBlocked = true;
+    errors.push(`Deploy failed to verify clean working tree (RequireCleanTree=true): ${dirtyCheckError}`);
+  } else if (dirtyCheckError) {
+    warnings.push(`Failed to check working tree cleanliness: ${dirtyCheckError}`);
+  } else if (requireCleanTree && dirty) {
     dirtyBlocked = true;
     errors.push(
       `Deploy requires a clean working tree (RequireCleanTree=true)${statusShort ? `: ${statusShort.split(/\r?\n/).slice(0, 6).join(' | ')}` : ''}`,
