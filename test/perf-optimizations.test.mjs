@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { resolveConfig, resolveStageCoderEffort } from '../src/config.mjs';
+import { resolveConfig, resolveStageCoderEffort, resolveStageNeo } from '../src/config.mjs';
 import { PROMPTS } from '../src/prompts.mjs';
 import { createGitGuard, getWorkingTreeFingerprint, writeDiffFile, writeDiffStatFile } from '../src/git-guard.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
@@ -105,6 +105,48 @@ test('resolveStageCoderEffort applies default tiering, respects explicit overrid
 
     const preset = resolveConfig(dir, { coderModel: 'opencode-go/deepseek-v4.1-flash#max' });
     assert.equal(resolveStageCoderEffort(preset, 'sync_prd'), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveStageNeo applies default tiering, respects explicit overrides, and supports neoByStage formats', () => {
+  const dir = makeTempGitRepo();
+  try {
+    const def = resolveConfig(dir);
+    assert.equal(def.neoModel, 'gemini-4-neon-high');
+    assert.equal(def.neoEffort, 'high');
+    assert.equal(def.neoTiered, true);
+    assert.deepEqual(resolveStageNeo(def, 'audit_1'), { model: 'gemini-4-neon-high', effort: 'high' });
+    assert.deepEqual(resolveStageNeo(def, 'replan_1'), { model: 'gemini-4-neon-high', effort: 'high' });
+    assert.deepEqual(resolveStageNeo(def, 'live_triage_1'), { model: 'gemini-4-neon-high', effort: 'high' });
+    assert.deepEqual(resolveStageNeo(def, 'plan'), { model: 'gemini-4-neon-high', effort: 'high' });
+    assert.deepEqual(resolveStageNeo(def, 'prd'), { model: 'gemini-4-neon-high', effort: 'high' });
+    assert.deepEqual(resolveStageNeo(def, 'refine_1_neo'), { model: 'gemini-4-neon-medium', effort: 'medium' });
+    assert.deepEqual(resolveStageNeo(def, 'btw_refine_answer'), { model: 'gemini-4-neon-medium', effort: 'medium' });
+    assert.deepEqual(resolveStageNeo(def, 'audit_2'), { model: 'gemini-4-neon-medium', effort: 'medium' });
+    assert.deepEqual(resolveStageNeo(def, 'audit_3'), { model: 'gemini-4-neon-medium', effort: 'medium' });
+    assert.deepEqual(resolveStageNeo(def, 'audit_post_live'), { model: 'gemini-4-neon-medium', effort: 'medium' });
+
+    const explicitModel = resolveConfig(dir, { neoModel: 'gemini-helium-high' });
+    assert.equal(explicitModel.neoTiered, false);
+    assert.deepEqual(resolveStageNeo(explicitModel, 'audit_2'), { model: 'gemini-helium-high', effort: 'high' });
+
+    const explicitEffort = resolveConfig(dir, { neoEffort: 'xhigh' });
+    assert.equal(explicitEffort.neoTiered, false);
+    assert.deepEqual(resolveStageNeo(explicitEffort, 'refine_1_neo'), { model: 'gemini-4-neon-high', effort: 'xhigh' });
+
+    const custom = resolveConfig(dir, {
+      neoByStage: {
+        audit_2: 'gemini-helium-high',
+        refine: 'low',
+        audit_post_live: { model: 'gemini-helium-medium', effort: 'medium' },
+      },
+    });
+    assert.deepEqual(resolveStageNeo(custom, 'audit_2'), { model: 'gemini-helium-high', effort: 'high' });
+    assert.deepEqual(resolveStageNeo(custom, 'refine_2_neo'), { model: 'gemini-4-neon-low', effort: 'low' });
+    assert.deepEqual(resolveStageNeo(custom, 'audit_post_live'), { model: 'gemini-helium-medium', effort: 'medium' });
+    assert.deepEqual(resolveStageNeo(custom, 'audit_1'), { model: 'gemini-4-neon-high', effort: 'high' });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -4,6 +4,7 @@ import {
 } from '../../state.mjs';
 import {
   resolveStageCoderEffort,
+  resolveStageNeo,
 } from '../../config.mjs';
 import {
   PROMPTS,
@@ -209,13 +210,14 @@ export function createRunnerBridge(ctx) {
       },
       fn: async ({ attempt }) => {
         const attemptStartedAt = Date.now();
+        const { model: stageNeoModel, effort: stageNeoEffort } = resolveStageNeo(config, stageLabel);
         try {
           const localizedPrompt = localizePromptPaths(prompt, cwd);
           const res = await agy({
             cwd,
             prompt: localizedPrompt,
-            model: config.neoModel,
-            effort: config.neoEffort ?? null,
+            model: stageNeoModel,
+            effort: stageNeoEffort,
             schemaName,
             schemaObj,
             timeoutMs,
@@ -230,7 +232,7 @@ export function createRunnerBridge(ctx) {
             step: logicalStep,
             stage: stageLabel,
             runner: 'agy',
-            model: config.neoModel,
+            model: stageNeoModel,
             kind: 'model',
             attempt,
             durationSec,
@@ -246,7 +248,7 @@ export function createRunnerBridge(ctx) {
             step: logicalStep,
             stage: stageLabel,
             runner: 'agy',
-            model: config.neoModel,
+            model: stageNeoModel,
             kind: 'model',
             attempt,
             durationSec: (Date.now() - attemptStartedAt) / 1000,

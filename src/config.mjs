@@ -12,6 +12,8 @@ import {
 export const DEFAULT_CONFIG = {
   neoModel: 'gemini-4-neon-high',
   neoEffort: 'high',
+  neoTiered: true,
+  neoByStage: null,
   coderModel: 'opencode-go/deepseek-v4.1-flash',
   coderEffort: 'max',
   coderEffortTiered: true,
@@ -89,8 +91,12 @@ function inferEffortFromModelSuffix(model) {
 
 export function resolveConfig(cwd, cliOverrides = {}) {
   const fileCfg = readFlowConfig(cwd);
+  const explicitNeoModel =
+    cliOverrides.neoModel !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'neoModel');
   const explicitNeoEffort =
     cliOverrides.neoEffort !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'neoEffort');
+  const explicitNeoTiered =
+    cliOverrides.neoTiered !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'neoTiered');
   const explicitCoderEffort =
     cliOverrides.coderEffort !== undefined || Object.prototype.hasOwnProperty.call(fileCfg, 'coderEffort');
   const explicitCoderEffortTiered =
@@ -157,6 +163,12 @@ export function resolveConfig(cwd, cliOverrides = {}) {
   merged.neoEffort = explicitNeoEffort
     ? normalizeEffort(merged.neoEffort)
     : inferEffortFromModelSuffix(merged.neoModel) || DEFAULT_CONFIG.neoEffort;
+  merged.neoTiered = explicitNeoTiered
+    ? Boolean(merged.neoTiered)
+    : explicitNeoModel || explicitNeoEffort
+      ? false
+      : merged.neoTiered !== false;
+  merged.neoByStage = normalizeStageNeoMap(merged.neoByStage);
   merged.coderEffort =
     typeof merged.coderModel === 'string' && merged.coderModel.includes('#')
       ? null
@@ -291,6 +303,100 @@ function normalizeStageEffortMap(raw) {
     if (eff) out[key] = eff;
   }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+const VALID_EFFORT_VALUES = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function applyEffortSuffixToModel(baseModel, effort) {
+  const model = String(baseModel || '').trim();
+  const eff = normalizeEffort(effort);
+  if (!model || !eff) return model;
+  if (/-(none|low|medium|high|xhigh|max)$/i.test(model)) {
+    return model.replace(/-(none|low|medium|high|xhigh|max)$/i, `-${eff}`);
+  }
+  return model;
+}
+
+function normalizeStageNeoEntry(value) {
+  if (typeof value === 'string') {
+    const cleaned = value.trim();
+    if (!cleaned) return null;
+    if (VALID_EFFORT_VALUES.has(cleaned.toLowerCase())) {
+      return { model: null, effort: cleaned.toLowerCase() };
+    }
+    return { model: cleaned, effort: inferEffortFromModelSuffix(cleaned) };
+  }
+  if (value && typeof value === 'object') {
+    const model = typeof value.model === 'string' && value.model.trim() ? value.model.trim() : null;
+    const hasEffort = Object.prototype.hasOwnProperty.call(value, 'effort') && value.effort !== undefined;
+    const effort = hasEffort ? normalizeEffort(value.effort) : model ? inferEffortFromModelSuffix(model) : null;
+    if (!model && !effort) return null;
+    return { model, effort };
+  }
+  return null;
+}
+
+function normalizeStageNeoMap(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    const key = String(k || '').trim();
+    if (!key) continue;
+    const entry = normalizeStageNeoEntry(v);
+    if (entry) out[key] = entry;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export const DEFAULT_STAGE_NEO = {
+  refine: { model: 'gemini-4-neon-medium', effort: 'medium' },
+  btw_refine: { model: 'gemini-4-neon-medium', effort: 'medium' },
+  audit_2: { model: 'gemini-4-neon-medium', effort: 'medium' },
+  audit_3: { model: 'gemini-4-neon-medium', effort: 'medium' },
+  audit_post_live: { model: 'gemini-4-neon-medium', effort: 'medium' },
+};
+
+function resolveNeoEntry(entry, baseModel, baseEffort) {
+  if (!entry) return { model: baseModel, effort: baseEffort };
+  if (entry.model) {
+    const eff = entry.effort ?? inferEffortFromModelSuffix(entry.model) ?? baseEffort;
+    return { model: entry.model, effort: eff };
+  }
+  if (entry.effort) {
+    return {
+      model: applyEffortSuffixToModel(baseModel, entry.effort),
+      effort: entry.effort,
+    };
+  }
+  return { model: baseModel, effort: baseEffort };
+}
+
+/**
+ * Resolve the effective Neo model and effort for a pipeline stage.
+ * - Explicit `neoByStage` overrides take precedence (exact key, then longest prefix match).
+ * - When `neoTiered` is disabled (e.g. explicit `--neo-model` / `--neo-effort`), returns `{ model: config.neoModel, effort: config.neoEffort }`.
+ * - Keeps `audit_1`, `replan`, `live_triage`, `plan`, and `prd` on the base Neo model/effort while routing
+ *   `refine`, `btw_refine`, `audit_2`, `audit_3`, and `audit_post_live` to `gemini-4-neon-medium`.
+ */
+export function resolveStageNeo(config, stageLabel = '') {
+  if (!config || typeof config !== 'object') {
+    return { model: DEFAULT_CONFIG.neoModel, effort: DEFAULT_CONFIG.neoEffort };
+  }
+  const baseModel = config.neoModel || DEFAULT_CONFIG.neoModel;
+  const baseEffort = config.neoEffort ?? null;
+  const stage = String(stageLabel || '').trim();
+  const customMatch = matchStageEffort(config.neoByStage, stage);
+  if (customMatch) {
+    return resolveNeoEntry(customMatch, baseModel, baseEffort);
+  }
+  if (!config.neoTiered) {
+    return { model: baseModel, effort: baseEffort };
+  }
+  const defaultMatch = matchStageEffort(DEFAULT_STAGE_NEO, stage);
+  if (defaultMatch) {
+    return resolveNeoEntry(defaultMatch, baseModel, baseEffort);
+  }
+  return { model: baseModel, effort: baseEffort };
 }
 
 export const DEFAULT_STAGE_CODER_EFFORT = {
